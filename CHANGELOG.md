@@ -7,6 +7,11 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- `install.ps1` upgrades while a job is running (the running `rigsem.exe` is moved aside), and
+  hashes and unzips with .NET so it also works when started from another PowerShell version.
+
 ## [0.2.0] - 2026-11-29
 
 macOS support, contributed by @Bilaxten in #4.

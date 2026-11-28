@@ -32,22 +32,39 @@
         $shaText = (Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset.sha256").Content
         if ($shaText -is [byte[]]) { $shaText = [Text.Encoding]::ASCII.GetString($shaText) }
         $expected = ([string]$shaText).Trim().Split()[0].ToLowerInvariant()
-        $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+        # .NET instead of Get-FileHash: works even when PSModulePath points at another PowerShell.
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $stream = [System.IO.File]::OpenRead($zip)
+        try { $actual = (-join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') })) }
+        finally { $stream.Dispose(); $sha.Dispose() }
         if ($expected -ne $actual) {
             throw "rigsem: SHA-256 mismatch (expected $expected, got $actual). Nothing was installed."
         }
 
         $extract = Join-Path $tmp 'x'
-        Expand-Archive -Path $zip -DestinationPath $extract -Force
+        # .NET instead of Expand-Archive, for the same PSModulePath reason as above.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $extract)
         $exe = Get-ChildItem -Path $extract -Recurse -Filter 'rigsem.exe' | Select-Object -First 1
         if (-not $exe) { throw 'rigsem: rigsem.exe not found in the archive' }
 
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         $dest = Join-Path $installDir 'rigsem.exe'
+        # Leftovers from earlier upgrades; ones still in use stay until the next install.
+        Get-ChildItem -Path $installDir -Filter 'rigsem.old-*.exe' -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
         try {
             Copy-Item -Path $exe.FullName -Destination $dest -Force
         } catch {
-            throw "rigsem: cannot write $dest. Is rigsem running a job? Close it and run the installer again."
+            # A running job keeps rigsem.exe open. Windows lets a running exe be renamed, so move it
+            # aside; running jobs keep working and new runs use the new version.
+            $aside = Join-Path $installDir ("rigsem.old-{0}.exe" -f [DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))
+            try {
+                Move-Item -LiteralPath $dest -Destination $aside -Force
+                Copy-Item -Path $exe.FullName -Destination $dest -Force
+            } catch {
+                throw "rigsem: cannot write $dest. Is rigsem running a job? Close it and run the installer again."
+            }
         }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
