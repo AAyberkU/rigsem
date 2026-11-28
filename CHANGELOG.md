@@ -7,6 +7,12 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- macOS release archives (`rigsem-aarch64-apple-darwin.tar.gz`, and an untested
+  `rigsem-x86_64-apple-darwin.tar.gz`, each with a `.sha256` file) and `install.sh`, a `curl | sh`
+  installer that checks the SHA-256 and installs `rigsem` into `~/.local/bin`.
+
 ## [0.2.0] - 2026-11-29
 
 macOS support, contributed by @Bilaxten in #4.
@@ -23,9 +29,6 @@ macOS support, contributed by @Bilaxten in #4.
   job does not make it `gpu heavy`; `gpu.game_gpu_threshold_percent` uses the same counters. There
   is no thread reservation (`cpu.reserve_threads`). CI runs fmt, clippy and tests on
   `macos-latest`.
-- macOS release archives (`rigsem-aarch64-apple-darwin.tar.gz`, and an untested
-  `rigsem-x86_64-apple-darwin.tar.gz`, each with a `.sha256` file) and `install.sh`, a `curl | sh`
-  installer that checks the SHA-256 and installs `rigsem` into `~/.local/bin`.
 - Run history records whether a run's GPU load was measured (`gpu_measured`). A run without a GPU
   measurement (a very short job, or a Mac without per-process GPU counters) keeps the GPU class it
   was planned with instead of teaching None. Older records count as measured.
