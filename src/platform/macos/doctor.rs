@@ -27,12 +27,21 @@ pub fn list_gpus() -> Result<Vec<GpuInfo>> {
 
 pub fn doctor() -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check(), gpu_check(), process_check(), priority_check()];
-    checks.push(Check {
-        name: "gpu-load".into(),
-        ok: true,
-        detail: "GPU busy % is not measured on macOS (no permission-free counter); jobs report RAM only".into(),
-    });
+    checks.push(gpu_load_check());
     checks
+}
+
+/// The IOKit counters are optional: when unreadable, GPU busy % is unknown (not a failure).
+fn gpu_load_check() -> Check {
+    let detail = match super::gpu::read() {
+        Some(g) => format!(
+            "IOKit IOAccelerator readable: GPU busy {:.0} % (machine-wide), {} in use by the GPU",
+            g.busy_percent,
+            gb(g.memory_mb)
+        ),
+        None => "IOKit GPU counters not readable; GPU busy % is unknown and jobs report RAM only".to_string(),
+    };
+    Check { name: "gpu-load".into(), ok: true, detail }
 }
 
 fn check(name: &str, result: Result<String>) -> Check {

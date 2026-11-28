@@ -199,7 +199,7 @@ rejected, so typos show up.
 | Windows 10 / 11, x64 | Supported. Developed and tested on NVIDIA. |
 | Windows 11 ARM64 | Built in releases, untested. |
 | AMD and Intel GPUs | Supported through vendor-neutral Windows counters (DXGI and PDH). **Untested. Help wanted.** |
-| macOS, Apple Silicon | Supported (built and tested on an M-series Mac). RAM and CPU are measured, jobs run at nice +10 with the utility I/O policy, and the GPU counts as integrated unified memory: VRAM requests are charged to RAM. GPU busy % is not measured, so `gpu.game_gpu_threshold_percent` has no effect there. |
+| macOS, Apple Silicon | Supported (built and tested on an M-series Mac). RAM and CPU are measured, jobs run at nice +10 with the utility I/O policy, and the GPU counts as integrated unified memory: VRAM requests are charged to RAM. GPU busy % and GPU memory come from IOKit (machine-wide, no root). There is no per-process GPU counter, so `gpu.game_gpu_threshold_percent` has no effect there. |
 | macOS, Intel | Builds, **untested**. No GPU entry; VRAM requests are charged to RAM. |
 | Integrated GPUs / APUs | VRAM requests are counted as RAM (the GPU uses system memory). |
 | Linux | Not yet: `rigsem run` runs the job without a reservation (one warning line) and exits with its exit code; the hook does nothing. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |

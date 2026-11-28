@@ -9,6 +9,7 @@
 //! The child stays in rigsem's process group, so a Ctrl+C at the terminal reaches it directly.
 //! Nothing here kills, suspends or caps the job.
 
+use super::gpu;
 use super::process::{child_should_reset_sigint, entries, entry, usage};
 use crate::platform::LaunchOptions;
 use crate::types::{JobSample, ProcId};
@@ -136,9 +137,11 @@ impl Job {
         Ok(self.exit_code)
     }
 
-    /// Measure the tree. GPU counters do not exist on macOS, so `with_gpu` changes nothing and the
-    /// GPU fields stay 0 (unified memory is already part of the footprint).
-    pub fn sample(&mut self, _with_gpu: bool) -> Result<JobSample> {
+    /// Measure the tree. With `with_gpu`, `gpu_util_percent` is the machine-wide GPU busy % from
+    /// IOKit: macOS has no per-process GPU counter, so it is attributed to the job while it runs.
+    /// Per-job VRAM stays 0 (unified memory is already part of the footprint). An unreadable
+    /// counter gives 0 (fail open).
+    pub fn sample(&mut self, with_gpu: bool) -> Result<JobSample> {
         let all = entries();
         let live: HashMap<u32, ProcId> = all.iter().map(|e| (e.pid, e.id())).collect();
         let mut members: HashSet<ProcId> = HashSet::new();
@@ -176,6 +179,7 @@ impl Job {
             cpu_time_ms: tracked_ns.max(self.root_cpu_ns) / 1_000_000,
             working_set_mb: footprint >> 20,
             peak_commit_mb: self.peak_footprint >> 20,
+            gpu_util_percent: if with_gpu { gpu::read().map_or(0.0, |g| g.busy_percent) } else { 0.0 },
             ..JobSample::default()
         })
     }

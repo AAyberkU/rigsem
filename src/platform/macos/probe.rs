@@ -2,6 +2,7 @@
 
 use super::doctor::apple_gpu;
 use super::process::entries;
+use super::gpu;
 use super::{logical_cpus, mib, sysctl_u64};
 use crate::config::Config;
 use crate::types::{GpuInfo, GpuSnapshot, SystemSnapshot};
@@ -35,14 +36,15 @@ impl Probe {
             if let Some(total) = self.vram_total_override_mb {
                 info.dedicated_total_mb = total;
             }
-            // Unified memory: the GPU's memory is part of RAM use, so there is no separate counter.
-            GpuSnapshot { info, dedicated_used_mb: 0 }
+            // Unified memory: this is RAM the GPU holds. It is shown as "used VRAM" only; admission
+            // ignores it for integrated GPUs, so it is not counted twice against RAM.
+            GpuSnapshot { info, dedicated_used_mb: gpu::read().map_or(0, |g| g.memory_mb) }
         });
         Ok(SystemSnapshot { ram_total_mb, ram_available_mb, logical_cpus: logical_cpus(), gpu })
     }
 
     /// Name of a running game (a process name from `gpu.game_processes`), or None.
-    /// `exclude` = PIDs of rigsem jobs (never a game). There is no GPU-utilisation detection.
+    /// `exclude` = PIDs of rigsem jobs (never a game). GPU utilisation is not used (it is machine-wide).
     pub fn detect_game(&mut self, exclude: &[u32]) -> Result<Option<String>> {
         if self.games.is_empty() {
             return Ok(None);

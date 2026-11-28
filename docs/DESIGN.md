@@ -154,11 +154,19 @@ untested.
     `adapter_id` `apple-unified`, `dedicated_total_mb` 0 and `integrated` true. Admission then
     charges VRAM requests to RAM, which is correct for unified memory. On Intel Macs there is no
     GPU entry (it could be discrete and this layer does not tell); VRAM is still charged to RAM.
-  - GPU used: not measured. There is no cheap counter that works without root, so
-    `dedicated_used_mb`, per-job VRAM and GPU busy % are 0. GPU memory a job allocates is part of
-    its physical footprint, so RAM measurement already sees it.
+  - GPU used and busy: IOKit, no root (`src/platform/macos/gpu.rs`, linked against the IOKit
+    and CoreFoundation frameworks, no extra crate). `IOServiceGetMatchingServices` on
+    `IOAccelerator`, then `IORegistryEntryCreateCFProperty("PerformanceStatistics")` gives
+    `Device Utilization %` (0-100) and `In use system memory` (bytes). `In use system memory` is
+    RAM the GPU holds; it fills `dedicated_used_mb` for display only. Admission ignores it for an
+    integrated GPU (VRAM counts as RAM), so it is not charged twice. Per-process GPU counters do
+    not exist on macOS, so `Job::sample(with_gpu)` reports the machine-wide busy % as the job's
+    `gpu_util_percent` while the job runs (like a single job on Windows). It is an upper bound: it
+    includes the desktop and other programs. Per-job VRAM stays 0 (a job's GPU memory is already
+    in its footprint). When IOKit fails, busy % is 0 and nothing is printed (fail open).
 - **Game detection.** A running process whose name (`pbi_name`, `.exe` ignored, case-insensitive)
-  matches `gpu.game_processes`. `gpu.game_gpu_threshold_percent` has no effect.
+  matches `gpu.game_processes`. `gpu.game_gpu_threshold_percent` has no effect: it needs a per-process
+  GPU counter, and the machine-wide busy % cannot tell a game from the desktop or from a rigsem job.
 - **Job::spawn.** `std::process::Command` (inherited stdio, cwd, env). Between `fork` and `exec`
   the child calls `setpriority(PRIO_PROCESS, 0, 10)` when `below_normal` and
   `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY)` when `low_io_priority`.
@@ -183,8 +191,8 @@ untested.
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
-  measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and a note that GPU
-  busy % is not measured.
+  measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
+  GPU counters are readable (informational: unreadable only means GPU busy % is unknown).
 
 ## Ledger
 
