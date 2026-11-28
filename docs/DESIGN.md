@@ -276,6 +276,17 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
    holds the queue. Its reasons are computed with the same capacity and fit checks. Games are only
    detected for heavy-GPU candidates; for other candidates a heavy older ticket that fits
    everything else counts as waiting for a game when `gpu.defer_for_games` is on.
+   Older jobs that fit go first: each wrapper decides on its own snapshot, so without this a
+   younger job could start before an older one of the same size only because its snapshot showed
+   a little more free memory. Before admitting the candidate, the older waiting tickets that
+   would start right now (same snapshot, the capacity, fit, exclusive, idle, heavy-slot and game
+   rules, and the starvation hold among themselves) are reserved virtually, in queue order. The
+   candidate is admitted only if it still fits after those reservations; otherwise it waits with
+   `queue: 1 older job fits first`. Older tickets that do not fit now (including oversized ones
+   while anything runs, and heavy ones that wait for the slot or a game) reserve nothing, so
+   backfill past them still works. Games are only detected for heavy-GPU candidates; for other
+   candidates a heavy older ticket reserves nothing while `gpu.defer_for_games` is on. A starved
+   older ticket gives the starvation reason above instead.
 5. **Idle rule.** Memory held by programs outside rigsem must not make the queue wait forever.
    When no rigsem job runs, the candidate is the oldest waiting ticket and it has waited longer
    than `queue.idle_admit_s` (default 600; 0 disables), it is admitted even though the real
@@ -287,7 +298,8 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
 6. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
    blocking check, e.g. `RAM: needs 8.0 GB, 3.2 GB free`, `VRAM: needs 6.0 GB, 2.9 GB free`,
    `CPU: needs 8 threads, 4 free`, `GPU: heavy slot busy (python:train.py)`,
-   `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`.
+   `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`,
+   `queue: 2 older jobs fit first`.
 
 ## Kinds
 

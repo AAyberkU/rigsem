@@ -23,6 +23,13 @@ may change between minor versions; every such change is listed here.
   measurement (a very short job, or a Mac without per-process GPU counters) keeps the GPU class it
   was planned with instead of teaching None. Older records count as measured.
 
+### Fixed
+
+- Queue order near a capacity limit: a younger job no longer starts before an older job that
+  fits right now only because its own snapshot showed a little more free memory. Older jobs that
+  would start are reserved first, in queue order; the younger job waits with
+  `queue: 1 older job fits first`. Backfill past older jobs that do not fit is unchanged.
+
 ## [0.1.0] - 2026-11-28
 
 First release.

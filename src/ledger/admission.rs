@@ -140,6 +140,13 @@ pub fn decide(
     });
     if place.held {
         reasons.push(format!("queue: {} first", count(place.older, "older job", "older jobs")));
+    } else if reasons.is_empty() && place.older > 0 {
+        let env = Env::new(candidate, snap, game, cfg, now_ms);
+        let first = fits_first(candidate, &queue[..place.older], running, &env);
+        if first > 0 {
+            let verb = if first == 1 { "fits" } else { "fit" };
+            reasons.push(format!("queue: {} {verb} first", count(first, "older job", "older jobs")));
+        }
     }
 
     // Only real free memory is short (no other reason): memory held by programs outside
@@ -148,7 +155,7 @@ pub fn decide(
         && reasons.len() == blocks.len()
         && blocks.iter().all(|b| b.real_memory)
         && ledger_fits(req, running, &cap);
-    if only_real_memory && idle_admit(candidate, running, &place, cfg, now_ms) {
+    if only_real_memory && idle_admit(candidate, running, place.older == 0, cfg, now_ms) {
         return Decision::AdmitIdle { short: short_memory(&blocks) };
     }
 
@@ -161,12 +168,76 @@ pub fn decide(
 
 /// The idle rule: no rigsem job runs, the candidate is the oldest waiting ticket and it has
 /// waited longer than `queue.idle_admit_s` (0 disables).
-fn idle_admit(candidate: &Ticket, running: &[Ticket], place: &QueuePlace, cfg: &Config, now_ms: i64) -> bool {
+fn idle_admit(candidate: &Ticket, running: &[Ticket], oldest: bool, cfg: &Config, now_ms: i64) -> bool {
     let limit_ms = i64::try_from(cfg.queue.idle_admit_s.saturating_mul(1000)).unwrap_or(i64::MAX);
-    cfg.queue.idle_admit_s > 0
-        && running.is_empty()
-        && place.older == 0
-        && now_ms.saturating_sub(candidate.enqueued_at_ms) > limit_ms
+    cfg.queue.idle_admit_s > 0 && running.is_empty() && oldest && now_ms.saturating_sub(candidate.enqueued_at_ms) > limit_ms
+}
+
+/// What the checks of one decision share.
+struct Env<'a> {
+    snap: &'a SystemSnapshot,
+    game: Option<&'a str>,
+    /// False when `game` is None only because nobody looked: games are detected for heavy-GPU
+    /// candidates, so for other candidates a game may run while `gpu.defer_for_games` is on.
+    game_known: bool,
+    cfg: &'a Config,
+    now_ms: i64,
+}
+
+impl<'a> Env<'a> {
+    fn new(candidate: &Ticket, snap: &'a SystemSnapshot, game: Option<&'a str>, cfg: &'a Config, now_ms: i64) -> Self {
+        let game_known = game.is_some() || candidate.request.gpu == GpuClass::Heavy || !cfg.gpu.defer_for_games;
+        Env { snap, game, game_known, cfg, now_ms }
+    }
+}
+
+/// FIFO for jobs that fit: the older waiting tickets that would start right now (same rules,
+/// the candidate's snapshot) are reserved virtually, in queue order. Returns how many were
+/// reserved when the candidate no longer fits after them, else 0.
+fn fits_first(candidate: &Ticket, older: &[Ticket], running: &[Ticket], env: &Env) -> usize {
+    let mut sim = running.to_vec();
+    let mut still_waiting: Vec<&Ticket> = Vec::new();
+    for (i, t) in older.iter().enumerate() {
+        match starts_now(t, i == 0, &still_waiting, &sim, env) {
+            Some(exclusive) => sim.push(Ticket { exclusive, usage: LiveUsage::default(), ..t.clone() }),
+            None => still_waiting.push(t),
+        }
+    }
+    let reserved = sim.len() - running.len();
+    if reserved == 0 || starts_now(candidate, false, &[], &sim, env).is_some() { 0 } else { reserved }
+}
+
+/// Would waiting ticket `t` start now beside `running`? Some(exclusive) when it would.
+/// `oldest`: no older ticket waits (the idle rule may apply). `older_waiting`: the older
+/// tickets that stay waiting (a starved one may hold `t`).
+fn starts_now(t: &Ticket, oldest: bool, older_waiting: &[&Ticket], running: &[Ticket], env: &Env) -> Option<bool> {
+    let cap = capacity(env.snap, running, env.cfg);
+    let req = &t.request;
+    if req.gpu == GpuClass::Heavy && (env.game.is_some() || !env.game_known) {
+        return None;
+    }
+    let exclusive = !oversized_parts(req, &cap).is_empty();
+    if exclusive {
+        if !running.is_empty() {
+            return None;
+        }
+    } else {
+        if running.iter().any(|r| r.exclusive) {
+            return None;
+        }
+        let blocks = fit_reasons(req, running, &cap);
+        let idle = !blocks.is_empty()
+            && blocks.iter().all(|b| b.real_memory)
+            && ledger_fits(req, running, &cap)
+            && idle_admit(t, running, oldest, env.cfg, env.now_ms);
+        if !blocks.is_empty() && !idle {
+            return None;
+        }
+    }
+    let held = held_by_starved(t, older_waiting.iter().copied(), env.now_ms, env.cfg.queue.starvation_s, |o| {
+        blocked_only_by_gpu(o, running, &cap, env.game, env.cfg)
+    });
+    (!held).then_some(exclusive)
 }
 
 /// "only 3.1 GB RAM is free", "only 3.1 GB RAM and 2.0 GB VRAM are free".
@@ -324,15 +395,24 @@ impl QueuePlace {
         let index = queue.iter().position(|t| t.id == candidate.id);
         let older = &queue[..index.unwrap_or(queue.len())];
         let waiting_total = queue.len() + usize::from(index.is_none());
-        let starvation_ms = i64::try_from(starvation_s.saturating_mul(1000)).unwrap_or(i64::MAX);
-        // A starved older ticket holds the candidate. Exception: the candidate needs no GPU and
-        // the older ticket waits only for the GPU (heavy slot or game); holding back a job that
-        // uses neither the slot nor VRAM cannot help it.
-        let needs_gpu = candidate.request.gpu == GpuClass::Heavy || candidate.request.vram_mb > 0;
-        let held =
-            older.iter().any(|t| now_ms.saturating_sub(t.enqueued_at_ms) > starvation_ms && (needs_gpu || !gpu_only(t)));
+        let held = held_by_starved(candidate, older, now_ms, starvation_s, gpu_only);
         QueuePlace { position: to_u32(older.len() + 1), waiting_total: to_u32(waiting_total), older: older.len(), held }
     }
+}
+
+/// A starved older ticket holds `t`. Exception: `t` needs no GPU and the older ticket waits
+/// only for the GPU (heavy slot or game); holding back a job that uses neither the slot nor
+/// VRAM cannot help it.
+fn held_by_starved<'a>(
+    t: &Ticket,
+    older: impl IntoIterator<Item = &'a Ticket>,
+    now_ms: i64,
+    starvation_s: u64,
+    gpu_only: impl Fn(&Ticket) -> bool,
+) -> bool {
+    let starvation_ms = i64::try_from(starvation_s.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let needs_gpu = t.request.gpu == GpuClass::Heavy || t.request.vram_mb > 0;
+    older.into_iter().any(|o| now_ms.saturating_sub(o.enqueued_at_ms) > starvation_ms && (needs_gpu || !gpu_only(o)))
 }
 
 fn cpu_threads(logical: u32, oversubscribe: f64) -> u32 {

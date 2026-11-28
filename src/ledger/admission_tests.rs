@@ -862,3 +862,225 @@ fn idle_rule_does_not_apply_otherwise() {
     let d = decide(&heavy, std::slice::from_ref(&heavy), &[], &crowded(), Some("GTA5.exe"), &Config::default(), NOW);
     assert_eq!(d, wait(1, 1, &[ram_reason, "GPU: waiting while a game runs (GTA5.exe)"]));
 }
+
+// ---------------------------------------------------------------------------------------------
+// FIFO for jobs that fit: older tickets that would start now are reserved first
+
+#[test]
+fn decide_fits_first_table() {
+    let gb4 = res(4 * GB, 0, 1, GpuClass::None);
+    let starve_ms = 300 * 1000;
+    // 4.5 GB really free beside a 4 GB lease that uses what it holds (ledger: 5.5 GB free).
+    let boundary = machine(5 * GB, 0);
+    let lease = || vec![running(9, "a", gb4)];
+    let heavy_old = res(6 * GB, 2 * GB, 1, GpuClass::Heavy);
+    let defer = || cfg_with(|c| c.gpu.defer_for_games = true);
+    let cases = vec![
+        Case {
+            name: "equal size at the boundary: the old job is admitted",
+            snap: boundary.clone(),
+            running: lease(),
+            queue: vec![waiting(1, gb4, NOW - 1000), waiting(2, gb4, NOW)],
+            candidate: 1,
+            ..Case::default()
+        },
+        Case {
+            name: "equal size at the boundary: the young job waits for the old one",
+            snap: boundary.clone(),
+            running: lease(),
+            queue: vec![waiting(1, gb4, NOW - 1000), waiting(2, gb4, NOW)],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["queue: 1 older job fits first"] },
+            ..Case::default()
+        },
+        Case {
+            name: "backfill: the old job does not fit, the young one does",
+            snap: boundary.clone(),
+            running: lease(),
+            queue: vec![waiting(1, res(5 * GB, 0, 1, GpuClass::None), NOW - 1000), waiting(2, gb4, NOW)],
+            candidate: 2,
+            ..Case::default()
+        },
+        Case {
+            name: "both fit together",
+            snap: boundary.clone(),
+            running: lease(),
+            queue: vec![
+                waiting(1, res(3 * GB, 0, 1, GpuClass::None), NOW - 1000),
+                waiting(2, res(GB, 0, 1, GpuClass::None), NOW),
+            ],
+            candidate: 2,
+            ..Case::default()
+        },
+        Case {
+            name: "the CPU budget is reserved too",
+            queue: vec![
+                waiting(1, res(GB, 0, 10, GpuClass::None), NOW - 1000),
+                waiting(2, res(GB, 0, 10, GpuClass::None), NOW),
+            ],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["queue: 1 older job fits first"] },
+            ..Case::default()
+        },
+        Case {
+            name: "several older jobs fit and together leave too little",
+            queue: vec![
+                waiting(1, gb4, NOW - 30),
+                waiting(2, gb4, NOW - 20),
+                waiting(3, gb4, NOW - 10), // does not fit after the first two
+                waiting(4, res(2 * GB, 0, 1, GpuClass::None), NOW),
+            ],
+            candidate: 4,
+            expect: Expect::Wait { position: 4, total: 4, reasons: &["queue: 2 older jobs fit first"] },
+            ..Case::default()
+        },
+        Case {
+            name: "several older jobs fit and a small job still backfills past one that does not",
+            queue: vec![
+                waiting(1, gb4, NOW - 30),
+                waiting(2, gb4, NOW - 20),
+                waiting(3, gb4, NOW - 10),
+                waiting(4, res(GB, 0, 1, GpuClass::None), NOW),
+            ],
+            candidate: 4,
+            ..Case::default()
+        },
+        Case {
+            name: "a shortage of its own is the only reason",
+            snap: boundary.clone(),
+            running: lease(),
+            queue: vec![waiting(1, gb4, NOW - 1000), waiting(2, res(5 * GB, 0, 1, GpuClass::None), NOW)],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["RAM: needs 5.0 GB, 4.5 GB free"] },
+            ..Case::default()
+        },
+        // Starvation.
+        Case {
+            name: "a starved old job that fits gives the starvation reason only",
+            snap: boundary.clone(),
+            running: lease(),
+            queue: vec![waiting(1, gb4, NOW - starve_ms - 1), waiting(2, gb4, NOW)],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["queue: 1 older job first"] },
+            ..Case::default()
+        },
+        // Exclusive.
+        Case {
+            name: "an oversized old job starts alone on an empty ledger, so the young one waits",
+            queue: vec![waiting(1, res(12 * GB, 0, 1, GpuClass::None), NOW - 1000), waiting(2, small(), NOW)],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["queue: 1 older job fits first"] },
+            ..Case::default()
+        },
+        Case {
+            name: "an oversized old job cannot start while jobs run: backfill",
+            running: vec![running(9, "a", small())],
+            queue: vec![waiting(1, res(12 * GB, 0, 1, GpuClass::None), NOW - 1000), waiting(2, small(), NOW)],
+            candidate: 2,
+            ..Case::default()
+        },
+        // Heavy GPU and games.
+        Case {
+            name: "an old heavy job takes the heavy slot first",
+            queue: vec![
+                waiting(1, res(GB, GB, 1, GpuClass::Heavy), NOW - 1000),
+                waiting(2, res(GB, GB, 1, GpuClass::Heavy), NOW),
+            ],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["queue: 1 older job fits first"] },
+            ..Case::default()
+        },
+        Case {
+            name: "an old heavy job that fits holds RAM a CPU job needs",
+            queue: vec![waiting(1, heavy_old, NOW - 1000), waiting(2, gb4, NOW)],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["queue: 1 older job fits first"] },
+            ..Case::default()
+        },
+        Case {
+            name: "an old heavy job behind a busy heavy slot is passed",
+            running: vec![running(9, "train", res(GB, GB, 1, GpuClass::Heavy))],
+            queue: vec![waiting(1, heavy_old, NOW - 1000), waiting(2, gb4, NOW)],
+            candidate: 2,
+            ..Case::default()
+        },
+        Case {
+            name: "an old heavy job waiting for a game is passed",
+            game: Some("GTA5.exe"),
+            queue: vec![waiting(1, heavy_old, NOW - 1000), waiting(2, gb4, NOW)],
+            candidate: 2,
+            ..Case::default()
+        },
+        Case {
+            name: "with game deferral a CPU job cannot know about games and passes an old heavy job",
+            cfg: defer(),
+            queue: vec![waiting(1, heavy_old, NOW - 1000), waiting(2, gb4, NOW)],
+            candidate: 2,
+            ..Case::default()
+        },
+        Case {
+            name: "with game deferral a heavy candidate knows there is no game",
+            cfg: defer(),
+            queue: vec![
+                waiting(1, res(GB, GB, 1, GpuClass::Heavy), NOW - 1000),
+                waiting(2, res(GB, GB, 1, GpuClass::Heavy), NOW),
+            ],
+            candidate: 2,
+            expect: Expect::Wait { position: 2, total: 2, reasons: &["queue: 1 older job fits first"] },
+            ..Case::default()
+        },
+    ];
+    for case in &cases {
+        check(case);
+    }
+}
+
+#[test]
+fn fits_first_skips_an_older_job_held_by_a_starved_one() {
+    // The heavy slot is busy, so the starved heavy job waits only for the GPU. It holds the
+    // light GPU job (which needs VRAM) but not the CPU job; the light job therefore does not
+    // start and must not hold the CPU job either.
+    let slot_busy = [running(9, "train", res(GB, GB, 1, GpuClass::Heavy))];
+    let snap = machine(5 * GB + 512, 0); // 5 GB really free
+    let light = waiting(2, res(4 * GB, 512, 1, GpuClass::Light), NOW - 1000);
+    let cpu_job = waiting(3, res(4 * GB, 0, 1, GpuClass::None), NOW);
+    let cfg = Config::default();
+    let decide_cpu = |heavy_enqueued: i64| {
+        let heavy = waiting(1, res(2 * GB, 2 * GB, 1, GpuClass::Heavy), heavy_enqueued);
+        let queue = [heavy, light.clone(), cpu_job.clone()];
+        decide(&cpu_job, &queue, &slot_busy, &snap, None, &cfg, NOW)
+    };
+    assert_eq!(decide_cpu(STARVED), Decision::Admit { exclusive: false });
+    // Not starved: the light job is about to start, so the CPU job waits for it.
+    assert_eq!(
+        decide_cpu(NOW - 2000),
+        Decision::Wait(WaitInfo { position: 3, waiting_total: 3, reasons: vec!["queue: 1 older job fits first".into()] })
+    );
+}
+
+#[test]
+fn fits_first_counts_an_old_job_the_idle_rule_would_start() {
+    // Nothing of rigsem runs and 3.0 GB is really free. The old 4 GB job has waited past
+    // `queue.idle_admit_s`, so it starts at its next poll; the young 2 GB job waits for it.
+    // With the defaults such a job has also starved (600 s > 300 s) and the starvation reason
+    // wins, so a long starvation limit isolates the idle rule here.
+    let patient = cfg_with(|c| c.queue.starvation_s = 3600);
+    let young = waiting(2, res(2 * GB, 0, 1, GpuClass::None), NOW);
+    let go = |old_enqueued: i64, cfg: &Config| {
+        let queue = [waiting(1, res(4 * GB, 0, 1, GpuClass::None), old_enqueued), young.clone()];
+        decide(&young, &queue, &[], &crowded(), None, cfg, NOW)
+    };
+    let fits_first =
+        Decision::Wait(WaitInfo { position: 2, waiting_total: 2, reasons: vec!["queue: 1 older job fits first".into()] });
+    assert_eq!(go(NOW - IDLE_LIMIT_MS - 1, &patient), fits_first);
+    let starved =
+        Decision::Wait(WaitInfo { position: 2, waiting_total: 2, reasons: vec!["queue: 1 older job first".into()] });
+    assert_eq!(go(NOW - IDLE_LIMIT_MS - 1, &Config::default()), starved);
+    // Not due yet, or the idle rule is off: the old job does not start, so the young one may.
+    assert_eq!(go(NOW - IDLE_LIMIT_MS, &patient), Decision::Admit { exclusive: false });
+    let off = cfg_with(|c| {
+        c.queue.starvation_s = 3600;
+        c.queue.idle_admit_s = 0;
+    });
+    assert_eq!(go(NOW - IDLE_LIMIT_MS - 1, &off), Decision::Admit { exclusive: false });
+}
