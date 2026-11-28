@@ -9,7 +9,7 @@ may change between minor versions; every such change is listed here.
 
 ### Added
 
-- Linux support (x64, tested on CachyOS with NVIDIA and an AMD APU): RAM from `MemAvailable`, capped
+- Linux support by @KkelebekK in #6 (x64, tested on CachyOS with NVIDIA and an AMD APU): RAM from `MemAvailable`, capped
   by rigsem's cgroup v2 memory limit; process-tree sampling from `/proc` by PID plus start time, with
   PSS memory; nice +10, best-effort I/O level 7 and `cpu.reserve_threads` through the child's affinity;
   Ctrl+C passthrough; NVIDIA VRAM and GPU % per process through NVML (loaded at run time, no build
@@ -17,6 +17,16 @@ may change between minor versions; every such change is listed here.
   woken; game detection by name (Wine and Proton `.exe` names too) or per-process GPU use; the Claude
   Code hook. `low_memory_priority` has no Linux equivalent and is ignored. CI runs fmt, clippy and
   tests on `ubuntu-latest`.
+
+## [0.2.1] - 2026-11-29
+
+macOS release archives and installer by @Bilaxten in #5.
+
+### Added
+
+- macOS release archives (`rigsem-aarch64-apple-darwin.tar.gz`, and an untested
+  `rigsem-x86_64-apple-darwin.tar.gz`, each with a `.sha256` file) and `install.sh`, a `curl | sh`
+  installer that checks the SHA-256 and installs `rigsem` into `~/.local/bin`.
 
 ### Fixed
 

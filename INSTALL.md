@@ -30,7 +30,16 @@ $env:Path += ";$env:LOCALAPPDATA\Programs\rigsem"
 
 Alternative, if Rust is installed: `cargo install rigsem`.
 
-**macOS.** There is no release binary yet. Install Rust with the official installer
+**macOS.** Preferred (release build, SHA-256 verified):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | sh
+```
+
+This puts `rigsem` in `~/.local/bin`. If that folder is not on `PATH`, the script prints the line
+to add (`export PATH="$HOME/.local/bin:$PATH"` in `~/.zshrc`); it does not edit shell files. For
+the current terminal run that `export` line. The binary is for Apple Silicon; the Intel build is
+untested. Alternative: install Rust with the official installer
 (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y`; `-y` accepts the
 defaults without prompting. Then open a new terminal or run `. "$HOME/.cargo/env"`) and run `cargo install rigsem`. Make sure `~/.cargo/bin` is on `PATH`. Use `cargo`, `rigsem doctor`
 and `rigsem run -- echo hello` from the steps below; the PowerShell lines are Windows only.
@@ -95,7 +104,8 @@ Useful choices to offer: hold heavy GPU jobs while a game runs (`gpu.defer_for_g
 
 ## Uninstall
 
-On macOS and Linux run `cargo uninstall rigsem` and delete `~/.config/rigsem` and `~/.local/share/rigsem`.
+On macOS delete `~/.local/bin/rigsem` (or run `cargo uninstall rigsem` if you installed with cargo) and delete `~/.config/rigsem` and `~/.local/share/rigsem`.
+On Linux run `cargo uninstall rigsem` and delete `~/.config/rigsem` and `~/.local/share/rigsem`.
 On Windows delete `%LOCALAPPDATA%\Programs\rigsem`, remove that folder from the user `PATH`, delete
 `%APPDATA%\rigsem` and `%LOCALAPPDATA%\rigsem`, and run
 `claude plugin uninstall rigsem@rigsem` if the plugin was installed. Ask the user before deleting.

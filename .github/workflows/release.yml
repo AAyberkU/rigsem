@@ -47,9 +47,42 @@ jobs:
             dist/rigsem-${{ matrix.target }}.zip.sha256
           if-no-files-found: error
 
+  build-macos:
+    name: Build ${{ matrix.target }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          target='${{ matrix.target }}'
+          dir="dist/rigsem-$target"
+          mkdir -p "$dir"
+          cp "target/$target/release/rigsem" README.md LICENSE "$dir/"
+          tar -czf "dist/rigsem-$target.tar.gz" -C "$dir" rigsem README.md LICENSE
+          shasum -a 256 "dist/rigsem-$target.tar.gz" | cut -d ' ' -f 1 | tr -d '\n' > "dist/rigsem-$target.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rigsem-${{ matrix.target }}
+          path: |
+            dist/rigsem-${{ matrix.target }}.tar.gz
+            dist/rigsem-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -72,7 +105,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/*.zip dist/*.sha256 \
+          gh release create "$TAG" dist/*.zip dist/*.tar.gz dist/*.sha256 \
             --title "rigsem $TAG" \
             --notes-file notes.md \
             --verify-tag
