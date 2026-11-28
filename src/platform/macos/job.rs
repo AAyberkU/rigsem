@@ -44,6 +44,9 @@ pub struct Job {
     /// Last seen CPU time of every process that was ever a member, ns. Finished members stay.
     tracked: HashMap<ProcId, u64>,
     peak_footprint: u64,
+    /// GPU time per member PID (ns) and the time of the previous GPU sample.
+    gpu_prev: HashMap<u32, u64>,
+    gpu_last: std::time::Instant,
 }
 
 impl Job {
@@ -79,7 +82,15 @@ impl Job {
             eprintln!("rigsem: warning: could not lower the job's priority; it runs at normal priority");
         }
         let root = ProcId { pid, start_time: entry(pid).map_or(0, |e| e.start_time) };
-        Ok(Job { root, exit_code: None, root_cpu_ns: 0, tracked: HashMap::new(), peak_footprint: 0 })
+        Ok(Job {
+            root,
+            exit_code: None,
+            root_cpu_ns: 0,
+            tracked: HashMap::new(),
+            peak_footprint: 0,
+            gpu_prev: HashMap::new(),
+            gpu_last: std::time::Instant::now(),
+        })
     }
 
     pub fn root(&self) -> ProcId {
@@ -137,10 +148,28 @@ impl Job {
         Ok(self.exit_code)
     }
 
-    /// Measure the tree. With `with_gpu`, `gpu_util_percent` is the machine-wide GPU busy % from
-    /// IOKit: macOS has no per-process GPU counter, so it is attributed to the job while it runs.
-    /// Per-job VRAM stays 0 (unified memory is already part of the footprint). An unreadable
-    /// counter gives 0 (fail open).
+    /// GPU busy % of the job: GPU time of the user clients created by the members, over wall time.
+    /// The driver adds GPU time to the counter in chunks every few seconds, so a window without a
+    /// change is not "0%" while a member holds a GPU client: it is NaN (no information yet) and the
+    /// next change is averaged over the whole time since the last one. NaN also when the machine
+    /// has no such clients at all (unmeasured). Members without any GPU client use 0%.
+    fn gpu_percent(&mut self, procs: &[ProcId]) -> f32 {
+        let Some(now) = gpu::gpu_time_by_pid() else { return f32::NAN };
+        let mine: HashMap<u32, u64> = procs.iter().filter_map(|p| now.get(&p.pid).map(|&ns| (p.pid, ns))).collect();
+        // Members were born after the job started, so a PID missing from the previous sample counts from 0.
+        let delta: u64 = mine.iter().map(|(pid, ns)| ns.saturating_sub(self.gpu_prev.get(pid).copied().unwrap_or(0))).sum();
+        self.gpu_prev = mine;
+        if delta == 0 && !self.gpu_prev.is_empty() {
+            return f32::NAN;
+        }
+        let wall_ns = self.gpu_last.elapsed().as_nanos() as u64;
+        self.gpu_last = std::time::Instant::now();
+        gpu::percent_of(delta, wall_ns)
+    }
+
+    /// Measure the tree. With `with_gpu`, `gpu_util_percent` is the job's own GPU busy %
+    /// (per-process GPU time from IOKit), NaN when it cannot be measured. Per-job VRAM stays 0
+    /// (unified memory is already part of the footprint).
     pub fn sample(&mut self, with_gpu: bool) -> Result<JobSample> {
         let all = entries();
         let live: HashMap<u32, ProcId> = all.iter().map(|e| (e.pid, e.id())).collect();
@@ -174,12 +203,13 @@ impl Job {
         procs.sort_by_key(|p| p.pid);
         self.peak_footprint = self.peak_footprint.max(footprint);
         let tracked_ns: u64 = self.tracked.values().sum();
+        let gpu_util_percent = if with_gpu { self.gpu_percent(&procs) } else { 0.0 };
         Ok(JobSample {
             procs,
             cpu_time_ms: tracked_ns.max(self.root_cpu_ns) / 1_000_000,
             working_set_mb: footprint >> 20,
             peak_commit_mb: self.peak_footprint >> 20,
-            gpu_util_percent: if with_gpu { gpu::read().map_or(0.0, |g| g.busy_percent) } else { 0.0 },
+            gpu_util_percent,
             ..JobSample::default()
         })
     }

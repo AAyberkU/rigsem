@@ -164,19 +164,31 @@ untested.
     `adapter_id` `apple-unified`, `dedicated_total_mb` 0 and `integrated` true. Admission then
     charges VRAM requests to RAM, which is correct for unified memory. On Intel Macs there is no
     GPU entry (it could be discrete and this layer does not tell); VRAM is still charged to RAM.
-  - GPU used and busy: IOKit, no root (`src/platform/macos/gpu.rs`, linked against the IOKit
-    and CoreFoundation frameworks, no extra crate). `IOServiceGetMatchingServices` on
-    `IOAccelerator`, then `IORegistryEntryCreateCFProperty("PerformanceStatistics")` gives
-    `Device Utilization %` (0-100) and `In use system memory` (bytes). `In use system memory` is
-    RAM the GPU holds; it fills `dedicated_used_mb` for display only. Admission ignores it for an
-    integrated GPU (VRAM counts as RAM), so it is not charged twice. Per-process GPU counters do
-    not exist on macOS, so `Job::sample(with_gpu)` reports the machine-wide busy % as the job's
-    `gpu_util_percent` while the job runs (like a single job on Windows). It is an upper bound: it
-    includes the desktop and other programs. Per-job VRAM stays 0 (a job's GPU memory is already
-    in its footprint). When IOKit fails, busy % is 0 and nothing is printed (fail open).
+  - GPU used: IOKit, no root (`src/platform/macos/gpu.rs`, linked against the IOKit and
+    CoreFoundation frameworks, no extra crate). `IOServiceGetMatchingServices` on `IOAccelerator`,
+    then `IORegistryEntryCreateCFProperty("PerformanceStatistics")` gives `In use system memory`
+    (bytes), which fills `dedicated_used_mb` for display only. Admission ignores it for an integrated
+    GPU (VRAM counts as RAM), so it is not charged twice. Per-job VRAM stays 0 (a job's GPU memory is
+    already in its footprint). When IOKit fails, the value is 0 and nothing is printed (fail open).
+  - GPU busy % of a job is per process. Every process that uses the GPU holds `AGXDeviceUserClient`
+    objects (children of the accelerator in the `IOService` plane; a class match does not find them)
+    with `IOUserClientCreator` = `pid 609, WindowServer` and `AppUsage`, an array of dictionaries
+    with `accumulatedGPUTime` in nanoseconds. One walk sums that per creator PID
+    (`gpu::gpu_time_by_pid`, about 0.1-3 ms). `Job::sample(with_gpu)` sums the delta of the job's
+    members since the last counted sample and divides by the wall time, capped at 100. The driver
+    adds to the counter in chunks every few seconds, so a window in which a member holds a client but
+    the counter did not move is "no information" (NaN, skipped by the runner) and the next change is
+    averaged over the whole time since the previous one; a GPU time not yet flushed when the job
+    exits is lost, so jobs shorter than a few seconds read low. Members without any client read 0 %.
+    When the machine has no such clients (Intel/AMD Macs, other class names) the value is NaN: the
+    job's GPU load is unmeasured, nothing is learned from the machine-wide counter, and the GPU
+    class comes from `--gpu`, history or the defaults. A job's GPU % no longer includes the desktop
+    or other programs.
 - **Game detection.** A running process whose name (`pbi_name`, `.exe` ignored, case-insensitive)
-  matches `gpu.game_processes`. `gpu.game_gpu_threshold_percent` has no effect: it needs a per-process
-  GPU counter, and the machine-wide busy % cannot tell a game from the desktop or from a rigsem job.
+  matches `gpu.game_processes`. Else, if `gpu.game_gpu_threshold_percent > 0`, a process that is not
+  in `exclude`, not rigsem itself and not `WindowServer`, whose GPU time since the previous check
+  (one walk per `detect_game` call) is at least that share of the wall time; the busiest wins. The
+  first check only takes the baseline. Without GPU clients only names count.
 - **Job::spawn.** `std::process::Command` (inherited stdio, cwd, env). Between `fork` and `exec`
   the child calls `setpriority(PRIO_PROCESS, 0, 10)` when `below_normal` and
   `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY)` when `low_io_priority`.
@@ -202,7 +214,8 @@ untested.
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
   measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
-  GPU counters are readable (informational: unreadable only means GPU busy % is unknown).
+  GPU counters and the per-process GPU time are readable (informational: unavailable only means a
+  job's GPU load is unmeasured).
 
 ## Ledger
 

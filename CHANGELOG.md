@@ -9,13 +9,16 @@ may change between minor versions; every such change is listed here.
 
 ### Added
 
+- macOS: the GPU % of a job is now its own GPU time (per-process, from the accelerator's IOKit user
+  clients), not the machine-wide busy %. A CPU-only job next to a video or game is no longer
+  learned as `gpu heavy`; where the clients do not exist the GPU class is left unmeasured.
+  `gpu.game_gpu_threshold_percent` now works on macOS.
 - macOS support (Apple Silicon tested, Intel untested): RAM and CPU measurement, process-tree
   sampling by PID plus start time, nice +10 and utility I/O priority, Ctrl+C passthrough, the Apple
   GPU as an integrated adapter (VRAM requests count as RAM), and the Claude Code hook. GPU busy %
-  and GPU memory from IOKit (machine-wide, no root), available RAM that stops the queue before
+  and GPU memory from IOKit (no root), available RAM that stops the queue before
   macOS swaps (free + purgeable + file cache, minus a 5 % reserve and swap growth, capped by
-  `kern.memorystatus_level`), but no thread reservation (`cpu.reserve_threads`) and no GPU-based game
-  detection there. CI runs fmt, clippy and
+  `kern.memorystatus_level`), but no thread reservation (`cpu.reserve_threads`). CI runs fmt, clippy and
   tests on `macos-latest`.
 
 ## [0.1.0] - 2026-11-28

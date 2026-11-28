@@ -31,16 +31,20 @@ pub fn doctor() -> Vec<Check> {
     checks
 }
 
-/// The IOKit counters are optional: when unreadable, GPU busy % is unknown (not a failure).
+/// The IOKit counters are optional: when unreadable, GPU load is unknown (not a failure).
 fn gpu_load_check() -> Check {
-    let detail = match super::gpu::read() {
+    let mut detail = match super::gpu::read() {
         Some(g) => format!(
-            "IOKit IOAccelerator readable: GPU busy {:.0} % (machine-wide), {} in use by the GPU",
+            "IOKit IOAccelerator readable: GPU busy {:.0} % (machine-wide, display only), {} in use by the GPU",
             g.busy_percent,
             gb(g.memory_mb)
         ),
-        None => "IOKit GPU counters not readable; GPU busy % is unknown and jobs report RAM only".to_string(),
+        None => "IOKit GPU counters not readable; GPU memory is unknown".to_string(),
     };
+    detail.push_str(&match super::gpu::gpu_time_by_pid() {
+        Some(m) => format!("; per-process GPU time readable ({} processes hold GPU clients)", m.len()),
+        None => "; per-process GPU time not available, a job's GPU load is unmeasured (set --gpu or rely on history)".into(),
+    });
     Check { name: "gpu-load".into(), ok: true, detail }
 }
 

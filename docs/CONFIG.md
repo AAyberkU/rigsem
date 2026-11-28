@@ -56,7 +56,7 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | `heavy_threshold_percent` | `60.0` | A kind whose measured mean GPU utilisation reaches this counts as heavy. |
 | `defer_for_games` | `false` | Hold heavy GPU jobs in the queue while a game runs. |
 | `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. |
-| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. Windows only: macOS has no per-process GPU counter, so there only `game_processes` is used. |
+| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over the wall time since the previous check is used; the first check only takes a baseline, and the window server never counts. |
 
 ## `[defaults]`
 

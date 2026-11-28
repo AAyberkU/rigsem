@@ -7,6 +7,8 @@ use super::{logical_cpus, mib, sysctl_u64};
 use crate::config::Config;
 use crate::types::{GpuInfo, GpuSnapshot, SystemSnapshot};
 use anyhow::{Result, bail};
+use std::collections::HashMap;
+use std::time::Instant;
 
 /// Holds the config values the snapshot needs; cheap to reuse.
 pub struct Probe {
@@ -16,7 +18,13 @@ pub struct Probe {
     games: Vec<String>,
     /// Swap in use at the previous snapshot, bytes.
     last_swap: Option<u64>,
+    threshold_percent: f32,
+    /// GPU time per PID (ns) at the previous game check, and when it was read.
+    gpu_seen: Option<(Instant, HashMap<u32, u64>)>,
 }
+
+/// Processes that hold the GPU for the desktop itself, never a game.
+const NEVER_GAMES: &[&str] = &["WindowServer"];
 
 impl Probe {
     pub fn new(cfg: &Config) -> Result<Probe> {
@@ -25,6 +33,8 @@ impl Probe {
             vram_total_override_mb: cfg.vram.total_override_mb,
             gpu: apple_gpu(),
             last_swap: None,
+            threshold_percent: cfg.gpu.game_gpu_threshold_percent,
+            gpu_seen: None,
             games: cfg.gpu.game_processes.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect(),
         })
     }
@@ -48,16 +58,35 @@ impl Probe {
         Ok(SystemSnapshot { ram_total_mb, ram_available_mb, logical_cpus: logical_cpus(), gpu })
     }
 
-    /// Name of a running game (a process name from `gpu.game_processes`), or None.
-    /// `exclude` = PIDs of rigsem jobs (never a game). GPU utilisation is not used (it is machine-wide).
+    /// Name of a running game, or None. `exclude` = PIDs of rigsem jobs (never a game). A process
+    /// named in `gpu.game_processes` is a game; so is any other process (not rigsem's own, not
+    /// the window server) whose GPU time since the previous check is at least
+    /// `gpu.game_gpu_threshold_percent` of the wall time (0 turns this off). The first check only
+    /// takes the baseline. One IOKit walk per call; without GPU clients only names count.
     pub fn detect_game(&mut self, exclude: &[u32]) -> Result<Option<String>> {
-        if self.games.is_empty() {
+        let procs = if self.games.is_empty() && self.threshold_percent <= 0.0 { Vec::new() } else { entries() };
+        if let Some(p) =
+            procs.iter().find(|p| !exclude.contains(&p.pid) && self.games.iter().any(|w| name_matches(&p.name, w)))
+        {
+            return Ok(Some(p.name.clone()));
+        }
+        if self.threshold_percent <= 0.0 {
             return Ok(None);
         }
-        Ok(entries()
+        let Some(now) = gpu::gpu_time_by_pid() else { return Ok(None) };
+        let at = Instant::now();
+        let Some((was, prev)) = self.gpu_seen.replace((at, now.clone())) else { return Ok(None) };
+        let wall_ns = at.duration_since(was).as_nanos() as u64;
+        let own = std::process::id();
+        let mut busy: Vec<(u32, f32)> = gpu::percent_by_pid(&now, &prev, wall_ns)
             .into_iter()
-            .find(|p| !exclude.contains(&p.pid) && self.games.iter().any(|w| name_matches(&p.name, w)))
-            .map(|p| p.name))
+            .filter(|&(pid, pct)| pct >= self.threshold_percent && pid != own && !exclude.contains(&pid))
+            .collect();
+        busy.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(busy
+            .into_iter()
+            .map(|(pid, _)| procs.iter().find(|p| p.pid == pid).map_or_else(|| format!("pid {pid}"), |p| p.name.clone()))
+            .find(|name| !NEVER_GAMES.iter().any(|n| name.eq_ignore_ascii_case(n))))
     }
 }
 
@@ -262,6 +291,21 @@ mod tests {
         let same: Vec<u32> = entries().into_iter().filter(|p| p.name == me.name).map(|p| p.pid).collect();
         assert!(same.contains(&std::process::id()));
         assert_eq!(probe.detect_game(&same).unwrap(), None);
+    }
+
+    #[test]
+    fn game_by_gpu_threshold_never_picks_rigsem_or_excluded() {
+        let mut cfg = Config::default();
+        cfg.gpu.game_gpu_threshold_percent = 0.000_001;
+        let mut probe = Probe::new(&cfg).unwrap();
+        // The first check only takes the baseline.
+        assert_eq!(probe.detect_game(&[]).unwrap(), None);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Whatever uses the GPU now (or nothing), the window server and this process never count.
+        let name = probe.detect_game(&[]).unwrap();
+        assert!(name.as_ref().is_none_or(|n| !n.eq_ignore_ascii_case("WindowServer")), "{name:?}");
+        cfg.gpu.game_gpu_threshold_percent = 0.0;
+        assert_eq!(Probe::new(&cfg).unwrap().detect_game(&[]).unwrap(), None);
     }
 
     #[test]

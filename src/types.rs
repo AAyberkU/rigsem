@@ -107,7 +107,8 @@ pub struct JobSample {
     pub vram_dedicated_mb: u64,
     /// Sum of shared GPU memory (spill into system RAM) of the live members, MiB.
     pub vram_shared_mb: u64,
-    /// Highest per-engine GPU utilisation summed over the members, 0-100.
+    /// Highest per-engine GPU utilisation summed over the members, 0-100. NaN: the platform cannot
+    /// measure the job's own GPU load (the runner then leaves the GPU class unmeasured).
     pub gpu_util_percent: f32,
 }
 
