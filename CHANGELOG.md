@@ -7,6 +7,16 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+macOS release archives and installer by @Bilaxten in #5.
+
+### Added
+
+- macOS release archives (`rigsem-aarch64-apple-darwin.tar.gz`, and an untested
+  `rigsem-x86_64-apple-darwin.tar.gz`, each with a `.sha256` file) and `install.sh`, a `curl | sh`
+  installer that checks the SHA-256 and installs `rigsem` into `~/.local/bin`.
+
 ### Fixed
 
 - `install.ps1` upgrades while a job is running (the running `rigsem.exe` is moved aside), and
