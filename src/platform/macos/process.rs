@@ -108,6 +108,9 @@ pub(super) fn usage(pid: u32) -> Option<Usage> {
 }
 
 /// Mach absolute time ticks to nanoseconds. The ratio is 1:1 on Intel and 125:3 on Apple Silicon.
+// The libc crate marks `mach_timebase_info` as deprecated in favour of `mach2`; one extra crate is
+// not worth it for two calls.
+#[allow(deprecated)]
 pub(super) fn mach_to_ns(ticks: u64) -> u64 {
     static RATIO: OnceLock<(u64, u64)> = OnceLock::new();
     let &(numer, denom) = RATIO.get_or_init(|| {
@@ -137,12 +140,13 @@ pub fn is_alive(p: &ProcId) -> bool {
     }
 }
 
-/// Find an executable like a shell would: a name with a slash is used as given, otherwise each
-/// PATH entry in order; only regular files with an execute bit count.
+/// Find an executable like a shell would: a name with a slash is used as given (unless it is
+/// missing or a directory), otherwise each PATH entry in order; only regular files with an
+/// execute bit count.
 pub fn resolve_program(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
     if name.contains('/') {
-        return p.exists().then(|| p.to_path_buf());
+        return std::fs::metadata(p).is_ok_and(|m| !m.is_dir()).then(|| p.to_path_buf());
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|d| !d.as_os_str().is_empty())
@@ -197,6 +201,35 @@ mod tests {
         assert!(u.footprint > 0 && u.cpu_ns > 0, "{u:?}");
     }
 
+    /// CPU time of this process from `getrusage`, ns.
+    fn rusage_self_ns() -> u64 {
+        // SAFETY: zeroed rusage is a valid out-value.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `ru` is a valid out-pointer.
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) }, 0);
+        let micros = |t: libc::timeval| t.tv_sec.max(0) as u64 * 1_000_000 + t.tv_usec.max(0) as u64;
+        (micros(ru.ru_utime) + micros(ru.ru_stime)) * 1000
+    }
+
+    /// Pins the Mach tick conversion: the CPU time `usage` reports (Mach ticks converted with
+    /// `mach_timebase_info`) agrees with `getrusage`, which counts in microseconds. A wrong ratio
+    /// (ticks taken as ns) is off by a factor of about 41 on Apple Silicon.
+    #[test]
+    fn cpu_time_agrees_with_getrusage() {
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(300) {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        let before = rusage_self_ns();
+        let mine = usage(std::process::id()).unwrap().cpu_ns;
+        let after = rusage_self_ns();
+        // Other test threads may run in between; the bounds only widen with them.
+        let slack = 50_000_000;
+        assert!(before >= 250_000_000, "{before} ns");
+        assert!(mine + slack >= before / 10 * 9 && mine <= after / 10 * 11 + slack, "{before} <= {mine} <= {after} ns");
+    }
+
     #[test]
     fn process_list_contains_us_and_launchd() {
         let all = entries();
@@ -212,6 +245,9 @@ mod tests {
         assert_eq!(resolve_program("/bin/sh"), Some(PathBuf::from("/bin/sh")));
         assert_eq!(resolve_program("rigsem-no-such-program-x"), None);
         assert_eq!(resolve_program("/nonexistent/rigsem"), None);
+        // A directory is not a program, with or without a slash.
+        assert_eq!(resolve_program("/bin"), None);
+        assert_eq!(resolve_program("bin"), None);
         // A plain file on PATH without an execute bit is not a program.
         let dir = std::env::temp_dir().join(format!("rigsem-resolve-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

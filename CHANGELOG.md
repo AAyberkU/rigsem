@@ -9,17 +9,19 @@ may change between minor versions; every such change is listed here.
 
 ### Added
 
-- macOS: the GPU % of a job is now its own GPU time (per-process, from the accelerator's IOKit user
-  clients), not the machine-wide busy %. A CPU-only job next to a video or game is no longer
-  learned as `gpu heavy`; where the clients do not exist the GPU class is left unmeasured.
-  `gpu.game_gpu_threshold_percent` now works on macOS.
 - macOS support (Apple Silicon tested, Intel untested): RAM and CPU measurement, process-tree
-  sampling by PID plus start time, nice +10 and utility I/O priority, Ctrl+C passthrough, the Apple
-  GPU as an integrated adapter (VRAM requests count as RAM), and the Claude Code hook. GPU busy %
-  and GPU memory from IOKit (no root), available RAM that stops the queue before
-  macOS swaps (free + purgeable + file cache, minus a 5 % reserve and swap growth, capped by
-  `kern.memorystatus_level`), but no thread reservation (`cpu.reserve_threads`). CI runs fmt, clippy and
-  tests on `macos-latest`.
+  sampling by PID plus start time, nice +10 and the utility I/O policy, Ctrl+C passthrough, and the
+  Claude Code hook (zsh, bash and sh). The Apple GPU is an integrated adapter: VRAM requests count
+  as RAM. Available RAM counts only what macOS can free without compressing or swapping (free +
+  purgeable + file cache, minus recent swap growth, capped by `kern.memorystatus_level`);
+  `ram.margin_percent` applies as on Windows. A job's GPU % is its own GPU time per process, read
+  from the accelerator's IOKit user clients without root, so a video or game next to a CPU-only
+  job does not make it `gpu heavy`; `gpu.game_gpu_threshold_percent` uses the same counters. There
+  is no thread reservation (`cpu.reserve_threads`). CI runs fmt, clippy and tests on
+  `macos-latest`.
+- Run history records whether a run's GPU load was measured (`gpu_measured`). A run without a GPU
+  measurement (a very short job, or a Mac without per-process GPU counters) keeps the GPU class it
+  was planned with instead of teaching None. Older records count as measured.
 
 ## [0.1.0] - 2026-11-28
 

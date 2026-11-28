@@ -155,7 +155,7 @@ fn runs_rigsem(command: &str) -> bool {
 #[cfg(windows)]
 const SHELL_WORD: &str = "\"$BASH\"";
 #[cfg(not(windows))]
-const SHELL_WORD: &str = "\"${BASH:-$([ -n \"$ZSH_VERSION\" ] && echo zsh || echo sh)}\"";
+const SHELL_WORD: &str = "\"${BASH:-$([ -n \"${ZSH_VERSION-}\" ] && echo zsh || echo sh)}\"";
 
 /// Rewrite a Bash command so it runs inside `rigsem run`.
 ///
@@ -531,12 +531,17 @@ mod tests {
     }
 
     /// Claude Code's Bash tool runs zsh on macOS, where `$BASH` is unset: the wrapper must still
-    /// hand the script over byte for byte and run it in zsh (or sh when started from sh).
+    /// hand the script over byte for byte and run it in zsh (or sh when started from sh), also
+    /// from a shell with `set -u`. Shells that are not installed are skipped.
     #[cfg(target_os = "macos")]
     #[test]
     fn wrapping_works_in_zsh_and_sh() {
         let cmd = "echo 'single' \"double\" $((1+2)) 'it'\\''s'\nprintf '<%s>' \"a b\"";
-        for shell in ["/bin/zsh", "/bin/sh", "/bin/bash"] {
+        for shell in ["/bin/zsh", "/bin/sh", "/bin/bash", "/bin/dash"] {
+            if !std::path::Path::new(shell).exists() {
+                eprintln!("{shell} not installed, skipped");
+                continue;
+            }
             let wrapped = wrap_bash(cmd, "k:it's", Some("sess'1"));
             let capture = format!("rigsem() {{ printf '%s\\0' \"$@\"; }}\n{wrapped}");
             let out = std::process::Command::new(shell).arg("-c").arg(&capture).output().unwrap();
@@ -551,6 +556,10 @@ mod tests {
             let via = std::process::Command::new(shell).arg("-c").arg(&run).output().unwrap();
             assert!(via.status.success(), "{shell}: {}", String::from_utf8_lossy(&via.stderr));
             assert_eq!(via.stdout, direct.stdout, "{shell}");
+            // An outer shell with `set -u` must not fail on the unset `$BASH` or `$ZSH_VERSION`.
+            let strict = std::process::Command::new(shell).arg("-c").arg(format!("set -u\n{run}")).output().unwrap();
+            assert!(strict.status.success(), "{shell} -u: {}", String::from_utf8_lossy(&strict.stderr));
+            assert_eq!(strict.stdout, direct.stdout, "{shell} -u");
         }
     }
 

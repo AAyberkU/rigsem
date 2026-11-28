@@ -112,6 +112,10 @@ pub struct JobSample {
     pub gpu_util_percent: f32,
 }
 
+fn measured_by_default() -> bool {
+    true
+}
+
 /// Current usage of a running lease, written to the ledger by its wrapper.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct LiveUsage {
@@ -144,6 +148,11 @@ pub struct RunRecord {
     pub avg_gpu_util: f32,
     /// avg_gpu_util >= config gpu.heavy_threshold_percent.
     pub gpu_heavy: bool,
+    /// At least one GPU sample measured the job's own GPU load. When false, `avg_gpu_util` and
+    /// `gpu_heavy` mean nothing and planning uses `planned.gpu` instead. Records written before
+    /// this field existed read as measured.
+    #[serde(default = "measured_by_default")]
+    pub gpu_measured: bool,
     /// The run used more than it reserved (beyond the warn tolerance) on any resource.
     pub overuse: bool,
 }

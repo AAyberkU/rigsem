@@ -149,16 +149,17 @@ untested.
     compress or swap. Rule (`probe::available_bytes`):
     `free + purgeable + min(inactive, file_backed)` pages (`host_statistics64(HOST_VM_INFO64)`:
     `free_count`, `purgeable_count`, `inactive_count`, `external_page_count`) times the page size,
-    minus a reserve of 5 % of RAM, minus swap growth since the previous snapshot (`vm.swapusage`,
-    `xsw_usage.used`; the long-lived probe of a waiting or running job remembers it), capped at
-    `kern.memorystatus_level` percent of RAM minus the same reserve. Why: plain free + inactive
-    (the psutil definition) counts idle app memory, which the kernel can only win back by
+    minus swap growth (`vm.swapusage`, `xsw_usage.used`, now minus the lowest of the last 5
+    snapshots, so a jump stays visible for several queue polls), capped at
+    `kern.memorystatus_level` percent of RAM. Only the probe of a waiting job lives long enough to
+    see growth; one-off reads (`rigsem status`, `rigsem doctor`) count none. Why: plain free +
+    inactive (the psutil definition) counts idle app memory, which the kernel can only win back by
     compressing or swapping it; it showed 9.5 GB available on a 24 GB Mac that was already
     swapping. Free, purgeable and file-backed inactive pages (cache) are the pages that come back
-    at no cost to running programs. The reserve keeps memory pressure normal, the level cap
-    follows the kernel's own view when pressure rises, and swap that grew means pages are gone for
-    good. It needs only sysctl and `host_statistics64` (no process walk). `ram.total_override_mb`
-    works as on Windows.
+    at no cost to running programs. The level cap follows the kernel's own view when pressure
+    rises, and swap that grew means pages are gone for good. There is no extra reserve: admission
+    keeps `ram.margin_percent` free, as on Windows. It needs only sysctl and `host_statistics64`
+    (no process walk; the host port is taken once). `ram.total_override_mb` works as on Windows.
   - CPUs: `sysctl hw.logicalcpu`.
   - GPU: on Apple Silicon one adapter, named after `machdep.cpu.brand_string` plus " GPU", with
     `adapter_id` `apple-unified`, `dedicated_total_mb` 0 and `integrated` true. Admission then
@@ -174,21 +175,28 @@ untested.
     objects (children of the accelerator in the `IOService` plane; a class match does not find them)
     with `IOUserClientCreator` = `pid 609, WindowServer` and `AppUsage`, an array of dictionaries
     with `accumulatedGPUTime` in nanoseconds. One walk sums that per creator PID
-    (`gpu::gpu_time_by_pid`, about 0.1-3 ms). `Job::sample(with_gpu)` sums the delta of the job's
-    members since the last counted sample and divides by the wall time, capped at 100. The driver
-    adds to the counter in chunks every few seconds, so a window in which a member holds a client but
-    the counter did not move is "no information" (NaN, skipped by the runner) and the next change is
-    averaged over the whole time since the previous one; a GPU time not yet flushed when the job
-    exits is lost, so jobs shorter than a few seconds read low. Members without any client read 0 %.
-    When the machine has no such clients (Intel/AMD Macs, other class names) the value is NaN: the
-    job's GPU load is unmeasured, nothing is learned from the machine-wide counter, and the GPU
-    class comes from `--gpu`, history or the defaults. A job's GPU % no longer includes the desktop
-    or other programs.
+    (`gpu::gpu_time_by_pid`, about 0.1-3 ms). Clients that open or close during the walk invalidate
+    its iterators (`IOIteratorIsValid`); such a walk may have ended early, so it gives no value.
+    `Job::sample(with_gpu)` sums the delta of the job's members since the last counted sample and
+    divides by the wall time, capped at 100. A live member missing from one walk keeps its last
+    value, so its GPU time is not counted twice when it shows up again. The driver adds to the
+    counter in chunks every few seconds, so a window in which a member holds a client but the
+    counter did not move is "no information" (NaN, skipped by the runner) and the next change is
+    averaged over the whole time since the previous one. Members without any client read 0 %.
+    When the machine has no such clients (Intel/AMD Macs, other class names) the value is NaN.
+    A run with no finite GPU sample (no clients, or a job too short for the driver to flush any GPU
+    time) is recorded with `gpu_measured = false`: its GPU class is not learned, planning uses the
+    class it ran with (see Planning). A job's GPU % never includes the desktop or other programs.
 - **Game detection.** A running process whose name (`pbi_name`, `.exe` ignored, case-insensitive)
   matches `gpu.game_processes`. Else, if `gpu.game_gpu_threshold_percent > 0`, a process that is not
-  in `exclude`, not rigsem itself and not `WindowServer`, whose GPU time since the previous check
-  (one walk per `detect_game` call) is at least that share of the wall time; the busiest wins. The
-  first check only takes the baseline. Without GPU clients only names count.
+  in `exclude`, not rigsem itself and not `WindowServer`, whose GPU time over a window of at least
+  5 s is at least that share of the wall time; the busiest wins. The window is that long because
+  the driver flushes GPU time in chunks every few seconds. The first check only takes the baseline;
+  until a window closes nothing is found by GPU time, and the verdict of a closed window holds
+  until the next one closes, while that process lives. A PID that was not in the previous walk is
+  not judged (the walk may have missed it), and the new baseline keeps the earlier value of
+  running PIDs the walk missed. One walk per closed window; a failed or invalidated walk keeps the
+  old baseline. Without GPU clients only names count.
 - **Job::spawn.** `std::process::Command` (inherited stdio, cwd, env). Between `fork` and `exec`
   the child calls `setpriority(PRIO_PROCESS, 0, 10)` when `below_normal` and
   `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY)` when `low_io_priority`.
@@ -206,8 +214,9 @@ untested.
   `wait4` resource usage of the root when that is larger, so short-lived children are not lost.
 - **Job::wait_timeout.** Non-blocking `wait4(WNOHANG)` every 20 ms. A normal exit gives its code,
   a death by signal gives 128 + signal, like a shell.
-- **resolve_program.** A name with a `/` is used as given. Otherwise search `PATH` in order for a
-  regular file with an execute bit. The current directory is not searched.
+- **resolve_program.** A name with a `/` is used as given unless it is missing or a directory
+  (exit 127). Otherwise search `PATH` in order for a regular file with an execute bit. The current
+  directory is not searched.
 - **ignore_ctrl_c.** `signal(SIGINT, SIG_IGN)`. An ignored signal survives `exec`, so the child
   resets SIGINT to the default between `fork` and `exec` (unless rigsem itself was started with
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
@@ -309,8 +318,10 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
   `vram = p90(peak_vram_mb) * headroom` (0 when the p90 is below 64 MiB),
   `cpu = ceil(p90(avg_cores) * headroom)` clamped to 1..logical (use 1..=1024 here; the admission
   clamps exclusive), `gpu = Heavy if most runs were gpu_heavy, else Light if p90 vram > 0 or any
-  avg_gpu_util >= 5, else None`. p90 = sorted ascending, index `ceil(0.9 n) - 1`. Round MiB up to
-  a multiple of 64. Source `history`. Declared values are ignored (measured beats guessed).
+  avg_gpu_util >= 5, else None`. A run with `gpu_measured = false` votes with its `planned.gpu`
+  instead (heavy counts as gpu_heavy, light or heavy as GPU use). p90 = sorted ascending, index
+  `ceil(0.9 n) - 1`. Round MiB up to a multiple of 64. Source `history`. Declared values are
+  ignored (measured beats guessed).
 - No history, something declared: declared values; missing RAM → `defaults.ram_mb`, missing CPU
   → `defaults.cpu_threads`, missing VRAM → 0, missing GPU class → `Heavy` if VRAM > 0 else
   `None`. Source `declared`.
@@ -340,7 +351,8 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
    time)` and add an event. Spill: shared GPU memory above `spill_warn_mb` → one warning
    `... spilled 0.9 GB of VRAM into system RAM (runs slower)`.
 6. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
-   gpu_heavy = avg_gpu_util >= heavy_threshold_percent, overuse flag), and unless `--quiet` or
+   gpu_heavy = avg_gpu_util >= heavy_threshold_percent, gpu_measured = at least one finite GPU
+   sample, overuse flag), and unless `--quiet` or
    `output.summary = false` print one line:
    `rigsem: done <kind> in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB, GPU 71% heavy;
    reserved RAM 2.0 GB, CPU 4, VRAM 2.0 GB (from history)`. Omit GPU parts when unused.
@@ -404,7 +416,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   script that starts with `/` or `name=/path` into a Windows path. (`$BASH` is Git Bash's own path; the MSYS layer converts
   it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.)
 - On macOS the Bash tool may run zsh, where `$BASH` is unset, so the shell word is
-  `"${BASH:-$([ -n "$ZSH_VERSION" ] && echo zsh || echo sh)}"`: bash when the tool runs bash, zsh
+  `"${BASH:-$([ -n "${ZSH_VERSION-}" ] && echo zsh || echo sh)}"`: bash when the tool runs bash, zsh
   when it runs zsh, `sh` otherwise. The script is the same single-quoted `' <command>'`. Shell
   functions and aliases of the outer shell are not visible inside it, as on Windows.
 - PowerShell rewrite: `& rigsem run --kind '<kind>' [--session '<id>'] -- (Get-Process -Id $PID).Path

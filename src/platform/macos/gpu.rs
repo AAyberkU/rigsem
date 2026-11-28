@@ -27,9 +27,12 @@ unsafe extern "C" {
     fn IOServiceMatching(name: *const c_char) -> *mut c_void;
     fn IOServiceGetMatchingServices(main_port: MachPort, matching: *mut c_void, iterator: *mut MachPort) -> i32;
     fn IOIteratorNext(iterator: MachPort) -> MachPort;
+    /// Returns a `boolean_t` (32-bit): false once the registry changed under the iterator.
+    fn IOIteratorIsValid(iterator: MachPort) -> u32;
     fn IOObjectRelease(object: MachPort) -> i32;
     fn IORegistryEntryGetChildIterator(entry: MachPort, plane: *const c_char, iterator: *mut MachPort) -> i32;
-    fn IOObjectConformsTo(object: MachPort, class_name: *const c_char) -> bool;
+    /// Returns a `boolean_t` (32-bit), not a C `bool`.
+    fn IOObjectConformsTo(object: MachPort, class_name: *const c_char) -> u32;
     fn IORegistryEntryCreateCFProperty(entry: MachPort, key: CFTypeRef, allocator: CFTypeRef, options: u32) -> CFTypeRef;
 }
 
@@ -166,8 +169,9 @@ fn app_usage_ns(usage: &Cf) -> Option<u64> {
 }
 
 /// Accumulated GPU time in nanoseconds per creator PID, summed over every `AGXDeviceUserClient`.
-/// One IOKit walk. None when IOKit fails or no such client with `AppUsage` exists (the GPU load of
-/// a process is then unmeasured).
+/// One IOKit walk. None when IOKit fails, when no such client with `AppUsage` exists (the GPU load
+/// of a process is then unmeasured), or when an iterator was invalidated during the walk (a
+/// process opened or closed a GPU client): such a walk may have ended early and is not a measurement.
 pub fn gpu_time_by_pid() -> Option<HashMap<u32, u64>> {
     // User clients are not registered services (a class match finds none), so walk the children of
     // every accelerator in the service plane, like `ioreg -c AGXDeviceUserClient`.
@@ -203,7 +207,7 @@ pub fn gpu_time_by_pid() -> Option<HashMap<u32, u64>> {
             }
             let service = Io(service);
             // SAFETY: valid object and NUL-terminated class name.
-            if !unsafe { IOObjectConformsTo(service.0, class.as_ptr()) } {
+            if unsafe { IOObjectConformsTo(service.0, class.as_ptr()) } == 0 {
                 continue;
             }
             let Some(usage) = property(service.0, "AppUsage").as_ref().and_then(app_usage_ns) else { continue };
@@ -214,6 +218,14 @@ pub fn gpu_time_by_pid() -> Option<HashMap<u32, u64>> {
             };
             *by_pid.entry(pid).or_insert(0) += usage;
         }
+        // SAFETY: `children` is a valid iterator.
+        if unsafe { IOIteratorIsValid(children.0) } == 0 {
+            return None;
+        }
+    }
+    // SAFETY: `accels` is a valid iterator.
+    if unsafe { IOIteratorIsValid(accels.0) } == 0 {
+        return None;
     }
     (!by_pid.is_empty()).then_some(by_pid)
 }

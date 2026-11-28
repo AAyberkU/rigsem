@@ -155,9 +155,16 @@ impl Job {
     /// has no such clients at all (unmeasured). Members without any GPU client use 0%.
     fn gpu_percent(&mut self, procs: &[ProcId]) -> f32 {
         let Some(now) = gpu::gpu_time_by_pid() else { return f32::NAN };
-        let mine: HashMap<u32, u64> = procs.iter().filter_map(|p| now.get(&p.pid).map(|&ns| (p.pid, ns))).collect();
+        let mut mine: HashMap<u32, u64> = procs.iter().filter_map(|p| now.get(&p.pid).map(|&ns| (p.pid, ns))).collect();
         // Members were born after the job started, so a PID missing from the previous sample counts from 0.
         let delta: u64 = mine.iter().map(|(pid, ns)| ns.saturating_sub(self.gpu_prev.get(pid).copied().unwrap_or(0))).sum();
+        // A live member missing from this walk keeps its last value, so its GPU time is not counted
+        // again from 0 when it shows up in a later walk.
+        for p in procs {
+            if let Some(&ns) = self.gpu_prev.get(&p.pid) {
+                mine.entry(p.pid).or_insert(ns);
+            }
+        }
         self.gpu_prev = mine;
         if delta == 0 && !self.gpu_prev.is_empty() {
             return f32::NAN;
@@ -268,10 +275,9 @@ mod tests {
 
     #[test]
     fn tree_is_sampled_with_its_children() {
-        // A shell that holds a ~200 MiB python child in memory for a few seconds.
-        let mut job = sh(
-            "python3 -c 'import time; b = bytearray(200*1024*1024); b[::4096] = b\"x\" * len(b[::4096]); time.sleep(3)'; exit 0",
-        );
+        // A shell that holds a ~200 MiB perl child in memory for a few seconds. Not python3: on a
+        // Mac without the Command Line Tools /usr/bin/python3 is a stub that opens an install dialog.
+        let mut job = sh("perl -e '$b = \"x\" x (200 * 1024 * 1024); sleep 3'; exit 0");
         let mut best = 0;
         let mut most_procs = 0;
         for _ in 0..40 {
@@ -294,7 +300,7 @@ mod tests {
 
     #[test]
     fn cpu_time_includes_finished_children() {
-        let mut job = sh("python3 -c 'import time; t=time.time()\nwhile time.time()-t<0.6: pass'");
+        let mut job = sh("perl -MTime::HiRes=time -e '$t = time; 1 while time - $t < 0.6'");
         assert_eq!(wait_exit(&mut job), 0);
         let s = job.sample(false).unwrap();
         assert!(s.cpu_time_ms >= 300, "{} ms", s.cpu_time_ms);
@@ -316,6 +322,46 @@ mod tests {
         assert!(!crate::platform::is_alive(&ProcId { start_time: job.root().start_time + 1, ..job.root() }));
         assert_eq!(wait_exit(&mut job), 0);
         assert!(!crate::platform::is_alive(&job.root()));
+    }
+
+    unsafe extern "C" {
+        fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
+    }
+
+    /// Extra argument that tells `io_policy_child` it runs as the job of `job_gets_the_utility_io_policy`.
+    const IO_POLICY_CHILD: &str = "rigsem-io-policy-child";
+
+    /// The disk I/O policy of this process.
+    fn own_io_policy() -> libc::c_int {
+        // SAFETY: plain call without pointers.
+        unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) }
+    }
+
+    /// Not a test of its own: `job_gets_the_utility_io_policy` runs this test binary as a job with
+    /// only this test selected, and it exits with its own I/O policy as the exit code.
+    #[test]
+    #[ignore = "helper process of job_gets_the_utility_io_policy"]
+    fn io_policy_child() {
+        if std::env::args().any(|a| a == IO_POLICY_CHILD) {
+            std::process::exit(own_io_policy());
+        }
+    }
+
+    /// The policy is set between fork and exec, so the exec'd program reads it itself.
+    #[test]
+    fn job_gets_the_utility_io_policy() {
+        let exe = std::env::current_exe().unwrap();
+        let args: Vec<OsString> =
+            ["platform::macos::job::tests::io_policy_child", "--exact", "--ignored", "--test-threads=1", IO_POLICY_CHILD]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+        let mut job = Job::spawn(&exe, &args, &LaunchOptions::default()).unwrap();
+        assert_eq!(wait_exit(&mut job), IOPOL_UTILITY);
+        // Without the option the job inherits the policy of its parent.
+        let opts = LaunchOptions { low_io_priority: false, ..LaunchOptions::default() };
+        let mut job = Job::spawn(&exe, &args, &opts).unwrap();
+        assert_eq!(wait_exit(&mut job), own_io_policy());
     }
 
     #[test]

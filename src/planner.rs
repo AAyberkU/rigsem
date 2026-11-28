@@ -417,10 +417,13 @@ fn from_history(h: &[RunRecord], headroom: f64) -> Resources {
     let ram_p90 = p90(h.iter().map(|r| r.peak_ram_mb).collect(), u64::cmp);
     let vram_p90 = p90(h.iter().map(|r| r.peak_vram_mb).collect(), u64::cmp);
     let cores_p90 = p90(h.iter().map(|r| r.avg_cores).collect(), f32::total_cmp);
-    let heavy_runs = h.iter().filter(|r| r.gpu_heavy).count();
+    // A run whose GPU load was not measured votes with the class it was planned with.
+    let heavy_runs =
+        h.iter().filter(|r| if r.gpu_measured { r.gpu_heavy } else { r.planned.gpu == GpuClass::Heavy }).count();
+    let gpu_used = h.iter().any(|r| if r.gpu_measured { r.avg_gpu_util >= 5.0 } else { r.planned.gpu != GpuClass::None });
     let gpu = if heavy_runs * 2 > h.len() {
         GpuClass::Heavy
-    } else if vram_p90 > 0 || h.iter().any(|r| r.avg_gpu_util >= 5.0) {
+    } else if vram_p90 > 0 || gpu_used {
         GpuClass::Light
     } else {
         GpuClass::None
@@ -625,6 +628,7 @@ mod tests {
             peak_vram_shared_mb: 0,
             avg_gpu_util: util,
             gpu_heavy: heavy,
+            gpu_measured: true,
             overuse: false,
         }
     }
@@ -693,6 +697,33 @@ mod tests {
         let h = vec![run(0, 0, 0.0, 6.0, false)];
         let p = plan("k", &Declared::default(), &h, &cfg());
         assert_eq!(p.resources, Resources { ram_mb: 64, vram_mb: 0, cpu_threads: 1, gpu: GpuClass::Light });
+    }
+
+    /// A run without a GPU measurement (macOS without GPU clients, or too short for one sample)
+    /// votes with the class it was planned with, not with its zero GPU numbers.
+    #[test]
+    fn unmeasured_runs_keep_their_planned_gpu_class() {
+        let unmeasured = |planned: GpuClass| RunRecord {
+            planned: Resources { gpu: planned, ..Resources::default() },
+            gpu_measured: false,
+            ..run(100, 0, 1.0, 0.0, false)
+        };
+        let class = |h: &[RunRecord]| plan("k", &Declared::default(), h, &cfg()).resources.gpu;
+        assert_eq!(class(&[unmeasured(GpuClass::Heavy), unmeasured(GpuClass::Heavy)]), GpuClass::Heavy);
+        assert_eq!(class(&[unmeasured(GpuClass::Light)]), GpuClass::Light);
+        assert_eq!(class(&[unmeasured(GpuClass::None)]), GpuClass::None);
+        // Mixed with measured runs: two heavy votes of three is most.
+        let h = [unmeasured(GpuClass::Heavy), run(100, 0, 1.0, 90.0, true), run(100, 0, 1.0, 0.0, false)];
+        assert_eq!(class(&h), GpuClass::Heavy);
+        // One heavy vote of three is not most, but the planned class still counts as GPU use.
+        let h = [unmeasured(GpuClass::Heavy), run(100, 0, 1.0, 0.0, false), run(100, 0, 1.0, 0.0, false)];
+        assert_eq!(class(&h), GpuClass::Light);
+        // A measured run that says "heavy" wins over the planned None of an unmeasured one.
+        let h = [unmeasured(GpuClass::None), run(100, 0, 1.0, 90.0, true), run(100, 0, 1.0, 95.0, true)];
+        assert_eq!(class(&h), GpuClass::Heavy);
+        // The same numbers measured as 0 % teach None, as before.
+        let measured_zero = RunRecord { gpu_measured: true, ..unmeasured(GpuClass::Heavy) };
+        assert_eq!(class(&[measured_zero]), GpuClass::None);
     }
 
     #[test]

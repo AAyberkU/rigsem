@@ -10,10 +10,6 @@
 //! Apple Silicon has one pool of unified memory, so the GPU is reported as an integrated
 //! adapter: VRAM requests are charged to RAM by the admission rules.
 
-// The libc crate marks the mach calls as deprecated in favour of `mach2`; one extra crate is not
-// worth it for three calls.
-#![allow(deprecated)]
-
 mod doctor;
 mod gpu;
 mod job;

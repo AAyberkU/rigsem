@@ -109,6 +109,9 @@ fn run_missing_program_exits_127() {
     let home = Home::new("missing", "");
     let out = home.output(&["run", "--", "rigsem-no-such-program"]);
     assert_eq!(out.status.code(), Some(127));
+    // A directory is not a program either.
+    let out = home.output(&["run", "--", home.dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(127), "{}", text(&out.stderr));
 }
 
 #[test]

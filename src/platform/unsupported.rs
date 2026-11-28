@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-const MSG: &str = "rigsem supports only Windows so far; a port for this OS is welcome (see CONTRIBUTING.md)";
+const MSG: &str = "rigsem supports only Windows and macOS so far; a port for this OS is welcome (see CONTRIBUTING.md)";
 
 /// How often `wait_timeout` checks whether the child has exited.
 const POLL: Duration = Duration::from_millis(20);

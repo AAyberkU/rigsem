@@ -461,6 +461,8 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
         peak_vram_shared_mb: m.peak_shared_mb,
         avg_gpu_util,
         gpu_heavy: m.gpu_ms > 0 && avg_gpu_util >= cfg.gpu.heavy_threshold_percent,
+        // Only finite GPU samples add to gpu_ms (see Meter::add).
+        gpu_measured: m.gpu_ms > 0,
         overuse: w.overuse(),
     }
 }
@@ -597,6 +599,7 @@ mod tests {
         };
         let rec = run_record(&p, &m, &Warner::default(), &Config::default(), 42_000, 5, 0);
         assert!(rec.gpu_heavy);
+        assert!(rec.gpu_measured);
         assert!(!rec.overuse);
         assert_eq!(rec.waited_ms, 5);
         assert_eq!(
@@ -610,6 +613,8 @@ mod tests {
             Plan { source: PlanSource::Default, ..plan(Resources { ram_mb: 1024, cpu_threads: 1, ..Resources::default() }) };
         let rec = run_record(&p, &cpu_only, &Warner::default(), &Config::default(), 1000, 0, 3);
         assert!(!rec.gpu_heavy);
+        // No GPU sample was taken, so the GPU class is not learned from this run.
+        assert!(!rec.gpu_measured);
         assert_eq!(
             summary(&rec, &p, true),
             "rigsem: done k in 1.0s (exit 3): RAM 0.5 GB, CPU 0.5 cores; reserved RAM 1.0 GB, CPU 1 (default)"

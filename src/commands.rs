@@ -643,6 +643,7 @@ mod tests {
             peak_vram_shared_mb: 0,
             avg_gpu_util: 71.0,
             gpu_heavy: true,
+            gpu_measured: true,
             overuse: true,
         };
         assert_eq!(
