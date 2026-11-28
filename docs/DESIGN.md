@@ -145,10 +145,20 @@ untested.
   `is_alive` is true only when the process exists, is not a zombie and its start time matches
   (PID reuse). A start time of 0 means "unknown": only the PID is checked.
 - **Snapshot.**
-  - RAM total: `sysctl hw.memsize`. Available: `host_statistics64(HOST_VM_INFO64)` as free +
-    inactive pages times the page size, the usual macOS definition (psutil uses it too). The
-    kernel reclaims inactive pages (file cache, idle app memory) without a hard stall.
-    `ram.total_override_mb` works as on Windows.
+  - RAM total: `sysctl hw.memsize`. Available is what a new job can take without making macOS
+    compress or swap. Rule (`probe::available_bytes`):
+    `free + purgeable + min(inactive, file_backed)` pages (`host_statistics64(HOST_VM_INFO64)`:
+    `free_count`, `purgeable_count`, `inactive_count`, `external_page_count`) times the page size,
+    minus a reserve of 5 % of RAM, minus swap growth since the previous snapshot (`vm.swapusage`,
+    `xsw_usage.used`; the long-lived probe of a waiting or running job remembers it), capped at
+    `kern.memorystatus_level` percent of RAM minus the same reserve. Why: plain free + inactive
+    (the psutil definition) counts idle app memory, which the kernel can only win back by
+    compressing or swapping it; it showed 9.5 GB available on a 24 GB Mac that was already
+    swapping. Free, purgeable and file-backed inactive pages (cache) are the pages that come back
+    at no cost to running programs. The reserve keeps memory pressure normal, the level cap
+    follows the kernel's own view when pressure rises, and swap that grew means pages are gone for
+    good. It needs only sysctl and `host_statistics64` (no process walk). `ram.total_override_mb`
+    works as on Windows.
   - CPUs: `sysctl hw.logicalcpu`.
   - GPU: on Apple Silicon one adapter, named after `machdep.cpu.brand_string` plus " GPU", with
     `adapter_id` `apple-unified`, `dedicated_total_mb` 0 and `integrated` true. Admission then

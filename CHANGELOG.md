@@ -12,8 +12,10 @@ may change between minor versions; every such change is listed here.
 - macOS support (Apple Silicon tested, Intel untested): RAM and CPU measurement, process-tree
   sampling by PID plus start time, nice +10 and utility I/O priority, Ctrl+C passthrough, the Apple
   GPU as an integrated adapter (VRAM requests count as RAM), and the Claude Code hook. GPU busy %
-  and GPU memory from IOKit (machine-wide, no root); thread reservation (`cpu.reserve_threads`) and
-  GPU-based game detection are not available there. CI runs fmt, clippy and
+  and GPU memory from IOKit (machine-wide, no root), available RAM that stops the queue before
+  macOS swaps (free + purgeable + file cache, minus a 5 % reserve and swap growth, capped by
+  `kern.memorystatus_level`), but no thread reservation (`cpu.reserve_threads`) and no GPU-based game
+  detection there. CI runs fmt, clippy and
   tests on `macos-latest`.
 
 ## [0.1.0] - 2026-11-28

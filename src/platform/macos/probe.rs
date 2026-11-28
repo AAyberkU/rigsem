@@ -1,8 +1,8 @@
 //! Machine snapshot (RAM, CPUs, the Apple GPU) and game detection.
 
 use super::doctor::apple_gpu;
-use super::process::entries;
 use super::gpu;
+use super::process::entries;
 use super::{logical_cpus, mib, sysctl_u64};
 use crate::config::Config;
 use crate::types::{GpuInfo, GpuSnapshot, SystemSnapshot};
@@ -14,6 +14,8 @@ pub struct Probe {
     vram_total_override_mb: Option<u64>,
     gpu: Option<GpuInfo>,
     games: Vec<String>,
+    /// Swap in use at the previous snapshot, bytes.
+    last_swap: Option<u64>,
 }
 
 impl Probe {
@@ -22,12 +24,15 @@ impl Probe {
             ram_total_override_mb: cfg.ram.total_override_mb,
             vram_total_override_mb: cfg.vram.total_override_mb,
             gpu: apple_gpu(),
+            last_swap: None,
             games: cfg.gpu.game_processes.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect(),
         })
     }
 
     pub fn snapshot(&mut self) -> Result<SystemSnapshot> {
-        let (total, available) = physical_memory_mb()?;
+        let (counts, swap) = read_vm(self.last_swap)?;
+        self.last_swap = swap;
+        let (total, available) = (mib(counts.total_bytes), mib(available_bytes(&counts)));
         let (ram_total_mb, ram_available_mb) = match self.ram_total_override_mb {
             Some(cap) => (cap, available.min(cap)),
             None => (total, available),
@@ -56,14 +61,66 @@ impl Probe {
     }
 }
 
-/// Total and available physical memory in MiB.
+/// The memory counters the availability rule needs, in pages unless noted.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct VmCounts {
+    pub free: u64,
+    pub inactive: u64,
+    pub purgeable: u64,
+    /// File-backed pages (`external_page_count`): the part of memory that can be dropped, not swapped.
+    pub file_backed: u64,
+    pub page_size: u64,
+    pub total_bytes: u64,
+    /// `kern.memorystatus_level`: percent of memory the kernel considers available, if readable.
+    pub level_percent: Option<u64>,
+    /// Swap used now minus swap used at the previous snapshot, bytes (0 when it fell or is unknown).
+    pub swap_growth_bytes: u64,
+}
+
+/// Memory a new job can take without pushing macOS into compression or swap, in bytes.
 ///
-/// Available = free + inactive pages, the usual definition for macOS (the same as psutil's). The
-/// kernel reclaims inactive pages (file cache, idle app memory) without a hard stall; active and
-/// wired pages and the compressor are in use.
-pub(super) fn physical_memory_mb() -> Result<(u64, u64)> {
-    let Some(total) = sysctl_u64("hw.memsize") else { bail!("sysctl hw.memsize failed") };
-    let page = sysctl_u64("vm.pagesize").filter(|&p| p > 0).unwrap_or(16_384);
+/// `free + purgeable + min(inactive, file_backed)`, minus a reserve of 5 % of RAM, minus swap that
+/// grew since the last snapshot, capped by `kern.memorystatus_level` x total minus the reserve.
+/// Why: plain free + inactive counts idle app memory, and the kernel can only get that back by
+/// compressing or swapping it. Only free, purgeable and file-backed inactive pages (cache) come
+/// back at no cost to running programs. The reserve keeps the memory pressure level normal, the
+/// level cap follows the kernel's own view when pressure rises, and growing swap means the
+/// pages it took are gone for good.
+pub(super) fn available_bytes(v: &VmCounts) -> u64 {
+    let reserve = v.total_bytes / 20;
+    let cheap_pages = v.free + v.purgeable + v.inactive.min(v.file_backed);
+    let mut available = (cheap_pages * v.page_size).saturating_sub(reserve).saturating_sub(v.swap_growth_bytes);
+    if let Some(level) = v.level_percent {
+        available = available.min((v.total_bytes / 100 * level.min(100)).saturating_sub(reserve));
+    }
+    available.min(v.total_bytes)
+}
+
+/// Swap in use, bytes (`vm.swapusage`, `xsw_usage`).
+fn swap_used_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct XswUsage {
+        total: u64,
+        avail: u64,
+        used: u64,
+        page_size: u32,
+        encrypted: bool,
+    }
+    let name = std::ffi::CString::new("vm.swapusage").ok()?;
+    let mut usage = XswUsage { total: 0, avail: 0, used: 0, page_size: 0, encrypted: false };
+    let mut len = size_of::<XswUsage>();
+    // SAFETY: `usage` is a valid buffer of `len` bytes; the name is NUL-terminated.
+    let rc = unsafe {
+        libc::sysctlbyname(name.as_ptr(), (&mut usage as *mut XswUsage).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    (rc == 0).then_some(usage.used)
+}
+
+/// Read the counters. `previous_swap` is the swap use of the last read; the growth is derived from it.
+/// Returns the counters and the swap use now.
+pub(super) fn read_vm(previous_swap: Option<u64>) -> Result<(VmCounts, Option<u64>)> {
+    let Some(total_bytes) = sysctl_u64("hw.memsize") else { bail!("sysctl hw.memsize failed") };
+    let page_size = sysctl_u64("vm.pagesize").filter(|&p| p > 0).unwrap_or(16_384);
     let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: `stats` is a vm_statistics64 and `count` holds its size in 32-bit words.
@@ -75,9 +132,28 @@ pub(super) fn physical_memory_mb() -> Result<(u64, u64)> {
     }
     // SAFETY: the call succeeded and filled the struct.
     let s = unsafe { stats.assume_init() };
-    let pages = u64::from(s.free_count) + u64::from(s.inactive_count);
-    let available = (pages * page).min(total);
-    Ok((mib(total), mib(available)))
+    let swap = swap_used_bytes();
+    let growth = match (previous_swap, swap) {
+        (Some(before), Some(now)) => now.saturating_sub(before),
+        _ => 0,
+    };
+    let counts = VmCounts {
+        free: u64::from(s.free_count),
+        inactive: u64::from(s.inactive_count),
+        purgeable: u64::from(s.purgeable_count),
+        file_backed: u64::from(s.external_page_count),
+        page_size,
+        total_bytes,
+        level_percent: sysctl_u64("kern.memorystatus_level"),
+        swap_growth_bytes: growth,
+    };
+    Ok((counts, swap))
+}
+
+/// Total and available physical memory in MiB, without swap history (one-off reads such as doctor).
+pub(super) fn physical_memory_mb() -> Result<(u64, u64)> {
+    let (counts, _) = read_vm(None)?;
+    Ok((mib(counts.total_bytes), mib(available_bytes(&counts))))
 }
 
 /// `Cyberpunk2077` matches `cyberpunk2077`, `Cyberpunk2077.exe` in the config and the other way round.
@@ -100,6 +176,69 @@ mod tests {
         assert_eq!(snap.logical_cpus as usize, std::thread::available_parallelism().unwrap().get());
         if let Some(gpu) = &snap.gpu {
             assert!(gpu.info.integrated, "{gpu:?}");
+        }
+    }
+
+    fn counts() -> VmCounts {
+        // 24 GiB, 16 KiB pages: 1 GiB free, 6 GiB inactive of which 4 GiB is file cache, 0.5 GiB purgeable.
+        let gib = |g: f64| (g * 1024.0 * 1024.0 * 1024.0 / 16384.0) as u64;
+        VmCounts {
+            free: gib(1.0),
+            inactive: gib(6.0),
+            purgeable: gib(0.5),
+            file_backed: gib(4.0),
+            page_size: 16384,
+            total_bytes: 24 << 30,
+            level_percent: Some(80),
+            swap_growth_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn available_counts_only_cheap_pages() {
+        // 1 + 0.5 + 4 = 5.5 GiB cheap, minus 5 % of 24 GiB (1.2 GiB) = 4.3 GiB.
+        let a = available_bytes(&counts()) as f64 / (1u64 << 30) as f64;
+        assert!((a - 4.3).abs() < 0.01, "{a}");
+    }
+
+    #[test]
+    fn file_cache_is_limited_by_inactive() {
+        let mut v = counts();
+        v.file_backed = u64::MAX / 1_000_000;
+        // 1 + 0.5 + 6 - 1.2 = 6.3 GiB
+        let a = available_bytes(&v) as f64 / (1u64 << 30) as f64;
+        assert!((a - 6.3).abs() < 0.01, "{a}");
+    }
+
+    #[test]
+    fn swap_growth_reduces_available() {
+        let mut v = counts();
+        let base = available_bytes(&v);
+        v.swap_growth_bytes = 1 << 30;
+        assert_eq!(available_bytes(&v), base - (1 << 30));
+        v.swap_growth_bytes = u64::MAX;
+        assert_eq!(available_bytes(&v), 0);
+    }
+
+    #[test]
+    fn low_memory_level_caps_available() {
+        let mut v = counts();
+        v.level_percent = Some(20); // 4.8 GiB - 1.2 GiB reserve = 3.6 GiB
+        let a = available_bytes(&v) as f64 / (1u64 << 30) as f64;
+        assert!((a - 3.6).abs() < 0.01, "{a}");
+        v.level_percent = Some(0);
+        assert_eq!(available_bytes(&v), 0);
+        v.level_percent = None;
+        assert!(available_bytes(&v) > 4 << 30);
+    }
+
+    #[test]
+    fn swap_growth_is_seen_between_reads() {
+        let (_, swap) = read_vm(None).unwrap();
+        let (c, _) = read_vm(swap.map(|s| s.saturating_sub(1 << 30))).unwrap();
+        // Only meaningful when at least 1 GiB of swap is in use, so the made-up earlier value is real.
+        if swap.is_some_and(|s| s >= 1 << 30) {
+            assert!(c.swap_growth_bytes >= 1 << 30, "{c:?}");
         }
     }
 
