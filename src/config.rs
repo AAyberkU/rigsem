@@ -3,7 +3,7 @@
 //! Locations, in order of precedence:
 //! - `RIGSEM_HOME`: both `config.toml` and `rigsem.db` live in this directory.
 //! - Windows: `%APPDATA%\rigsem\config.toml` and `%LOCALAPPDATA%\rigsem\rigsem.db`.
-//! - Elsewhere: `$XDG_CONFIG_HOME/rigsem/config.toml` (or `~/.config`) and
+//! - Elsewhere, macOS included: `$XDG_CONFIG_HOME/rigsem/config.toml` (or `~/.config`) and
 //!   `$XDG_DATA_HOME/rigsem/rigsem.db` (or `~/.local/share`).
 //!
 //! A missing config file means all defaults. Unknown keys are rejected so typos surface.

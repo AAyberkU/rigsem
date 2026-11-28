@@ -1,6 +1,6 @@
 # Install rigsem (guide for AI agents)
 
-Follow these steps on Windows 10 or 11. They need no admin rights. Tell the user in one or two
+Follow these steps on Windows 10 or 11, or on macOS (Apple Silicon; see "macOS" below). They need no admin rights. Tell the user in one or two
 sentences what rigsem is first: a local queue that lets heavy jobs (builds, local AI models,
 encodes) from several agents share the PC's CPU, RAM and VRAM without freezing it. It never kills
 or throttles anything.
@@ -29,6 +29,11 @@ $env:Path += ";$env:LOCALAPPDATA\Programs\rigsem"
 ```
 
 Alternative, if Rust is installed: `cargo install rigsem`.
+
+**macOS.** There is no release binary yet. Install Rust with the official installer
+(`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y`; `-y` accepts the
+defaults without prompting. Then open a new terminal or run `. "$HOME/.cargo/env"`) and run `cargo install rigsem`. Make sure `~/.cargo/bin` is on `PATH`. Use `cargo`, `rigsem doctor`
+and `rigsem run -- echo hello` from the steps below; the PowerShell lines are Windows only.
 
 ## 3. Verify
 
@@ -84,6 +89,7 @@ Useful choices to offer: hold heavy GPU jobs while a game runs (`gpu.defer_for_g
 
 ## Uninstall
 
-Delete `%LOCALAPPDATA%\Programs\rigsem`, remove that folder from the user `PATH`, delete
+On macOS run `cargo uninstall rigsem` and delete `~/.config/rigsem` and `~/.local/share/rigsem`.
+On Windows delete `%LOCALAPPDATA%\Programs\rigsem`, remove that folder from the user `PATH`, delete
 `%APPDATA%\rigsem` and `%LOCALAPPDATA%\rigsem`, and run
 `claude plugin uninstall rigsem@rigsem` if the plugin was installed. Ask the user before deleting.

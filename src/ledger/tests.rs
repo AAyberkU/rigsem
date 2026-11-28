@@ -99,6 +99,7 @@ fn record(kind: &str, finished_at_ms: i64) -> RunRecord {
         peak_vram_shared_mb: 0,
         avg_gpu_util: 71.0,
         gpu_heavy: true,
+        gpu_measured: true,
         overuse: false,
     }
 }
@@ -436,6 +437,18 @@ fn runs_round_trip_newest_first_with_limit() {
     assert_eq!(runs[0], RunRecord { wall_ms: 1, ..record("cargo:build", NOW - 10) });
     assert_eq!(ledger.runs_for_kind("cargo:build", 2).unwrap().len(), 2);
     assert!(ledger.runs_for_kind("nothing", 10).unwrap().is_empty());
+}
+
+#[test]
+fn runs_recorded_before_gpu_measured_read_as_measured() {
+    let mut old = serde_json::to_value(record("a", NOW)).unwrap();
+    old.as_object_mut().unwrap().remove("gpu_measured");
+    let old: RunRecord = serde_json::from_value(old).unwrap();
+    assert!(old.gpu_measured);
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    ledger.record_run(&RunRecord { gpu_measured: false, ..record("a", NOW) }).unwrap();
+    assert!(!ledger.runs_for_kind("a", 1).unwrap()[0].gpu_measured);
 }
 
 #[test]

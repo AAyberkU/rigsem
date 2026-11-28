@@ -363,11 +363,14 @@ impl Meter {
             self.cur_vram_mb = s.vram_dedicated_mb;
             self.peak_vram_mb = self.peak_vram_mb.max(s.vram_dedicated_mb);
             self.peak_shared_mb = self.peak_shared_mb.max(s.vram_shared_mb);
-            let dt = t_ms.saturating_sub(self.last_gpu_t);
-            self.gpu_weighted += f64::from(s.gpu_util_percent) * dt as f64;
-            self.gpu_ms += dt;
-            self.last_gpu_t = t_ms;
-            self.gpu_util = s.gpu_util_percent;
+            // NaN = the platform cannot measure this job's GPU load: leave the mean unmeasured.
+            if s.gpu_util_percent.is_finite() {
+                let dt = t_ms.saturating_sub(self.last_gpu_t);
+                self.gpu_weighted += f64::from(s.gpu_util_percent) * dt as f64;
+                self.gpu_ms += dt;
+                self.gpu_util = s.gpu_util_percent;
+                self.last_gpu_t = t_ms;
+            }
         }
     }
 
@@ -458,6 +461,8 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
         peak_vram_shared_mb: m.peak_shared_mb,
         avg_gpu_util,
         gpu_heavy: m.gpu_ms > 0 && avg_gpu_util >= cfg.gpu.heavy_threshold_percent,
+        // Only finite GPU samples add to gpu_ms (see Meter::add).
+        gpu_measured: m.gpu_ms > 0,
         overuse: w.overuse(),
     }
 }
@@ -506,6 +511,15 @@ mod tests {
 
     fn plan(r: Resources) -> Plan {
         Plan { kind: "k".into(), resources: r, source: PlanSource::History, runs_used: 3 }
+    }
+
+    #[test]
+    fn unmeasured_gpu_samples_leave_the_mean_alone() {
+        let mut m = Meter::default();
+        m.add(&sample(0, 100, 0, 0, f32::NAN), 1000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
+        m.add(&sample(0, 100, 0, 0, 50.0), 3000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (3000, 50.0));
     }
 
     #[test]
@@ -585,6 +599,7 @@ mod tests {
         };
         let rec = run_record(&p, &m, &Warner::default(), &Config::default(), 42_000, 5, 0);
         assert!(rec.gpu_heavy);
+        assert!(rec.gpu_measured);
         assert!(!rec.overuse);
         assert_eq!(rec.waited_ms, 5);
         assert_eq!(
@@ -598,6 +613,8 @@ mod tests {
             Plan { source: PlanSource::Default, ..plan(Resources { ram_mb: 1024, cpu_threads: 1, ..Resources::default() }) };
         let rec = run_record(&p, &cpu_only, &Warner::default(), &Config::default(), 1000, 0, 3);
         assert!(!rec.gpu_heavy);
+        // No GPU sample was taken, so the GPU class is not learned from this run.
+        assert!(!rec.gpu_measured);
         assert_eq!(
             summary(&rec, &p, true),
             "rigsem: done k in 1.0s (exit 3): RAM 0.5 GB, CPU 0.5 cores; reserved RAM 1.0 GB, CPU 1 (default)"

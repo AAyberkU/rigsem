@@ -36,6 +36,10 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi",
 ] }
 
+# Owned by the platform layer (src/platform/macos/): libproc, sysctl, mach and signal calls.
+[target."cfg(target_os = \"macos\")".dependencies]
+libc = "0.2.191"
+
 [profile.release]
 opt-level = "s"
 lto = true

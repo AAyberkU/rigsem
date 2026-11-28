@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Identity of a process that survives PID reuse: PID plus its creation time
-/// (Windows FILETIME, 100 ns ticks since 1601).
+/// (Windows FILETIME, 100 ns ticks since 1601; macOS microseconds since the Unix epoch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcId {
     pub pid: u32,
@@ -107,8 +107,13 @@ pub struct JobSample {
     pub vram_dedicated_mb: u64,
     /// Sum of shared GPU memory (spill into system RAM) of the live members, MiB.
     pub vram_shared_mb: u64,
-    /// Highest per-engine GPU utilisation summed over the members, 0-100.
+    /// Highest per-engine GPU utilisation summed over the members, 0-100. NaN: the platform cannot
+    /// measure the job's own GPU load (the runner then leaves the GPU class unmeasured).
     pub gpu_util_percent: f32,
+}
+
+fn measured_by_default() -> bool {
+    true
 }
 
 /// Current usage of a running lease, written to the ledger by its wrapper.
@@ -143,6 +148,11 @@ pub struct RunRecord {
     pub avg_gpu_util: f32,
     /// avg_gpu_util >= config gpu.heavy_threshold_percent.
     pub gpu_heavy: bool,
+    /// At least one GPU sample measured the job's own GPU load. When false, `avg_gpu_util` and
+    /// `gpu_heavy` mean nothing and planning uses `planned.gpu` instead. Records written before
+    /// this field existed read as measured.
+    #[serde(default = "measured_by_default")]
+    pub gpu_measured: bool,
     /// The run used more than it reserved (beyond the warn tolerance) on any resource.
     pub overuse: bool,
 }

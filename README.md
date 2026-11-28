@@ -1,8 +1,8 @@
 # rigsem
 
-**A local resource semaphore for AI coding agents on Windows.** Heavy jobs run through
+**A local resource semaphore for AI coding agents on Windows and macOS.** Heavy jobs run through
 `rigsem run`. Each job reserves CPU, RAM and VRAM, waits in a queue when the PC is full, runs at
-Below Normal priority, and its real usage is measured and remembered for the next job of the same
+Below Normal priority (nice +10 on macOS), and its real usage is measured and remembered for the next job of the same
 kind.
 
 rigsem is **soft**: it never kills, throttles or rejects a job. Overuse only produces a warning.
@@ -85,9 +85,9 @@ seconds to open. With rigsem nothing lagged.
 
 ## Install
 
-Requires Windows 10 or 11 on x64 (ARM64 builds are published too).
+Requires Windows 10 or 11 on x64 (ARM64 builds are published too), or macOS on Apple Silicon.
 
-**Release exe (recommended).** In PowerShell, no admin needed:
+**Windows: release exe (recommended).** In PowerShell, no admin needed:
 
 ```powershell
 irm https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.ps1 | iex
@@ -97,9 +97,10 @@ It downloads the latest release, checks its SHA-256, puts `rigsem.exe` in
 `%LOCALAPPDATA%\Programs\rigsem` and adds that folder to your user `PATH`. Open a new terminal,
 then run `rigsem doctor`.
 
-**From crates.io:**
+**From crates.io** (Windows and macOS; on macOS this is the install method, there is no
+release binary yet):
 
-```powershell
+```
 cargo install rigsem
 ```
 
@@ -198,8 +199,10 @@ rejected, so typos show up.
 | Windows 10 / 11, x64 | Supported. Developed and tested on NVIDIA. |
 | Windows 11 ARM64 | Built in releases, untested. |
 | AMD and Intel GPUs | Supported through vendor-neutral Windows counters (DXGI and PDH). **Untested. Help wanted.** |
+| macOS, Apple Silicon | Supported (built and tested on an M-series Mac). RAM and CPU are measured, jobs run at nice +10 with the utility I/O policy, and the GPU counts as integrated unified memory: VRAM requests are charged to RAM. GPU memory comes from IOKit (no root) and a job's GPU % is its own: GPU time per process from the accelerator's user clients, so a video or game running next to a CPU-only job does not make the job look GPU heavy. The driver updates that time in chunks of a few seconds, so a very short job can end before any of its GPU time is counted: it is recorded as unmeasured, not as 0%. A run without a GPU measurement (very short, or a Mac without such clients) keeps the GPU class it was planned with instead of teaching a new one. Available RAM counts only memory macOS can free without compressing or swapping. `gpu.game_gpu_threshold_percent` uses the same per-process GPU time. |
+| macOS, Intel | Builds, **untested**. No GPU entry; VRAM requests are charged to RAM. |
 | Integrated GPUs / APUs | VRAM requests are counted as RAM (the GPU uses system memory). |
-| Linux, macOS | Not yet: `rigsem run` runs the job without a reservation (one warning line) and exits with its exit code; the hook does nothing. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
+| Linux | Not yet: `rigsem run` runs the job without a reservation (one warning line) and exits with its exit code; the hook does nothing. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
 
 If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
 [platform report](https://github.com/AAyberkU/rigsem/issues/new?template=platform_support.yml).
