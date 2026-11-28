@@ -1,17 +1,30 @@
 //! The shared ledger: one SQLite file (WAL) that every `rigsem` process opens. There is no
 //! daemon; tickets, leases and history live here, and admission happens inside one
 //! `BEGIN IMMEDIATE` transaction so two waiting processes can never both take the last slot.
-//! OWNER: core agent. See docs/DESIGN.md "Ledger" and "Admission".
+//! See docs/DESIGN.md "Ledger" and "Admission".
 
 pub mod admission;
+mod rows;
+mod schema;
+#[cfg(test)]
+mod tests;
 
 use crate::config::Config;
 use crate::types::{LiveUsage, ProcId, Resources, RunRecord, SystemSnapshot};
-use anyhow::Result;
+use admission::Decision;
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub type TicketId = i64;
+
+/// History kept per kind (newest runs win).
+pub const MAX_RUNS_PER_KIND: u32 = 50;
+/// Events kept in total (newest win).
+pub const MAX_EVENTS: u32 = 200;
+/// Stored command lines are cut to this many characters.
+pub const MAX_COMMAND_CHARS: usize = 200;
 
 /// A job asking for resources.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,86 +100,239 @@ pub struct KindSummary {
     pub last_finished_at_ms: i64,
 }
 
-pub struct Ledger {}
+pub struct Ledger {
+    conn: Connection,
+}
 
 impl Ledger {
     /// Open (creating directories, the file and the schema as needed). Sets WAL mode and a
     /// busy timeout so concurrent rigsem processes wait instead of failing.
-    pub fn open(_path: &Path) -> Result<Ledger> {
-        todo!("core: Ledger::open")
+    pub fn open(path: &Path) -> Result<Ledger> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("cannot create directory {}", dir.display()))?;
+        }
+        let mut conn = Connection::open(path).with_context(|| format!("cannot open ledger {}", path.display()))?;
+        schema::configure(&conn).with_context(|| format!("cannot configure ledger {}", path.display()))?;
+        schema::migrate(&mut conn).with_context(|| format!("cannot prepare ledger {}", path.display()))?;
+        Ok(Ledger { conn })
     }
 
     /// Add a waiting ticket at the back of the queue.
-    pub fn enqueue(&mut self, _t: &NewTicket) -> Result<TicketId> {
-        todo!("core: Ledger::enqueue")
+    pub fn enqueue(&mut self, t: &NewTicket) -> Result<TicketId> {
+        self.enqueue_at(t, now_ms())
+    }
+
+    /// `enqueue` with an explicit enqueue time (the queue order is still insertion order;
+    /// the time only feeds the starvation rule and the "waited" display).
+    pub fn enqueue_at(&mut self, t: &NewTicket, enqueued_at_ms: i64) -> Result<TicketId> {
+        let command = truncate_chars(&t.command, MAX_COMMAND_CHARS);
+        self.conn
+            .execute(
+                "INSERT INTO tickets
+                     (owner_pid, owner_start, kind, command, request_json, session, state, enqueued_at, usage_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7, ?8)",
+                params![
+                    t.owner.pid,
+                    rows::start_to_sql(t.owner.start_time),
+                    t.kind,
+                    command,
+                    rows::to_json(&t.request)?,
+                    t.session,
+                    enqueued_at_ms,
+                    rows::to_json(&LiveUsage::default())?,
+                ],
+            )
+            .with_context(|| format!("cannot enqueue ticket for {}", t.kind))?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// In one immediate transaction: drop stale tickets (see `cleanup_stale`), then decide
     /// with `admission::decide` whether ticket `id` may start now. On admission the ticket
-    /// becomes Running with started_at set.
+    /// becomes Running with started_at set. A ticket that already runs reports Admitted.
     pub fn try_admit(
         &mut self,
-        _id: TicketId,
-        _snap: &SystemSnapshot,
-        _game: Option<&str>,
-        _cfg: &Config,
-        _now_ms: i64,
-        _alive: &dyn Fn(&ProcId) -> bool,
+        id: TicketId,
+        snap: &SystemSnapshot,
+        game: Option<&str>,
+        cfg: &Config,
+        now_ms: i64,
+        alive: &dyn Fn(&ProcId) -> bool,
     ) -> Result<AdmitOutcome> {
-        todo!("core: Ledger::try_admit")
+        let tx = self.write_tx()?;
+        rows::delete_stale(&tx, alive)?;
+        let tickets = rows::load_tickets(&tx)?;
+        let Some(candidate) = tickets.iter().find(|t| t.id == id) else {
+            bail!("ticket #{id} is not in the ledger (released or cleaned up)");
+        };
+        if candidate.state == TicketState::Running {
+            tx.commit().context("cannot commit ledger cleanup")?;
+            return Ok(AdmitOutcome::Admitted);
+        }
+        let (running, queue): (Vec<Ticket>, Vec<Ticket>) =
+            tickets.iter().cloned().partition(|t| t.state == TicketState::Running);
+        let outcome = match admission::decide(candidate, &queue, &running, snap, game, cfg, now_ms) {
+            Decision::Admit { exclusive } => {
+                tx.execute(
+                    "UPDATE tickets SET state = 'running', started_at = ?2, exclusive = ?3 WHERE id = ?1",
+                    params![id, now_ms, exclusive],
+                )
+                .with_context(|| format!("cannot start ticket #{id}"))?;
+                AdmitOutcome::Admitted
+            }
+            Decision::Wait(info) => AdmitOutcome::Waiting(info),
+        };
+        tx.commit().context("cannot commit admission")?;
+        Ok(outcome)
     }
 
     /// The wrapper reports the job's processes and current usage (every few seconds).
-    pub fn update_running(&mut self, _id: TicketId, _procs: &[ProcId], _usage: &LiveUsage) -> Result<()> {
-        todo!("core: Ledger::update_running")
+    /// Fails when the ticket is not running (released, cleaned up or never admitted).
+    pub fn update_running(&mut self, id: TicketId, procs: &[ProcId], usage: &LiveUsage) -> Result<()> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE tickets SET job_procs_json = ?2, usage_json = ?3 WHERE id = ?1 AND state = 'running'",
+                params![id, rows::to_json(procs)?, rows::to_json(&rows::finite_usage(usage))?],
+            )
+            .with_context(|| format!("cannot update ticket #{id}"))?;
+        if changed == 0 {
+            bail!("ticket #{id} is not running");
+        }
+        Ok(())
     }
 
-    /// Remove a ticket (job ended, or the wrapper gave up waiting).
-    pub fn release(&mut self, _id: TicketId) -> Result<()> {
-        todo!("core: Ledger::release")
+    /// Remove a ticket (job ended, or the wrapper gave up waiting). Removing a ticket that is
+    /// already gone is not an error.
+    pub fn release(&mut self, id: TicketId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM tickets WHERE id = ?1", [id])
+            .with_context(|| format!("cannot release ticket #{id}"))?;
+        Ok(())
     }
 
     /// Remove tickets whose owner is dead and (for running ones) whose job processes are all
     /// dead too. Returns how many were removed.
-    pub fn cleanup_stale(&mut self, _alive: &dyn Fn(&ProcId) -> bool) -> Result<usize> {
-        todo!("core: Ledger::cleanup_stale")
+    pub fn cleanup_stale(&mut self, alive: &dyn Fn(&ProcId) -> bool) -> Result<usize> {
+        let tx = self.write_tx()?;
+        let removed = rows::delete_stale(&tx, alive)?;
+        tx.commit().context("cannot commit ledger cleanup")?;
+        Ok(removed)
     }
 
-    /// All tickets, running first, then waiting in queue order.
+    /// All tickets, running first (by start), then waiting in queue order.
     pub fn tickets(&self) -> Result<Vec<Ticket>> {
-        todo!("core: Ledger::tickets")
+        rows::load_tickets(&self.conn)
     }
 
-    pub fn record_run(&mut self, _r: &RunRecord) -> Result<()> {
-        todo!("core: Ledger::record_run")
+    /// Store a finished run; keeps the newest `MAX_RUNS_PER_KIND` runs of its kind.
+    pub fn record_run(&mut self, r: &RunRecord) -> Result<()> {
+        let record = rows::finite_record(r);
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO runs (kind, finished_at, record_json) VALUES (?1, ?2, ?3)",
+            params![record.kind, record.finished_at_ms, rows::to_json(&record)?],
+        )
+        .with_context(|| format!("cannot record run of {}", record.kind))?;
+        tx.execute(
+            "DELETE FROM runs WHERE kind = ?1 AND id NOT IN
+                 (SELECT id FROM runs WHERE kind = ?1 ORDER BY finished_at DESC, id DESC LIMIT ?2)",
+            params![record.kind, MAX_RUNS_PER_KIND],
+        )
+        .context("cannot trim run history")?;
+        tx.commit().context("cannot commit run record")?;
+        Ok(())
     }
 
     /// Most recent runs of a kind, newest first.
-    pub fn runs_for_kind(&self, _kind: &str, _limit: u32) -> Result<Vec<RunRecord>> {
-        todo!("core: Ledger::runs_for_kind")
+    pub fn runs_for_kind(&self, kind: &str, limit: u32) -> Result<Vec<RunRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT record_json FROM runs WHERE kind = ?1 ORDER BY finished_at DESC, id DESC LIMIT ?2")
+            .context("cannot query run history")?;
+        let records = stmt
+            .query_map(params![kind, limit], |row| rows::json_column(row, 0))?
+            .collect::<rusqlite::Result<Vec<RunRecord>>>()
+            .with_context(|| format!("cannot read run history of {kind}"))?;
+        Ok(records)
     }
 
+    /// Every kind with history, most recently finished first.
     pub fn kinds(&self) -> Result<Vec<KindSummary>> {
-        todo!("core: Ledger::kinds")
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT kind, COUNT(*), MAX(finished_at) FROM runs
+                 GROUP BY kind ORDER BY MAX(finished_at) DESC, kind",
+            )
+            .context("cannot query kinds")?;
+        let kinds = stmt
+            .query_map([], |row| Ok(KindSummary { kind: row.get(0)?, runs: row.get(1)?, last_finished_at_ms: row.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("cannot read kinds")?;
+        Ok(kinds)
     }
 
     /// Delete the history of a kind. Returns the number of runs removed.
-    pub fn forget(&mut self, _kind: &str) -> Result<usize> {
-        todo!("core: Ledger::forget")
+    pub fn forget(&mut self, kind: &str) -> Result<usize> {
+        self.conn
+            .execute("DELETE FROM runs WHERE kind = ?1", [kind])
+            .with_context(|| format!("cannot forget history of {kind}"))
     }
 
     /// Keeps the newest 200 events.
-    pub fn add_event(&mut self, _e: &Event) -> Result<()> {
-        todo!("core: Ledger::add_event")
+    pub fn add_event(&mut self, e: &Event) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO events (at, kind, ticket, message) VALUES (?1, ?2, ?3, ?4)",
+            params![e.at_ms, e.kind, e.ticket, e.message],
+        )
+        .context("cannot add event")?;
+        tx.execute(
+            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY at DESC, id DESC LIMIT ?1)",
+            [MAX_EVENTS],
+        )
+        .context("cannot trim events")?;
+        tx.commit().context("cannot commit event")?;
+        Ok(())
     }
 
     /// Newest first.
-    pub fn recent_events(&self, _limit: u32) -> Result<Vec<Event>> {
-        todo!("core: Ledger::recent_events")
+    pub fn recent_events(&self, limit: u32) -> Result<Vec<Event>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT at, kind, ticket, message FROM events ORDER BY at DESC, id DESC LIMIT ?1")
+            .context("cannot query events")?;
+        let events = stmt
+            .query_map([limit], |row| {
+                Ok(Event { at_ms: row.get(0)?, kind: row.get(1)?, ticket: row.get(2)?, message: row.get(3)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("cannot read events")?;
+        Ok(events)
+    }
+
+    /// A write transaction that takes the lock up front, so it waits on the busy timeout
+    /// instead of failing later with a stale WAL snapshot.
+    fn write_tx(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        self.conn.transaction_with_behavior(TransactionBehavior::Immediate).context("cannot lock the ledger for writing")
     }
 }
 
 /// Sum of the requests of running tickets (what the ledger has handed out).
 pub fn reserved_total(tickets: &[Ticket]) -> Resources {
     admission::reserved_total(tickets)
+}
+
+/// Current Unix time in milliseconds (0 if the clock is before 1970).
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn truncate_chars(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
 }

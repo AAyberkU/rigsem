@@ -6,7 +6,6 @@ rust-version = "1.85"
 description = "A local resource semaphore for AI coding agents: heavy jobs reserve CPU, RAM and VRAM, wait in a queue when the PC is full, and learn their real usage."
 license = "MIT"
 repository = "https://github.com/AAyberkU/rigsem"
-homepage = "https://github.com/AAyberkU/rigsem"
 readme = "README.md"
 keywords = ["scheduler", "vram", "ai-agents", "semaphore", "windows"]
 categories = ["command-line-utilities", "concurrency", "development-tools"]
@@ -35,8 +34,6 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Performance",
     "Win32_System_Console",
     "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Wdk_System_Threading",
 ] }
 
 [profile.release]

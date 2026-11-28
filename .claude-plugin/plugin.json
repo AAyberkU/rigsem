@@ -1,0 +1,13 @@
+{
+  "name": "rigsem",
+  "version": "0.1.0",
+  "description": "Local resource semaphore for AI coding agents: heavy jobs reserve CPU, RAM and VRAM, queue when the PC is full, and learn their real usage. Needs the rigsem exe on PATH.",
+  "author": {
+    "name": "AAyberk",
+    "url": "https://github.com/AAyberkU"
+  },
+  "homepage": "https://github.com/AAyberkU/rigsem",
+  "repository": "https://github.com/AAyberkU/rigsem",
+  "license": "MIT",
+  "keywords": ["resources", "queue", "vram", "ram", "gpu", "windows", "builds", "local-models"]
+}

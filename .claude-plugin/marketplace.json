@@ -1,0 +1,17 @@
+{
+  "name": "rigsem",
+  "description": "rigsem: a local resource semaphore for AI coding agents.",
+  "owner": {
+    "name": "AAyberk",
+    "url": "https://github.com/AAyberkU"
+  },
+  "plugins": [
+    {
+      "name": "rigsem",
+      "source": "./",
+      "description": "Wraps heavy commands in rigsem so parallel agents queue for CPU, RAM and VRAM instead of freezing the PC. Needs the rigsem exe on PATH.",
+      "category": "productivity",
+      "tags": ["resources", "queue", "vram", "windows"]
+    }
+  ]
+}

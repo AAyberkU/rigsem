@@ -1,0 +1,39 @@
+{
+  "description": "rigsem: wrap known heavy shell commands in rigsem run and tell agents the current load. Fails open: if rigsem is missing or errors, nothing changes.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rigsem hook pretooluse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rigsem hook context",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rigsem hook context",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

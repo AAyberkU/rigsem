@@ -1,63 +1,38 @@
-//! Windows implementation. OWNER: platform agent. See docs/DESIGN.md "Platform layer".
+//! Windows implementation. See docs/DESIGN.md "Platform layer".
+//!
+//! Layout:
+//! - `process`: process handles, identity, priorities, Ctrl+C, the ntdll imports.
+//! - `resolve`: PATH/PATHEXT program lookup.
+//! - `pdh`: RAII wrappers around Performance Data Helper queries.
+//! - `gpu`: DXGI adapter enumeration and the per-process GPU counters.
+//! - `probe`: machine snapshot and game detection.
+//! - `job`: job objects, spawning and sampling a process tree.
+//! - `doctor`: `rigsem doctor` checks.
 
-use super::{Check, LaunchOptions};
-use crate::types::{GpuInfo, JobSample, ProcId, SystemSnapshot};
-use anyhow::Result;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+mod doctor;
+mod gpu;
+mod job;
+mod pdh;
+mod probe;
+mod process;
+mod resolve;
 
-pub struct Probe {}
+pub use doctor::doctor;
+pub use gpu::list_gpus;
+pub use job::Job;
+pub use probe::Probe;
+pub use process::{current_process, ignore_ctrl_c, is_alive};
+pub use resolve::resolve_program;
 
-impl Probe {
-    pub fn new(_cfg: &crate::config::Config) -> Result<Probe> {
-        todo!("platform: Probe::new")
-    }
-    pub fn snapshot(&mut self) -> Result<SystemSnapshot> {
-        todo!("platform: Probe::snapshot")
-    }
-    pub fn detect_game(&mut self, _exclude: &[u32]) -> Result<Option<String>> {
-        todo!("platform: Probe::detect_game")
-    }
+/// Bytes in one MiB, the memory unit rigsem uses internally.
+const MIB: u64 = 1024 * 1024;
+
+/// Whole MiB in `bytes` (rounded down).
+fn mib(bytes: u64) -> u64 {
+    bytes / MIB
 }
 
-pub struct Job {}
-
-impl Job {
-    pub fn spawn(_program: &Path, _args: &[OsString], _opts: &LaunchOptions) -> Result<Job> {
-        todo!("platform: Job::spawn")
-    }
-    pub fn root(&self) -> ProcId {
-        todo!("platform: Job::root")
-    }
-    pub fn wait_timeout(&mut self, _timeout: Duration) -> Result<Option<i32>> {
-        todo!("platform: Job::wait_timeout")
-    }
-    pub fn sample(&mut self, _with_gpu: bool) -> Result<JobSample> {
-        todo!("platform: Job::sample")
-    }
-}
-
-pub fn current_process() -> ProcId {
-    todo!("platform: current_process")
-}
-
-pub fn is_alive(_p: &ProcId) -> bool {
-    todo!("platform: is_alive")
-}
-
-pub fn resolve_program(_name: &str) -> Option<PathBuf> {
-    todo!("platform: resolve_program")
-}
-
-pub fn ignore_ctrl_c() {
-    todo!("platform: ignore_ctrl_c")
-}
-
-pub fn list_gpus() -> Result<Vec<GpuInfo>> {
-    todo!("platform: list_gpus")
-}
-
-pub fn doctor() -> Vec<Check> {
-    todo!("platform: doctor")
+/// Whole MiB in a PDH byte count, which arrives as a double. Negative or NaN reads as 0.
+fn mib_f64(bytes: f64) -> u64 {
+    if bytes.is_finite() && bytes > 0.0 { (bytes / MIB as f64) as u64 } else { 0 }
 }

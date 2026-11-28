@@ -1,0 +1,145 @@
+# Configuration
+
+rigsem works with no config file. Every key has a default. Unknown keys are rejected, so a typo
+shows up as an error (`rigsem doctor` reports it).
+
+## Where files live
+
+| File | Windows | Elsewhere |
+| --- | --- | --- |
+| Config | `%APPDATA%\rigsem\config.toml` | `$XDG_CONFIG_HOME/rigsem/config.toml` (or `~/.config/...`) |
+| Database | `%LOCALAPPDATA%\rigsem\rigsem.db` | `$XDG_DATA_HOME/rigsem/rigsem.db` (or `~/.local/share/...`) |
+
+Set `RIGSEM_HOME` to put both files in one directory (`config.toml` and `rigsem.db`). This is
+useful for tests or a portable setup. It takes precedence over everything else.
+
+```powershell
+rigsem config path     # where the config file is (or would be)
+rigsem config show     # the effective config
+rigsem config init     # write the default config if none exists
+```
+
+Memory values are in MiB (`_mb`). CPU values are logical threads.
+
+## `[ram]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `margin_percent` | `5.0` | Share of total RAM that jobs may never take. Your breathing room. |
+| `total_override_mb` | unset | Pretend the machine has this much RAM. Use it to cap rigsem below the real amount, or for tests. |
+
+## `[vram]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `margin_percent` | `5.0` | Share of dedicated VRAM that jobs may never take (desktop, browser, games). |
+| `total_override_mb` | unset | Pretend the GPU has this much VRAM. |
+| `adapter` | unset | Pick the GPU whose name contains this text (case-insensitive). Default: the discrete adapter with the most dedicated memory. |
+
+With no GPU, or an integrated one, VRAM requests are added to the RAM request.
+
+## `[cpu]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `oversubscribe` | `1.0` | Jobs may reserve up to `logical CPUs * oversubscribe` threads in total. Use `1.5` to allow more parallel work than cores. |
+| `reserve_threads` | `0` | Keep this many of the highest-numbered logical threads out of every job's affinity. `0` lets jobs use every thread (they already run at Below Normal). |
+
+## `[gpu]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `heavy_slots` | `1` | How many heavy GPU jobs may run at once. |
+| `heavy_threshold_percent` | `60.0` | A kind whose measured mean GPU utilisation reaches this counts as heavy. |
+| `defer_for_games` | `false` | Hold heavy GPU jobs in the queue while a game runs. |
+| `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. |
+| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. |
+
+## `[defaults]`
+
+The reservation for a job with no history and no estimate.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ram_mb` | `1024` | RAM to reserve. |
+| `cpu_threads` | `1` | CPU threads to reserve. |
+
+## `[history]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `window` | `10` | How many recent runs of a kind the planner looks at. |
+| `headroom` | `1.2` | Plans reserve the 90th-percentile peak times this factor. |
+
+## `[queue]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `poll_ms` | `1000` | How often a waiting job re-checks the queue. |
+| `starvation_s` | `300` | After the oldest waiting job has waited this long, younger jobs may no longer pass it. |
+| `notify_every_s` | `60` | While waiting, print a progress line this often. `0` prints only the first line. |
+
+## `[sampling]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `interval_ms` | `1000` | How often a running job is measured. |
+| `gpu_interval_ms` | `2000` | GPU counters cost more, so they are read less often. |
+| `warn_tolerance_percent` | `10.0` | Usage above the reservation by more than this share triggers a warning. |
+| `spill_warn_mb` | `256` | Shared GPU memory (spill into system RAM) above this triggers a warning. |
+
+## `[hook]`
+
+Controls the Claude Code hook (`rigsem hook pretooluse`).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `patterns` | built-in list | Regexes for heavy commands. Each is matched case-insensitively at the start of one simple command (text between `&&`, `\|\|`, `;`, `\|` and newlines), after optional `VAR=value`, `sudo`, `time` and `env`. Setting this replaces the built-in list. |
+| `extra_patterns` | `[]` | Added to `patterns` without replacing the defaults. Use this one. |
+| `ignore_patterns` | `[]` | Commands matching any of these are never wrapped. |
+| `wrap_bash` | `true` | Wrap commands of the Bash tool. |
+| `wrap_powershell` | `true` | Wrap commands of the PowerShell tool. |
+| `session_context` | `true` | Add a one-line state summary at session and subagent start. |
+
+The built-in list covers `cargo`, `msbuild`, `dotnet`, `cmake --build`, `ninja`/`make`, `npm`/`pnpm`/
+`yarn`/`bun` build and test, `tsc`/`vite`/`webpack`, `gradle`/`mvn`, `go build|test`, `pytest`,
+Python scripts named like `train`, `generate` or `render`, `ollama`, `llama-*`, `whisper`,
+`ffmpeg`, Godot, Unity and Unreal batch modes, Blender background mode and `docker build`. See
+`rigsem config show` for the exact list.
+
+## `[output]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `summary` | `true` | Print the one-line summary on stderr when a job ends. `--quiet` also hides it. |
+
+## Example
+
+A gaming PC that shares its GPU with games, where agents may use more threads than cores:
+
+```toml
+[ram]
+margin_percent = 10.0
+
+[vram]
+margin_percent = 10.0
+
+[cpu]
+oversubscribe = 1.5
+reserve_threads = 2
+
+[gpu]
+heavy_slots = 1
+defer_for_games = true
+game_processes = ["GTA5.exe", "eldenring.exe"]
+
+[defaults]
+ram_mb = 2048
+
+[queue]
+notify_every_s = 120
+
+[hook]
+extra_patterns = ['mytool\s+bake\b']
+ignore_patterns = ['^cargo\s+check\b']
+```

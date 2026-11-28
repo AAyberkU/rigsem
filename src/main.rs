@@ -1,10 +1,13 @@
 mod cli;
+mod commands;
 mod config;
+mod format;
 mod hook;
 mod ledger;
 mod planner;
 mod platform;
 mod runner;
+mod shell;
 mod types;
 
 fn main() {
@@ -12,7 +15,7 @@ fn main() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("rigsem: error: {e:#}");
-            2
+            1
         }
     };
     std::process::exit(code);

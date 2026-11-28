@@ -1,0 +1,219 @@
+# rigsem
+
+**A local resource semaphore for AI coding agents on Windows.** Heavy jobs run through
+`rigsem run`. Each job reserves CPU, RAM and VRAM, waits in a queue when the PC is full, runs at
+Below Normal priority, and its real usage is measured and remembered for the next job of the same
+kind.
+
+rigsem is **soft**: it never kills, throttles or rejects a job. Overuse only produces a warning.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml/badge.svg)](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml)
+
+- [Why](#why)
+- [How it works](#how-it-works)
+- [Principles](#principles)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+- [Configuration](#configuration)
+- [Platform support](#platform-support)
+- [FAQ](#faq)
+- [Contributing](CONTRIBUTING.md) · [License](#license) · [Contact](#contact)
+
+## Why
+
+Run three coding agents on one PC and each starts a build, a test suite or a local model at the
+same time. RAM runs out and Windows pages to disk. Two models fight for the same VRAM and the GPU
+stalls. The desktop freezes, and the agents cannot see why.
+
+Agents have no shared view of the machine. rigsem gives them one: a queue that all of them go
+through, and a measured idea of what each kind of job really costs.
+
+## How it works
+
+```
+agent / human ──> rigsem run [--ram 4G ...] -- <cmd>        one small wrapper process per job
+                     │ plan: history, else your estimate, else defaults
+                     │ take a ticket in the shared queue (SQLite, no daemon)
+                     │ wait until CPU, RAM and VRAM fit      <- the only lever
+                     │ start <cmd> at Below Normal priority
+                     │ sample its process tree every second
+                     └ exit: store peaks, print one summary line, return <cmd>'s exit code
+```
+
+All rigsem processes share one small database file. There is no resident service. A lease belongs
+to a live process: if its owner dies, the next rigsem process cleans it up.
+
+Typical output (stderr, short on purpose):
+
+```
+rigsem: queued python:train.py (position 1 of 1): VRAM: needs 8.0 GB, 5.1 GB free
+rigsem: started python:train.py after 2m10s
+rigsem: done python:train.py in 14m02s (exit 0): RAM 6.1 GB, CPU 2.0 cores, VRAM 7.4 GB, GPU 88% heavy; reserved RAM 7.3 GB, CPU 3, VRAM 8.9 GB (from history)
+```
+
+## Principles
+
+1. **Soft.** Never kill, suspend, cap or refuse a job. Waiting in the queue is the only lever.
+2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
+3. **Learn.** Plans come from measured history first, your estimate second, safe defaults last.
+4. **Cheap.** One static exe, no daemon, zero idle cost. A running job costs one wrapper process
+   that samples once a second.
+5. **Fail open.** If rigsem cannot work, the job runs anyway. The Claude Code hook never blocks a
+   tool call because rigsem failed.
+6. **Short output.** Agents pay for every token, so every line is one fact.
+
+## Install
+
+Requires Windows 10 or 11 on x64 (ARM64 builds are published too).
+
+**Release exe (recommended).** In PowerShell, no admin needed:
+
+```powershell
+irm https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.ps1 | iex
+```
+
+It downloads the latest release, checks its SHA-256, puts `rigsem.exe` in
+`%LOCALAPPDATA%\Programs\rigsem` and adds that folder to your user `PATH`. Open a new terminal,
+then run `rigsem doctor`.
+
+**From crates.io:**
+
+```powershell
+cargo install rigsem
+```
+
+**Claude Code plugin** (adds the skill and the hook; needs `rigsem` on `PATH`):
+
+```
+/plugin marketplace add AAyberkU/rigsem
+/plugin install rigsem@rigsem
+```
+
+**Let your agent do it.** Tell it: `install https://github.com/AAyberkU/rigsem`. It follows
+[INSTALL.md](INSTALL.md).
+
+## Quick start
+
+**Agents.** With the Claude Code plugin, known heavy commands (`cargo build`, `pytest`, `ffmpeg`,
+`ollama run`, ...) are wrapped automatically in bypass-permissions mode. In other permission modes
+the hook never changes or approves a command; it only tells the agent to use `rigsem run`. For other agents (Codex, Cursor, Kilo, OpenCode),
+paste [docs/AGENTS-SNIPPET.md](docs/AGENTS-SNIPPET.md) into `AGENTS.md`, `CLAUDE.md` or
+`.cursorrules`. The agent then runs:
+
+```powershell
+rigsem run -- cargo build --release
+rigsem run --ram 8G --vram 6G --gpu heavy -- python train.py     # first run: give an estimate
+rigsem run --kind video-encode -- ffmpeg -i in.mp4 out.mp4        # stable name for varying arguments
+```
+
+**Humans.**
+
+```powershell
+rigsem status     # what is running, what waits, how much is free
+rigsem doctor     # check your setup
+```
+
+Example `rigsem status`:
+
+```
+rigsem: RAM 14.2 GB free of 31.6 (reserved 6.0) | VRAM 9.8 GB free of 15.9 (reserved 4.0) | CPU 8/12 reserved | heavy GPU 1/1
+running  #12 cargo:build       2m31s  RAM 2.1/2.4 GB  CPU 4  pid 1234
+waiting  #13 python:train.py   1m02s  VRAM: needs 8.0 GB, 5.1 GB free
+```
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. |
+| `rigsem status [--json]` | Capacity, running jobs, waiting jobs, last 5 warnings. |
+| `rigsem plan [run flags] -- <program> [args...]` | Show the kind, the reservation, its source, and whether it would start now. Runs nothing. |
+| `rigsem history [KIND] [--json]` | Kinds with run counts; with `KIND`, its recent runs and current plan. |
+| `rigsem forget KIND` | Delete a kind's history. |
+| `rigsem doctor [--json]` | Platform checks, config path, database path, `PATH`. |
+| `rigsem config path\|show\|init` | Locate, print or create the config file. |
+| `rigsem hook pretooluse\|context` | Claude Code hook entry points (stdin JSON, stdout JSON). |
+| `rigsem --version` | Print the version. |
+
+Sizes are written like `512M` or `8G`. Read commands accept `--json`.
+
+How a reservation is chosen, in order: measured history (90th-percentile peak of the last 10 runs
+times 1.2), then your `--ram` / `--vram` / `--cpu` / `--gpu` estimate, then the configured
+defaults (1 GB RAM, 1 thread). `--override` uses your numbers even when history exists.
+
+How a job is admitted: it must fit both the ledger (the sum of reservations) and the real free
+memory, and a heavy GPU job needs a free heavy slot (default 1). The queue is FIFO with backfill:
+a smaller job may pass an older one that does not fit yet, until that older job has waited 5
+minutes. Then the queue holds for it.
+
+## Configuration
+
+rigsem works with no config. To change anything, run `rigsem config init` and edit the file
+(`%APPDATA%\rigsem\config.toml`). Common settings:
+
+```toml
+[ram]
+margin_percent = 5.0        # RAM that jobs never take
+
+[gpu]
+heavy_slots = 1             # heavy GPU jobs at once
+defer_for_games = true      # hold heavy GPU jobs while a game runs
+game_processes = ["GTA5.exe"]
+
+[hook]
+extra_patterns = ['mytool\s+bake\b']   # more commands for the hook to wrap
+```
+
+Every key, its default and an example: [docs/CONFIG.md](docs/CONFIG.md). Unknown keys are
+rejected, so typos show up.
+
+## Platform support
+
+| Platform | Status |
+| --- | --- |
+| Windows 10 / 11, x64 | Supported. Developed and tested on NVIDIA. |
+| Windows 11 ARM64 | Built in releases, untested. |
+| AMD and Intel GPUs | Supported through vendor-neutral Windows counters (DXGI and PDH). **Untested. Help wanted.** |
+| Integrated GPUs / APUs | VRAM requests are counted as RAM (the GPU uses system memory). |
+| Linux, macOS | Not yet. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
+
+If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
+[platform report](https://github.com/AAyberkU/rigsem/issues/new?template=platform_support.yml).
+
+## FAQ
+
+**Does it kill my jobs?** No. rigsem never kills, suspends, throttles or refuses a job. A job that
+uses more than it reserved only gets a warning, and the next run reserves the measured amount.
+
+**What does it cost?** No background service. While a job runs, one wrapper process polls once a
+second. <!-- MEASURE: overhead -->
+
+**Why not a CPU cap?** A cap makes a job slower even when the PC is idle. Below Normal priority
+already lets your own apps win when they need the CPU, and costs nothing when they do not. You can
+still keep threads free with `cpu.reserve_threads`.
+
+**Why only one heavy GPU job at a time?** Two jobs that both keep the GPU busy usually finish
+later than the same two run one after the other, and they can fight over VRAM and spill into system
+RAM. Light GPU jobs (small models, idle VRAM holders) run alongside. Raise `gpu.heavy_slots` if
+you disagree.
+
+**What if rigsem breaks?** It fails open. If the queue cannot be used, the job runs anyway with a
+warning. If the Claude Code hook errors, the command runs unchanged.
+
+**What about jobs started outside rigsem?** They are not queued, but rigsem sees their memory use
+in its measurements of free RAM and VRAM, and can hold heavy GPU jobs while a game runs.
+
+**Does it send data anywhere?** No. It has no network code and no telemetry. The database and
+config stay on your PC.
+
+## License
+
+[MIT](LICENSE). Copyright (c) 2026 AAyberk.
+
+## Contact
+
+Questions, bugs and ideas: [GitHub issues](https://github.com/AAyberkU/rigsem/issues) or
+[aayberkuzun@gmail.com](mailto:aayberkuzun@gmail.com). Security reports: see
+[SECURITY.md](SECURITY.md).

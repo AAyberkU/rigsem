@@ -38,14 +38,14 @@ agent / human ──> rigsem run [--ram 4G ...] -- <cmd>      (wrapper process, 
 
 Modules:
 
-| Path | Owner | Role |
-| --- | --- | --- |
-| `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | parent | shared types, config, API contract |
-| `src/platform/windows/` | platform | Windows: snapshot, job objects, sampling, process identity |
-| `src/platform/unsupported.rs` | parent | stub for other OSes |
-| `src/ledger/` | core | SQLite ledger, admission rules |
-| `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | cli | kinds, plans, run lifecycle, hook, commands |
-| `plugin files, docs, CI, README` | docs | Claude Code plugin, skill, AGENTS snippet, docs, CI |
+| Path | Role |
+| --- | --- |
+| `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | shared types, config, API contract |
+| `src/platform/windows/` | Windows: snapshot, job objects, sampling, process identity |
+| `src/platform/unsupported.rs` | stub for other OSes |
+| `src/ledger/` | SQLite ledger, admission rules |
+| `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | kinds, plans, run lifecycle, hook, commands |
+| `.claude-plugin/`, `hooks/`, `skills/`, docs, CI | Claude Code plugin, skill, AGENTS snippet, docs, CI |
 
 Units: memory is MiB (`u64`) internally and shown as GB with one decimal (1 GB = 1024 MiB). CPU is
 logical threads. Times are Unix milliseconds (`i64`).
@@ -106,6 +106,11 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   `\GPU Process Memory(pid_<pid>_<adapter>*)\Dedicated Usage` and `Shared Usage`, and take the
   highest per-engine `\GPU Engine(pid_<pid>_*<adapter>*)\Utilization Percentage` summed over
   members (cap 100). Use wildcard counters and filter instance names by prefix `pid_<pid>_`.
+- **Descendants outside the job.** Some launchers start the real program outside the job (for
+  example the Microsoft Store Python launcher, whose interpreter lands in the package's own job).
+  `sample()` therefore also follows descendants of tracked processes by parent PID (Toolhelp
+  snapshot at most every 2 s), samples them like members, and sets Below Normal, memory and I/O
+  priority on them directly.
 - **Job::wait_timeout.** `WaitForSingleObject` on the root process handle; exit code via
   `GetExitCodeProcess`. rigsem tracks the root only: when the root exits the job is done
   (orphaned grandchildren keep running and are not tracked further).
@@ -280,8 +285,13 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   (respecting quotes), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
   each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
 - Kind = `derive_kind_from_shell(command)`.
-- Bash rewrite: `rigsem run --kind '<kind>' [--session '<session_id>'] -- "$BASH" -c '<command>'`
-  with single quotes escaped as `'\''`. (`$BASH` is Git Bash's own path; the MSYS layer converts
+- Permission mode: rewriting with `allow` would skip the user's prompt for the whole command line
+  (e.g. `cargo build && rm -rf x`). So the hook rewrites only when `permission_mode` is
+  `bypassPermissions`. In every other mode it returns only `additionalContext` suggesting
+  `rigsem run --kind <kind> -- <command>` and leaves the call and its permission flow untouched.
+- Bash rewrite: `rigsem run --kind '<kind>' [--session '<session_id>'] -- "$BASH" -c ' <command>'`
+  with single quotes escaped as `'\''`. The leading space stops Git Bash (MSYS) from converting a
+  script that starts with `/` or `name=/path` into a Windows path. (`$BASH` is Git Bash's own path; the MSYS layer converts
   it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.)
 - PowerShell rewrite: `& rigsem run --kind '<kind>' [--session '<id>'] -- (Get-Process -Id $PID).Path
   -NoProfile -NonInteractive -EncodedCommand <base64 of UTF-16LE command>`.

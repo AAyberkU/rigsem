@@ -1,0 +1,27 @@
+# Snippet for AGENTS.md / CLAUDE.md / .cursorrules
+
+Paste the block below into the instruction file of an agent that does not use the Claude Code
+plugin (Codex, Cursor, Kilo, OpenCode, ...). It assumes `rigsem` is on `PATH`
+(see [INSTALL.md](../INSTALL.md)).
+
+````markdown
+## Heavy jobs: use rigsem
+
+This PC is shared by several agents. Run heavy commands through `rigsem run` so they queue for
+CPU, RAM and VRAM instead of freezing the machine.
+
+- Heavy means minutes or gigabytes: builds, test suites, local AI models, renders, video
+  encodes, game exports. Quick commands (`git`, `ls`, `rg`) run directly.
+- Prefix the command: `rigsem run -- cargo build --release`. rigsem exits with the job's exit
+  code and passes its output through. Its own lines start with `rigsem:` (stderr).
+- On the first run of a job, give an estimate:
+  `rigsem run --ram 8G --vram 6G --cpu 8 --gpu heavy -- python train.py`.
+  After that rigsem uses the measured numbers. `--gpu heavy` is for jobs that keep the GPU busy.
+- If the same job runs with changing arguments, add a fixed name: `--kind video-encode`.
+- `rigsem: queued ...` means the PC is busy. Wait. Never kill, retry or re-submit a queued job.
+  rigsem never kills anything; a `warning` line is information only.
+- A job may wait or run longer than your tool timeout (often 10 minutes). Start long jobs in the
+  background and poll their output.
+- `rigsem status` shows what runs and waits. `rigsem plan -- <cmd>` shows what a run would
+  reserve. `rigsem history` shows what kinds of jobs were measured.
+````

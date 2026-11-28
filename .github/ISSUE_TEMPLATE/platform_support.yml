@@ -1,0 +1,57 @@
+name: Platform support report
+description: Report how rigsem runs on your OS or GPU (especially AMD, Intel, Windows ARM64, Linux, macOS).
+labels: ["platform"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports from hardware the maintainer cannot test are very valuable, even when everything works.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Windows (ARM64)
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, CPU and driver
+      description: For example "AMD RX 7800 XT, Adrenalin 25.x", "Intel Arc A770", "Ryzen APU with integrated graphics".
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: rigsem doctor output
+      description: Output of `rigsem doctor` (remove personal paths if you like).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What worked and what did not?
+      description: |
+        For example: a GPU job's `rigsem: done ...` line, whether VRAM numbers looked right,
+        whether `rigsem status` showed used VRAM, whether game detection worked.
+    validations:
+      required: true
+  - type: textarea
+    id: ideas
+    attributes:
+      label: Ideas for supporting this platform
+      description: APIs or counters you know work here (for example amdgpu sysfs, NVML, cgroups v2).
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I can test changes on this hardware.
+        - label: I would like to implement support.
