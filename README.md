@@ -53,6 +53,25 @@ rigsem: started python:train.py after 2m10s
 rigsem: done python:train.py in 14m02s (exit 0): RAM 6.1 GB, CPU 2.0 cores, VRAM 7.4 GB, GPU 88% heavy; reserved RAM 7.3 GB, CPU 3, VRAM 8.9 GB (from history)
 ```
 
+## Load test
+
+Ryzen 5 7500F (12 threads), 32 GB RAM, RTX 5060 Ti 16 GB, Windows 11. The same load ran twice for
+about 70 seconds: a CPU burner on all 12 threads, a job holding 10 GB of RAM and a CUDA job holding
+4 GB of VRAM at full GPU use. A probe at Normal priority measured how late a 5 ms sleep woke up.
+In the rigsem run, two more jobs were submitted: a second heavy GPU job and a 12 GB RAM job. Both
+waited in the queue, then started on their own when room came free.
+
+| | Idle PC | Without rigsem | With rigsem |
+| --- | --- | --- | --- |
+| Median wake-up delay | 0.2 ms | 5.2 ms | 0.1 ms |
+| 99th percentile | 1.4 ms | 42.6 ms | 3.4 ms |
+| Worst case | 4.7 ms | 74 ms | 31 ms |
+| Stalls over 50 ms | 0 | 9 | 0 |
+| User's rating (typing in a terminal, opening a new terminal, browser, chat app) | | 2-3 out of 5 | 5 out of 5 |
+
+Without rigsem the browser kept working, but typing in a terminal lagged and a new terminal took
+seconds to open. With rigsem nothing lagged.
+
 ## Principles
 
 1. **Soft.** Never kill, suspend, cap or refuse a job. Waiting in the queue is the only lever.
