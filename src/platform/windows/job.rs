@@ -469,7 +469,7 @@ mod tests {
     use super::*;
     use crate::platform::{is_alive, resolve_program};
     use windows::Win32::System::JobObjects::{JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
-    use windows::Win32::System::Threading::GetPriorityClass;
+    use windows::Win32::System::Threading::{GetPriorityClass, IDLE_PRIORITY_CLASS};
 
     fn cmd(args: &[&str]) -> (std::path::PathBuf, Vec<OsString>) {
         (resolve_program("cmd").expect("cmd"), args.iter().map(OsString::from).collect())
@@ -523,6 +523,14 @@ mod tests {
     fn normal_priority_when_not_requested() {
         let (program, args) = cmd(&["/c", "ping -n 2 127.0.0.1 >nul"]);
         let opts = LaunchOptions { below_normal: false, ..LaunchOptions::default() };
+        // A child inherits Below Normal or Idle from its parent; skip when the test runs that way
+        // (some CI runners do).
+        // SAFETY: pseudo handle of the current process.
+        let own = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        if own == BELOW_NORMAL_PRIORITY_CLASS.0 || own == IDLE_PRIORITY_CLASS.0 {
+            eprintln!("test process runs at a low priority class; skipping");
+            return;
+        }
         let mut job = Job::spawn(&program, &args, &opts).unwrap();
         // SAFETY: valid process handle owned by the child.
         let class = unsafe { GetPriorityClass(job.root_handle()) };
@@ -559,6 +567,15 @@ mod tests {
             eprintln!("no Store Python alias; skipping");
             return;
         };
+        // The alias can be a stub that only opens the Store; require a working interpreter.
+        let works = std::process::Command::new(&alias)
+            .args(["-c", "print(42)"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "42");
+        if !works {
+            eprintln!("Store Python alias does not run Python; skipping");
+            return;
+        }
         let args = [OsString::from("-c"), OsString::from("import time; time.sleep(3)")];
         let mut job = Job::spawn(&alias, &args, &LaunchOptions::default()).unwrap();
         std::thread::sleep(Duration::from_millis(700));
