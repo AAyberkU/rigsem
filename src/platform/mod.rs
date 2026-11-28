@@ -1,9 +1,9 @@
 //! Operating-system layer. The rest of rigsem talks to the machine only through this module.
 //!
-//! Windows is implemented in `windows/`, macOS in `macos/`. Other systems get `unsupported.rs`,
-//! which compiles everywhere, returns a clear "not supported yet" error for measuring the machine and still
-//! runs jobs as plain child processes (fail open), so a Linux port only has to add one sibling
-//! module with the same public items.
+//! Windows is implemented in `windows/`, macOS in `macos/`, Linux in `linux/`. Other systems get
+//! `unsupported.rs`, which compiles everywhere, returns a clear "not supported yet" error for
+//! measuring the machine and still runs jobs as plain child processes (fail open), so a new port
+//! only has to add one sibling module with the same public items.
 
 use crate::types::{GpuInfo, JobSample, ProcId, SystemSnapshot};
 use std::ffi::OsString;
@@ -19,21 +19,28 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use self::macos::*;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use self::linux::*;
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod unsupported;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub use self::unsupported::*;
 
 /// How a job is started. Every field is soft: nothing here can kill or stop a job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchOptions {
-    /// Below Normal CPU priority for the whole process tree (job-object priority limit; nice +10 on macOS).
+    /// Below Normal CPU priority for the whole process tree (job-object priority limit; nice +10 on macOS and Linux).
     pub below_normal: bool,
-    /// Low memory (page) priority, so Windows trims the job's pages before the user's apps. Ignored on macOS.
+    /// Low memory (page) priority, so Windows trims the job's pages before the user's apps. Ignored on macOS
+    /// and Linux (no per-process equivalent that is not about killing).
     pub low_memory_priority: bool,
     /// Very low I/O priority.
     pub low_io_priority: bool,
     /// Keep this many highest-numbered logical threads out of the job's affinity (0 = none). Ignored on macOS.
+    /// On Linux the child's `sched_setaffinity` mask, which the job's own programs may widen again.
     pub reserve_threads: u32,
 }
 

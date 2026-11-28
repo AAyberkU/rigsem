@@ -40,6 +40,10 @@ windows = { version = "0.62.2", features = [
 [target."cfg(target_os = \"macos\")".dependencies]
 libc = "0.2.191"
 
+# Owned by the platform layer (src/platform/linux/): ioprio, affinity, wait4 and dlopen of NVML.
+[target."cfg(target_os = \"linux\")".dependencies]
+libc = "0.2.191"
+
 [profile.release]
 opt-level = "s"
 lto = true
