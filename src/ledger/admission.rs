@@ -8,7 +8,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Decision {
-    Admit { exclusive: bool },
+    Admit {
+        exclusive: bool,
+    },
+    /// Admitted by the idle rule (`queue.idle_admit_s`): no rigsem job runs, the candidate is
+    /// the oldest waiting ticket and has waited long enough, so it starts although the machine
+    /// reports less free memory than it reserved. `short` says what was free, e.g.
+    /// "only 3.1 GB RAM is free".
+    AdmitIdle {
+        short: String,
+    },
     Wait(WaitInfo),
 }
 
@@ -107,12 +116,14 @@ pub fn decide(
     let req = &candidate.request;
     let oversized = oversized_parts(req, &cap);
     let mut reasons = Vec::new();
+    let mut blocks = Vec::new();
 
     if oversized.is_empty() {
         if let Some(lone) = running.iter().find(|t| t.exclusive) {
             reasons.push(format!("exclusive: {} runs alone", lone.kind));
         }
-        reasons.extend(fit_reasons(req, running, &cap));
+        blocks = fit_reasons(req, running, &cap);
+        reasons.extend(blocks.iter().map(|b| b.text.clone()));
     } else if !running.is_empty() {
         reasons.push(format!(
             "exclusive: larger than the machine ({}); runs alone once nothing else runs ({} running)",
@@ -124,9 +135,21 @@ pub fn decide(
         reasons.push(format!("GPU: waiting while a game runs ({game})"));
     }
 
-    let place = QueuePlace::of(candidate, queue, now_ms, cfg.queue.starvation_s);
+    let place = QueuePlace::of(candidate, queue, now_ms, cfg.queue.starvation_s, |older| {
+        blocked_only_by_gpu(older, running, &cap, game, cfg)
+    });
     if place.held {
         reasons.push(format!("queue: {} first", count(place.older, "older job", "older jobs")));
+    }
+
+    // Only real free memory is short (no other reason): memory held by programs outside
+    // rigsem must not keep the oldest job waiting forever while nothing of rigsem runs.
+    let only_real_memory = !blocks.is_empty()
+        && reasons.len() == blocks.len()
+        && blocks.iter().all(|b| b.real_memory)
+        && ledger_fits(req, running, &cap);
+    if only_real_memory && idle_admit(candidate, running, &place, cfg, now_ms) {
+        return Decision::AdmitIdle { short: short_memory(&blocks) };
     }
 
     if reasons.is_empty() {
@@ -134,6 +157,22 @@ pub fn decide(
     } else {
         Decision::Wait(WaitInfo { position: place.position, waiting_total: place.waiting_total, reasons })
     }
+}
+
+/// The idle rule: no rigsem job runs, the candidate is the oldest waiting ticket and it has
+/// waited longer than `queue.idle_admit_s` (0 disables).
+fn idle_admit(candidate: &Ticket, running: &[Ticket], place: &QueuePlace, cfg: &Config, now_ms: i64) -> bool {
+    let limit_ms = i64::try_from(cfg.queue.idle_admit_s.saturating_mul(1000)).unwrap_or(i64::MAX);
+    cfg.queue.idle_admit_s > 0
+        && running.is_empty()
+        && place.older == 0
+        && now_ms.saturating_sub(candidate.enqueued_at_ms) > limit_ms
+}
+
+/// "only 3.1 GB RAM is free", "only 3.1 GB RAM and 2.0 GB VRAM are free".
+fn short_memory(blocks: &[Block]) -> String {
+    let parts: Vec<String> = blocks.iter().map(|b| format!("{} GB {}", gb(b.free_mb), b.resource)).collect();
+    format!("only {} {} free", parts.join(" and "), if parts.len() == 1 { "is" } else { "are" })
 }
 
 pub fn reserved_total(tickets: &[Ticket]) -> Resources {
@@ -170,34 +209,98 @@ fn oversized_parts(req: &Resources, cap: &Capacity) -> Vec<String> {
     parts
 }
 
+/// One resource the candidate does not fit into right now.
+struct Block {
+    /// "RAM", "VRAM", "CPU" or "GPU".
+    resource: &'static str,
+    text: String,
+    /// What is free of this resource (MiB; memory only).
+    free_mb: u64,
+    /// A memory check that fails on what the machine really has free.
+    real_memory: bool,
+}
+
 /// One reason per resource the candidate does not fit into right now. "Free" is the smaller
 /// of what the ledger has not handed out and what the machine really has free.
-fn fit_reasons(req: &Resources, running: &[Ticket], cap: &Capacity) -> Vec<String> {
+fn fit_reasons(req: &Resources, running: &[Ticket], cap: &Capacity) -> Vec<Block> {
     let mem = Mem::requested(req, cap.vram_is_ram);
-    let reserved = running.iter().fold(Mem::default(), |acc, t| acc.add(Mem::requested(&t.request, cap.vram_is_ram)));
-    let mut reasons = Vec::new();
+    let reserved = reserved_mem(running, cap.vram_is_ram);
+    let mut blocks = Vec::new();
 
     let ram_free = cap.ram_usable_mb.saturating_sub(reserved.ram).min(cap.ram_free_now_mb);
     if mem.ram > ram_free {
-        reasons.push(format!("RAM: needs {} GB, {} GB free", gb(mem.ram), gb(ram_free)));
+        blocks.push(Block {
+            resource: "RAM",
+            text: format!("RAM: needs {} GB, {} GB free", gb(mem.ram), gb(ram_free)),
+            free_mb: ram_free,
+            real_memory: mem.ram > cap.ram_free_now_mb,
+        });
     }
     let vram_free = cap.vram_usable_mb.saturating_sub(reserved.vram).min(cap.vram_free_now_mb);
     if !cap.vram_is_ram && mem.vram > vram_free {
-        reasons.push(format!("VRAM: needs {} GB, {} GB free", gb(mem.vram), gb(vram_free)));
+        blocks.push(Block {
+            resource: "VRAM",
+            text: format!("VRAM: needs {} GB, {} GB free", gb(mem.vram), gb(vram_free)),
+            free_mb: vram_free,
+            real_memory: mem.vram > cap.vram_free_now_mb,
+        });
     }
     let cpu_reserved = running.iter().fold(0u32, |acc, t| acc.saturating_add(t.request.cpu_threads));
     let cpu_free = cap.cpu_threads.saturating_sub(cpu_reserved);
     if req.cpu_threads > cpu_free {
-        reasons.push(format!("CPU: needs {}, {cpu_free} free", count(req.cpu_threads as usize, "thread", "threads")));
+        blocks.push(Block {
+            resource: "CPU",
+            text: format!("CPU: needs {}, {cpu_free} free", count(req.cpu_threads as usize, "thread", "threads")),
+            free_mb: 0,
+            real_memory: false,
+        });
     }
     if req.gpu == GpuClass::Heavy {
         let heavy: Vec<&str> =
             running.iter().filter(|t| t.request.gpu == GpuClass::Heavy).map(|t| t.kind.as_str()).collect();
         if heavy.len() >= cap.heavy_slots as usize {
-            reasons.push(format!("GPU: heavy slot busy ({})", heavy.join(", ")));
+            blocks.push(Block {
+                resource: "GPU",
+                text: format!("GPU: heavy slot busy ({})", heavy.join(", ")),
+                free_mb: 0,
+                real_memory: false,
+            });
         }
     }
-    reasons
+    blocks
+}
+
+/// What the running leases reserved in total.
+fn reserved_mem(running: &[Ticket], vram_is_ram: bool) -> Mem {
+    running.iter().fold(Mem::default(), |acc, t| acc.add(Mem::requested(&t.request, vram_is_ram)))
+}
+
+/// The ledger part of the memory check: the request fits into what the running leases have
+/// not reserved yet, whatever the machine reports as free.
+fn ledger_fits(req: &Resources, running: &[Ticket], cap: &Capacity) -> bool {
+    let mem = Mem::requested(req, cap.vram_is_ram);
+    let reserved = reserved_mem(running, cap.vram_is_ram);
+    mem.ram <= cap.ram_usable_mb.saturating_sub(reserved.ram)
+        && (cap.vram_is_ram || mem.vram <= cap.vram_usable_mb.saturating_sub(reserved.vram))
+}
+
+/// Is a waiting ticket kept back only by GPU rules (the heavy slot is busy and/or a game
+/// runs)? Oversized (exclusive) tickets and tickets short of RAM, VRAM or CPU never are.
+fn blocked_only_by_gpu(t: &Ticket, running: &[Ticket], cap: &Capacity, game: Option<&str>, cfg: &Config) -> bool {
+    if t.request.gpu != GpuClass::Heavy || !oversized_parts(&t.request, cap).is_empty() {
+        return false;
+    }
+    if running.iter().any(|r| r.exclusive) {
+        return false;
+    }
+    let blocks = fit_reasons(&t.request, running, cap);
+    if blocks.iter().any(|b| b.resource != "GPU") {
+        return false;
+    }
+    // Games are detected only for heavy-GPU candidates, so for any other candidate `game` is
+    // None even while a game runs. A heavy ticket that fits everything else but still waits
+    // while `defer_for_games` is on is then waiting for a game.
+    !blocks.is_empty() || game.is_some() || cfg.gpu.defer_for_games
 }
 
 /// Where the candidate stands in the queue and whether a starved older ticket holds it back.
@@ -210,17 +313,24 @@ struct QueuePlace {
 }
 
 impl QueuePlace {
-    fn of(candidate: &Ticket, queue: &[Ticket], now_ms: i64, starvation_s: u64) -> QueuePlace {
+    /// `gpu_only(older)`: an older waiting ticket is kept back only by GPU rules.
+    fn of(
+        candidate: &Ticket,
+        queue: &[Ticket],
+        now_ms: i64,
+        starvation_s: u64,
+        gpu_only: impl Fn(&Ticket) -> bool,
+    ) -> QueuePlace {
         let index = queue.iter().position(|t| t.id == candidate.id);
         let older = &queue[..index.unwrap_or(queue.len())];
         let waiting_total = queue.len() + usize::from(index.is_none());
         let starvation_ms = i64::try_from(starvation_s.saturating_mul(1000)).unwrap_or(i64::MAX);
-        // A starved heavy-GPU ticket may be waiting for the GPU slot or for a game to end;
-        // holding back a candidate that needs neither the slot nor VRAM cannot help it.
+        // A starved older ticket holds the candidate. Exception: the candidate needs no GPU and
+        // the older ticket waits only for the GPU (heavy slot or game); holding back a job that
+        // uses neither the slot nor VRAM cannot help it.
         let needs_gpu = candidate.request.gpu == GpuClass::Heavy || candidate.request.vram_mb > 0;
-        let held = older.iter().any(|t| {
-            now_ms.saturating_sub(t.enqueued_at_ms) > starvation_ms && (needs_gpu || t.request.gpu != GpuClass::Heavy)
-        });
+        let held =
+            older.iter().any(|t| now_ms.saturating_sub(t.enqueued_at_ms) > starvation_ms && (needs_gpu || !gpu_only(t)));
         QueuePlace { position: to_u32(older.len() + 1), waiting_total: to_u32(waiting_total), older: older.len(), held }
     }
 }

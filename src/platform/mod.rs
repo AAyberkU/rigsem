@@ -1,8 +1,9 @@
 //! Operating-system layer. The rest of rigsem talks to the machine only through this module.
 //!
 //! Windows is implemented in `windows/`. Other systems get `unsupported.rs`, which compiles
-//! everywhere and returns a clear "not supported yet" error, so a Linux port only has to add
-//! one sibling module with the same public items.
+//! everywhere, returns a clear "not supported yet" error for measuring the machine and still
+//! runs jobs as plain child processes (fail open), so a Linux port only has to add one sibling
+//! module with the same public items.
 
 use crate::types::{GpuInfo, JobSample, ProcId, SystemSnapshot};
 use std::ffi::OsString;

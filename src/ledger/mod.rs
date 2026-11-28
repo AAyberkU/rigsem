@@ -80,6 +80,11 @@ pub struct WaitInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AdmitOutcome {
     Admitted,
+    /// Admitted by the idle rule although real free memory is short; `short` says what was
+    /// free, e.g. "only 3.1 GB RAM is free".
+    AdmittedIdle {
+        short: String,
+    },
     Waiting(WaitInfo),
 }
 
@@ -170,17 +175,20 @@ impl Ledger {
         }
         let (running, queue): (Vec<Ticket>, Vec<Ticket>) =
             tickets.iter().cloned().partition(|t| t.state == TicketState::Running);
-        let outcome = match admission::decide(candidate, &queue, &running, snap, game, cfg, now_ms) {
-            Decision::Admit { exclusive } => {
-                tx.execute(
-                    "UPDATE tickets SET state = 'running', started_at = ?2, exclusive = ?3 WHERE id = ?1",
-                    params![id, now_ms, exclusive],
-                )
-                .with_context(|| format!("cannot start ticket #{id}"))?;
-                AdmitOutcome::Admitted
+        let decision = admission::decide(candidate, &queue, &running, snap, game, cfg, now_ms);
+        let (exclusive, outcome) = match decision {
+            Decision::Admit { exclusive } => (exclusive, AdmitOutcome::Admitted),
+            Decision::AdmitIdle { short } => (false, AdmitOutcome::AdmittedIdle { short }),
+            Decision::Wait(info) => {
+                tx.commit().context("cannot commit admission")?;
+                return Ok(AdmitOutcome::Waiting(info));
             }
-            Decision::Wait(info) => AdmitOutcome::Waiting(info),
         };
+        tx.execute(
+            "UPDATE tickets SET state = 'running', started_at = ?2, exclusive = ?3 WHERE id = ?1",
+            params![id, now_ms, exclusive],
+        )
+        .with_context(|| format!("cannot start ticket #{id}"))?;
         tx.commit().context("cannot commit admission")?;
         Ok(outcome)
     }

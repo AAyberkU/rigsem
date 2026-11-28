@@ -151,10 +151,10 @@ fn kind_of(words: &[String], depth: u8) -> String {
     if words.is_empty() {
         return "unknown".to_string();
     }
-    if depth < MAX_DEPTH {
-        if let Some(script) = shell::shell_script(words) {
-            return kind_from_shell_at(&script, default_regexes(), depth + 1);
-        }
+    if depth < MAX_DEPTH
+        && let Some(script) = shell::shell_script(words)
+    {
+        return kind_from_shell_at(&script, default_regexes(), depth + 1);
     }
     normalize_kind(&raw_kind(words, depth))
 }

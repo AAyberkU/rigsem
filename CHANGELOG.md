@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Until 1.0, command output, flags and the config format
 may change between minor versions; every such change is listed here.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-11-28
 
 First release.
 
@@ -18,7 +18,15 @@ First release.
 - Soft by design: jobs are never killed, suspended, throttled or rejected. Overuse and VRAM spill
   only print warnings. A request larger than the machine runs alone.
 - Queue: FIFO with backfill and a starvation limit, a heavy GPU slot (default 1), and optional
-  holding of heavy GPU jobs while a game runs.
+  holding of heavy GPU jobs while a game runs. A starved job holds younger ones unless it waits
+  only for the GPU (heavy slot or game) and the younger job needs no GPU.
+- `queue.idle_admit_s` (default 600): when no rigsem job runs, the oldest job starts after this
+  long even if programs outside rigsem hold the RAM or VRAM it reserved, with a one-line note.
+  `rigsem plan --json` reports it as `idle_admit`.
+- Ctrl+C and Ctrl+Break reach the job, which decides for itself; rigsem keeps waiting, records
+  the run and exits with the job's exit code.
+- Job objects allow breakaway (not silent breakaway), so programs that start children with
+  `CREATE_BREAKAWAY_FROM_JOB` still work; those children are followed by descendant tracking.
 - Shared SQLite ledger with liveness checks, so there is no daemon and no stale lock.
 - Commands: `status`, `plan`, `history`, `forget`, `doctor`, `config path|show|init`, and `--json`
   output for read commands.
@@ -26,5 +34,12 @@ First release.
   counters (vendor-neutral, so AMD and Intel GPUs are expected to work), integrated-GPU handling.
 - Claude Code plugin: `rigsem` skill, `PreToolUse` hook that wraps known heavy Bash and
   PowerShell commands in bypass-permissions mode (and only suggests `rigsem run` in other modes), and `SessionStart` / `SubagentStart` hooks that add a one-line load summary.
-- `install.ps1`, release builds for x86_64 and aarch64 Windows, CI.
-- Stub platform module for other operating systems (compiles, reports "not supported yet").
+  PowerShell commands run through `-Command` with the script in base64, so errors stay readable
+  text and native exit codes come back. Commands that would grow beyond 30000 characters, and
+  commands that already run `rigsem`, are left unchanged. `rigsem hook ...` exits 0 even on
+  argument errors, so a newer plugin never blocks a tool call.
+- `install.ps1` (keeps `%VAR%` entries of the user `PATH` and announces the change), release
+  builds for x86_64 and aarch64 Windows, CI. Minimum Rust version 1.88.
+- `rigsem doctor` skips the per-process GPU counter check when there is no GPU.
+- Stub platform module for other operating systems: `rigsem run` runs the job without a
+  reservation and exits with its exit code; the hook does nothing.

@@ -7,15 +7,28 @@ use crate::format::gb;
 use crate::ledger::{Ledger, TicketState, admission};
 use crate::planner::{anchored, kind_from_shell_with, matches_heavy, simple_commands};
 use crate::platform;
-use crate::shell::encode_ps;
+use crate::shell::{encode_ps, program_stem};
 use regex::Regex;
 use serde_json::{Value, json};
 
 /// additionalContext of `rigsem hook context` stays below this many characters.
 const MAX_CONTEXT_CHARS: usize = 299;
 
+/// A rewritten command longer than this is not used (Windows command lines end at 32767
+/// characters); the call then runs unchanged.
+const MAX_REWRITE_CHARS: usize = 30_000;
+
 /// PreToolUse for Bash and PowerShell. Returns the JSON to print, or None for "no opinion".
+/// Only Windows has a working `rigsem run`; elsewhere the hook stays silent.
 pub fn pre_tool_use(input_json: &str, cfg: &Config) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    rewrite(input_json, cfg)
+}
+
+/// `pre_tool_use` without the platform check (unit-tested on every OS).
+fn rewrite(input_json: &str, cfg: &Config) -> Option<String> {
     let input: Value = serde_json::from_str(input_json).ok()?;
     let powershell = match input.get("tool_name")?.as_str()? {
         "Bash" if cfg.hook.wrap_bash => false,
@@ -24,7 +37,7 @@ pub fn pre_tool_use(input_json: &str, cfg: &Config) -> Option<String> {
     };
     let tool_input = input.get("tool_input")?.as_object()?;
     let command = tool_input.get("command")?.as_str()?;
-    if command.trim().is_empty() || command.to_lowercase().contains("rigsem") {
+    if command.trim().is_empty() || runs_rigsem(command) {
         return None;
     }
     // An ignore pattern that does not compile means "do not touch": fail open.
@@ -46,6 +59,9 @@ pub fn pre_tool_use(input_json: &str, cfg: &Config) -> Option<String> {
     }
     let session = input.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
     let wrapped = if powershell { wrap_powershell(command, &kind, session) } else { wrap_bash(command, &kind, session) };
+    if wrapped.chars().count() > MAX_REWRITE_CHARS {
+        return None;
+    }
     let mut updated = tool_input.clone();
     updated.insert("command".to_string(), Value::String(wrapped));
     let out = json!({
@@ -127,6 +143,12 @@ fn heavy_with(command: &str, heavy: &[Regex]) -> bool {
     simple_commands(command).iter().any(|w| matches_heavy(w, heavy))
 }
 
+/// Is any simple command of the line `rigsem` itself (already wrapped, or a rigsem command)?
+/// A path that merely contains the word, like `cd C:\work\rigsem`, does not count.
+fn runs_rigsem(command: &str) -> bool {
+    simple_commands(command).iter().any(|w| w.first().is_some_and(|p| program_stem(p) == "rigsem"))
+}
+
 /// Rewrite a Bash command so it runs inside `rigsem run`.
 ///
 /// The script gets one leading space: Git Bash (MSYS) rewrites an argument that starts with
@@ -142,16 +164,32 @@ pub fn wrap_bash(command: &str, kind: &str, session: Option<&str>) -> String {
 }
 
 /// Rewrite a PowerShell command so it runs inside `rigsem run`.
+///
+/// The script travels as base64 (UTF-16LE) inside a `-Command` string, so no quoting can break
+/// it. `-EncodedCommand` is not used: it makes PowerShell write CLIXML error records to a
+/// redirected stderr. The outer argument is single-quoted and contains no double quotes, so
+/// Windows PowerShell 5.1 and PowerShell 7 pass it to rigsem the same way. See `ps_runner` for
+/// the exit code.
 pub fn wrap_powershell(command: &str, kind: &str, session: Option<&str>) -> String {
     let mut s = format!("& rigsem run --kind {}", ps_quote(kind));
     if let Some(id) = session {
         s.push_str(&format!(" --session {}", ps_quote(id)));
     }
-    s.push_str(&format!(
-        " -- (Get-Process -Id $PID).Path -NoProfile -NonInteractive -EncodedCommand {}",
-        encode_ps(command)
-    ));
+    s.push_str(" -- (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command ");
+    s.push_str(&ps_quote(&ps_runner(&encode_ps(command))));
     s
+}
+
+/// The `-Command` text that decodes the script, dot-sources it (like `-Command` would run it)
+/// and exits like `-Command` does: `exit N` in the script wins; otherwise 0 when its last
+/// statement succeeded, else the native exit code when a program failed (`-Command` itself
+/// would report 1), else 1. `$?` is captured inside the script: after `. { }` it no longer
+/// reflects the script's last statement.
+fn ps_runner(b64: &str) -> String {
+    format!(
+        ". ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{b64}')) + [char]10 + \
+         '$rigsemOk = $?')); if ($rigsemOk) {{ exit 0 }} elseif ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }}"
+    )
 }
 
 /// POSIX single quotes; an embedded `'` becomes `'\''`.
@@ -258,7 +296,7 @@ mod tests {
 
     #[test]
     fn pretooluse_rewrites_heavy_bash() {
-        let out = pre_tool_use(&input("Bash", "cd app && cargo build --release"), &cfg()).unwrap();
+        let out = rewrite(&input("Bash", "cd app && cargo build --release"), &cfg()).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         let h = &v["hookSpecificOutput"];
         assert_eq!(h["hookEventName"], "PreToolUse");
@@ -276,53 +314,103 @@ mod tests {
 
     #[test]
     fn pretooluse_rewrites_heavy_powershell() {
-        let out = pre_tool_use(&input("PowerShell", "dotnet test; Write-Host 'done'"), &cfg()).unwrap();
+        let out = rewrite(&input("PowerShell", "dotnet test; Write-Host 'done'"), &cfg()).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         let cmd = v["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap();
-        let prefix = "& rigsem run --kind 'dotnet:test' --session 's-123' -- (Get-Process -Id $PID).Path -NoProfile -NonInteractive -EncodedCommand ";
+        let prefix = "& rigsem run --kind 'dotnet:test' --session 's-123' -- (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command '. ([scriptblock]::Create(";
         assert!(cmd.starts_with(prefix), "{cmd}");
-        assert_eq!(decode_ps(&cmd[prefix.len()..]).as_deref(), Some("dotnet test; Write-Host 'done'"));
+        assert!(!cmd.contains('"'), "no double quotes for native-argument passing to mangle: {cmd}");
+        assert_eq!(script_of(cmd).as_deref(), Some("dotnet test; Write-Host 'done'"));
+    }
+
+    /// The script inside a PowerShell rewrite (between `FromBase64String(''` and `'')`).
+    fn script_of(wrapped: &str) -> Option<String> {
+        let start = wrapped.find("FromBase64String(''")? + "FromBase64String(''".len();
+        let len = wrapped[start..].find("''")?;
+        decode_ps(&wrapped[start..start + len])
+    }
+
+    #[test]
+    fn rigsem_itself_is_not_wrapped_but_a_rigsem_path_is() {
+        let c = cfg();
+        for cmd in [
+            "rigsem run -- cargo build",
+            "C:\\tools\\rigsem.exe run -- make",
+            "& 'C:\\Program Files\\rigsem\\rigsem.exe' run -- cargo build",
+            "bash -c 'rigsem run -- make'",
+            "cd x && RIGSEM_HOME=y rigsem plan -- cargo build",
+        ] {
+            assert_eq!(rewrite(&input("Bash", cmd), &c), None, "{cmd}");
+        }
+        for cmd in [
+            "cd C:\\work\\rigsem && cargo build",
+            "cargo build --manifest-path /c/work/rigsem/Cargo.toml",
+            "RIGSEM_HOME=x cargo build",
+            "echo rigsem; cargo test",
+        ] {
+            assert!(rewrite(&input("Bash", cmd), &c).is_some_and(|o| o.contains("updatedInput")), "{cmd}");
+        }
+        let ps = rewrite(&input("PowerShell", "Set-Location C:\\work\\rigsem; cargo build"), &c).unwrap();
+        assert!(ps.contains("updatedInput"));
+    }
+
+    #[test]
+    fn long_commands_are_not_rewritten() {
+        let c = cfg();
+        let long = format!("cargo build --features {}", "x".repeat(MAX_REWRITE_CHARS));
+        assert_eq!(rewrite(&input("Bash", &long), &c), None);
+        // PowerShell grows about 2.7x through base64 of UTF-16.
+        let medium = format!("cargo build; # {}", "y".repeat(12_000));
+        assert_eq!(rewrite(&input("PowerShell", &medium), &c), None);
+        assert!(rewrite(&input("Bash", &medium), &c).is_some());
+        let short = format!("cargo build; # {}", "y".repeat(10_000));
+        assert!(rewrite(&input("PowerShell", &short), &c).is_some());
+    }
+
+    #[test]
+    fn hook_is_silent_off_windows() {
+        let got = pre_tool_use(&input("Bash", "cargo build"), &cfg());
+        assert_eq!(got.is_some(), cfg!(windows));
     }
 
     #[test]
     fn pretooluse_leaves_other_calls_alone() {
         let c = cfg();
-        assert_eq!(pre_tool_use(&input("Bash", "ls -la"), &c), None);
-        assert_eq!(pre_tool_use(&input("Bash", "echo cargo build"), &c), None);
-        assert_eq!(pre_tool_use(&input("Bash", "rigsem run -- cargo build"), &c), None);
-        assert_eq!(pre_tool_use(&input("Bash", "RIGSEM_HOME=x cargo build"), &c), None);
-        assert_eq!(pre_tool_use(&input("Read", "cargo build"), &c), None);
-        assert_eq!(pre_tool_use(&input("Bash", "   "), &c), None);
-        assert_eq!(pre_tool_use("not json", &c), None);
-        assert_eq!(pre_tool_use("{}", &c), None);
-        assert_eq!(pre_tool_use(r#"{"tool_name":"Bash","tool_input":{"command":5}}"#, &c), None);
+        assert_eq!(rewrite(&input("Bash", "ls -la"), &c), None);
+        assert_eq!(rewrite(&input("Bash", "echo cargo build"), &c), None);
+        assert_eq!(rewrite(&input("Bash", "rigsem run -- cargo build"), &c), None);
+        assert_eq!(rewrite(&input("Read", "cargo build"), &c), None);
+        assert_eq!(rewrite(&input("Bash", "   "), &c), None);
+        assert_eq!(rewrite("not json", &c), None);
+        assert_eq!(rewrite("{}", &c), None);
+        assert_eq!(rewrite(r#"{"tool_name":"Bash","tool_input":{"command":5}}"#, &c), None);
 
         let mut off = cfg();
         off.hook.wrap_bash = false;
         off.hook.wrap_powershell = false;
-        assert_eq!(pre_tool_use(&input("Bash", "cargo build"), &off), None);
-        assert_eq!(pre_tool_use(&input("PowerShell", "cargo build"), &off), None);
+        assert_eq!(rewrite(&input("Bash", "cargo build"), &off), None);
+        assert_eq!(rewrite(&input("PowerShell", "cargo build"), &off), None);
 
         let mut ign = cfg();
         ign.hook.ignore_patterns = vec!["--offline".into()];
-        assert_eq!(pre_tool_use(&input("Bash", "cargo build --offline"), &ign), None);
-        assert!(pre_tool_use(&input("Bash", "cargo build"), &ign).is_some());
+        assert_eq!(rewrite(&input("Bash", "cargo build --offline"), &ign), None);
+        assert!(rewrite(&input("Bash", "cargo build"), &ign).is_some());
         ign.hook.ignore_patterns = vec!["(bad".into()];
-        assert_eq!(pre_tool_use(&input("Bash", "cargo build"), &ign), None);
+        assert_eq!(rewrite(&input("Bash", "cargo build"), &ign), None);
     }
 
     #[test]
     fn pretooluse_only_suggests_outside_bypass_mode() {
         for mode in ["default", "acceptEdits", "auto", "plan"] {
             let inp = input("Bash", "cargo build && rm -rf x").replace("bypassPermissions", mode);
-            let v: Value = serde_json::from_str(&pre_tool_use(&inp, &cfg()).unwrap()).unwrap();
+            let v: Value = serde_json::from_str(&rewrite(&inp, &cfg()).unwrap()).unwrap();
             let h = &v["hookSpecificOutput"];
             assert!(h.get("permissionDecision").is_none(), "{mode}");
             assert!(h.get("updatedInput").is_none(), "{mode}");
             assert!(h["additionalContext"].as_str().unwrap().contains("rigsem run --kind cargo:build"));
         }
         let inp = json!({"tool_name": "Bash", "tool_input": {"command": "make"}}).to_string();
-        let v: Value = serde_json::from_str(&pre_tool_use(&inp, &cfg()).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&rewrite(&inp, &cfg()).unwrap()).unwrap();
         assert!(v["hookSpecificOutput"].get("updatedInput").is_none());
     }
 
@@ -330,7 +418,7 @@ mod tests {
     fn pretooluse_without_session() {
         let inp = json!({"permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": "make"}})
             .to_string();
-        let v: Value = serde_json::from_str(&pre_tool_use(&inp, &cfg()).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&rewrite(&inp, &cfg()).unwrap()).unwrap();
         assert_eq!(v["hookSpecificOutput"]["updatedInput"]["command"], "rigsem run --kind 'make' -- \"$BASH\" -c ' make'");
     }
 
@@ -342,7 +430,10 @@ mod tests {
         assert_eq!(
             wrap_powershell("x", "k'k", None),
             format!(
-                "& rigsem run --kind 'k''k' -- (Get-Process -Id $PID).Path -NoProfile -NonInteractive -EncodedCommand {}",
+                "& rigsem run --kind 'k''k' -- (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command \
+                 '. ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(''{}'')) + \
+                 [char]10 + ''$rigsemOk = $?'')); if ($rigsemOk) {{ exit 0 }} elseif ($LASTEXITCODE) {{ exit $LASTEXITCODE }} \
+                 else {{ exit 1 }}'",
                 encode_ps("x")
             )
         );
@@ -426,20 +517,49 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&direct.stdout), "<x y><it's><q\"q>\nZ Y\n");
     }
 
-    /// The encoded command decodes back and PowerShell runs exactly that script.
+    /// The `-Command` text rigsem hands to the child PowerShell runs exactly the script, keeps
+    /// stderr readable (no CLIXML) and exits with the script's status, in Windows PowerShell
+    /// 5.1 and (when installed) PowerShell 7. tests/e2e.rs runs the whole rewritten line.
     #[cfg(windows)]
     #[test]
-    fn powershell_encoded_command_runs() {
-        let cmd = "$a = 'it''s'; Write-Output \"[$a]\" ('\"q\"'); Write-Output 'ü'";
-        let wrapped = wrap_powershell(cmd, "k", None);
-        let b64 = wrapped.rsplit(' ').next().unwrap();
-        assert_eq!(decode_ps(b64).as_deref(), Some(cmd));
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", b64])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-        assert!(text.starts_with("[it's]\n\"q\"\n"), "{text}");
+    fn powershell_runner_runs_the_script() {
+        let cases: [(&str, i32, &str); 8] = [
+            (
+                "$a = 'it''s'; Write-Output \"[$a]\" ('\"q\"') ([int][char]'ü'); [Console]::Error.WriteLine('to-stderr'); \
+                 Write-Error 'boom'; cmd /c \"exit 7\"",
+                7,
+                "[it's]\n\"q\"\n252\n",
+            ),
+            ("Write-Output hi", 0, "hi\n"),
+            ("cmd /c \"exit 3\"; Write-Output after", 0, "after\n"),
+            ("throw 'stop'", 1, ""),
+            ("$x = 1; cmd /c \"exit 9\" # trailing comment", 9, ""),
+            ("cmd /c \"exit 3\"; cmd /c \"exit 0\"", 0, ""),
+            ("Get-Item C:\\does\\not\\exist\\rigsem-test", 1, ""),
+            ("Write-Output a\nexit 5", 5, "a\n"),
+        ];
+        for shell in ["powershell.exe", "pwsh.exe"] {
+            for (script, code, stdout) in cases {
+                let runner = ps_runner(&encode_ps(script));
+                let out = match std::process::Command::new(shell)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &runner])
+                    .output()
+                {
+                    Ok(out) => out,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        eprintln!("skipped: {shell} not found");
+                        break;
+                    }
+                    Err(e) => panic!("{shell}: {e}"),
+                };
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(code), "{shell}: {script}\nstderr: {err}");
+                assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), stdout, "{shell}: {script}");
+                assert!(!err.contains("CLIXML"), "{shell}: {err}");
+                if code == 7 {
+                    assert!(err.contains("to-stderr") && err.contains("boom"), "{shell}: {err}");
+                }
+            }
+        }
     }
 }

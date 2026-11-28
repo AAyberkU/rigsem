@@ -12,7 +12,7 @@ pub fn doctor() -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check()];
     let selected = gpu_checks(&mut checks);
     checks.push(pdh_adapter_check(selected.as_deref()));
-    checks.push(pdh_process_check());
+    checks.push(pdh_process_check(selected.is_some()));
     checks.push(job_check());
     checks
 }
@@ -92,7 +92,11 @@ fn pdh_adapter_check(adapter: Option<&str>) -> Check {
     check("pdh gpu adapter memory", result)
 }
 
-fn pdh_process_check() -> Check {
+/// Per-process GPU counters exist only with a GPU; without one the check is skipped.
+fn pdh_process_check(gpu_found: bool) -> Check {
+    if !gpu_found {
+        return check("pdh gpu process memory", Ok("skipped (no GPU)".into()));
+    }
     let result = (|| {
         let query = Query::open()?;
         let counter = query.add(PROCESS_DEDICATED)?;
@@ -121,6 +125,13 @@ mod tests {
         }
         for name in ["os", "cpu", "ram", "job objects"] {
             assert!(checks.iter().any(|c| c.name == name && c.ok), "{name}: {checks:?}");
+        }
+    }
+
+    #[test]
+    fn gpu_counters_are_skipped_without_a_gpu() {
+        for c in [super::pdh_process_check(false), super::pdh_adapter_check(None)] {
+            assert!(c.ok && c.detail == "skipped (no GPU)", "{c:?}");
         }
     }
 }

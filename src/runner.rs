@@ -63,9 +63,16 @@ pub fn run(a: RunArgs) -> Result<i32> {
 
     let enqueued = Instant::now();
     let gpu_present = match acquire(&mut lease, &ticket, &cfg) {
-        Ok(Admission { waited, gpu_present }) => {
-            if waited {
-                eprintln!("rigsem: started {kind} after {}", dur(millis(enqueued.elapsed())));
+        Ok(Admission { waited, gpu_present, idle_short }) => {
+            let after = dur(millis(enqueued.elapsed()));
+            match idle_short {
+                Some(short) => {
+                    eprintln!(
+                        "rigsem: started {kind} after {after} although {short} (memory held by programs outside rigsem)"
+                    );
+                }
+                None if waited => eprintln!("rigsem: started {kind} after {after}"),
+                None => {}
             }
             gpu_present
         }
@@ -169,18 +176,18 @@ impl Lease {
     }
 
     fn record(&mut self, r: &RunRecord) {
-        if let Some(ledger) = self.ledger.as_mut() {
-            if let Err(e) = ledger.record_run(r) {
-                eprintln!("rigsem: warning: cannot record the run: {e:#}");
-            }
+        if let Some(ledger) = self.ledger.as_mut()
+            && let Err(e) = ledger.record_run(r)
+        {
+            eprintln!("rigsem: warning: cannot record the run: {e:#}");
         }
     }
 
     fn release(&mut self) {
-        if let (Some(ledger), Some(id)) = (self.ledger.as_mut(), self.ticket.take()) {
-            if let Err(e) = ledger.release(id) {
-                eprintln!("rigsem: warning: cannot release ticket #{id}: {e:#}");
-            }
+        if let (Some(ledger), Some(id)) = (self.ledger.as_mut(), self.ticket.take())
+            && let Err(e) = ledger.release(id)
+        {
+            eprintln!("rigsem: warning: cannot release ticket #{id}: {e:#}");
         }
     }
 }
@@ -196,13 +203,18 @@ struct Admission {
     waited: bool,
     /// Whether the machine has a GPU (from the last snapshot), when known.
     gpu_present: Option<bool>,
+    /// Started by the idle rule although real free memory was short, e.g.
+    /// "only 3.1 GB RAM is free".
+    idle_short: Option<String>,
 }
 
 /// Enqueue the ticket and poll until the ledger admits it. Any error is returned so the
 /// caller can fail open. No transaction is held while sleeping: each call is its own.
 fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> {
     let Lease { ledger, ticket } = lease;
-    let Some(ledger) = ledger.as_mut() else { return Ok(Admission { waited: false, gpu_present: None }) };
+    let Some(ledger) = ledger.as_mut() else {
+        return Ok(Admission { waited: false, gpu_present: None, idle_short: None });
+    };
     let id = ledger.enqueue(t)?;
     *ticket = Some(id);
     let mut probe = Probe::new(cfg)?;
@@ -216,7 +228,12 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         let game = if defer_for_games { probe.detect_game(&rigsem_pids(ledger)?)? } else { None };
         match ledger.try_admit(id, &snap, game.as_deref(), cfg, now_ms(), &platform::is_alive)? {
             AdmitOutcome::Admitted => {
-                return Ok(Admission { waited: last_note.is_some(), gpu_present: Some(snap.gpu.is_some()) });
+                let gpu_present = Some(snap.gpu.is_some());
+                return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: None });
+            }
+            AdmitOutcome::AdmittedIdle { short } => {
+                let gpu_present = Some(snap.gpu.is_some());
+                return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: Some(short) });
             }
             AdmitOutcome::Waiting(info) => {
                 let reasons =

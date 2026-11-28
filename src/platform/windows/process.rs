@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, FILETIME, HANDLE, NTSTATUS, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -200,11 +200,21 @@ pub fn is_alive(p: &ProcId) -> bool {
     creation_time(raw(&h)).map_or(true, |t| t == p.start_time)
 }
 
-/// Ignore Ctrl+C and Ctrl+Break in rigsem itself. The child shares the console, so it still
-/// gets the signal and decides for itself; rigsem keeps waiting for it to exit.
+/// Survive Ctrl+C and Ctrl+Break in rigsem itself while the job decides for itself: the child
+/// shares the console, so it gets the same event; rigsem keeps waiting for it, records the run
+/// and exits with its exit code.
+///
+/// A handler routine is used instead of `SetConsoleCtrlHandler(NULL, TRUE)`: that ignore flag
+/// is inherited by child processes, so the job could no longer be stopped with Ctrl+C.
 pub fn ignore_ctrl_c() {
-    // SAFETY: a null handler with `add = true` only sets the process-wide ignore flag.
-    let _ = unsafe { SetConsoleCtrlHandler(None, true) };
+    // SAFETY: registers a plain `extern "system"` function that touches no state.
+    let _ = unsafe { SetConsoleCtrlHandler(Some(keep_waiting), true) };
+}
+
+/// Console control handler: handle (swallow) Ctrl+C and Ctrl+Break; leave close, logoff and
+/// shutdown to the default handler.
+unsafe extern "system" fn keep_waiting(ctrl_type: u32) -> windows::core::BOOL {
+    windows::core::BOOL::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
 }
 
 /// Block until a handle is signalled, up to `ms` milliseconds. True when it was signalled.

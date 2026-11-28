@@ -141,11 +141,15 @@ pub struct QueueConfig {
     pub starvation_s: u64,
     /// While waiting, print a progress line this often (0 = only the first line).
     pub notify_every_s: u64,
+    /// When no rigsem job runs and the oldest waiting job has waited this long, start it even
+    /// though the machine reports less free RAM/VRAM than it reserved (memory held by programs
+    /// outside rigsem). The CPU, heavy-GPU-slot and game rules still apply. 0 disables.
+    pub idle_admit_s: u64,
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
-        Self { poll_ms: 1000, starvation_s: 300, notify_every_s: 60 }
+        Self { poll_ms: 1000, starvation_s: 300, notify_every_s: 60, idle_admit_s: 600 }
     }
 }
 
@@ -323,6 +327,13 @@ mod tests {
     #[test]
     fn default_toml_round_trips() {
         assert_eq!(Config::parse(&Config::default_toml()).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn idle_admit_default_and_override() {
+        assert_eq!(Config::default().queue.idle_admit_s, 600);
+        assert!(Config::default_toml().contains("idle_admit_s = 600"));
+        assert_eq!(Config::parse("[queue]\nidle_admit_s = 0\n").unwrap().queue.idle_admit_s, 0);
     }
 
     #[test]

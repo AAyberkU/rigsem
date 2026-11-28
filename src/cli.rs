@@ -148,7 +148,19 @@ impl JobFlags {
 
 /// Parse arguments, dispatch, and return the process exit code.
 pub fn main() -> Result<i32> {
-    dispatch(Cli::parse())
+    let args: Vec<OsString> = std::env::args_os().collect();
+    match Cli::try_parse_from(&args) {
+        Ok(cli) => dispatch(cli),
+        // A plugin may call a hook subcommand this exe does not know yet; an error exit there
+        // (clap uses 2) would block the tool call. Hooks fail open: no output, exit 0.
+        Err(e) if is_hook_call(&args) && e.use_stderr() => Ok(0),
+        Err(e) => e.exit(),
+    }
+}
+
+/// `rigsem hook ...`, whatever follows.
+fn is_hook_call(args: &[OsString]) -> bool {
+    args.get(1).is_some_and(|a| a == "hook")
 }
 
 fn dispatch(cli: Cli) -> Result<i32> {

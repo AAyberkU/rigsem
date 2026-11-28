@@ -88,7 +88,11 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
 - **Job::spawn.** Create a job object (unnamed). Limits: `JOB_OBJECT_LIMIT_PRIORITY_CLASS` with
   `BELOW_NORMAL_PRIORITY_CLASS` when `below_normal`; `JOB_OBJECT_LIMIT_AFFINITY` when
   `reserve_threads > 0` (all logical threads minus the highest `reserve_threads`, never fewer than
-  one). Never set kill-on-close, breakaway, memory, process-count or CPU-rate limits. Start the
+  one). Also `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so a program that asks for
+  `CREATE_BREAKAWAY_FROM_JOB` can still start its child (otherwise CreateProcess fails); such a
+  child is followed by the descendant tracking below. These limits need
+  `JobObjectExtendedLimitInformation` (the basic class rejects the breakaway flag). Never set
+  kill-on-close, silent breakaway, memory, process-count or CPU-rate limits. Start the
   child with `std::process::Command` (inherited stdio, cwd, env) and creation flags
   `CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS`, assign it to the job
   (`AssignProcessToJobObject`; nested jobs are fine on Windows 8+), apply memory priority
@@ -119,11 +123,15 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   order, trying the name itself (if it has an extension) and then each PATHEXT extension. Do not
   search the current directory first. MSYS-style paths like `/usr/bin/bash` are converted by Git
   Bash before rigsem sees them.
-- **ignore_ctrl_c.** `SetConsoleCtrlHandler(None, TRUE)` so Ctrl+C reaches the child (same
-  console) and rigsem keeps waiting for it.
+- **ignore_ctrl_c.** `SetConsoleCtrlHandler` with a handler routine that returns TRUE for
+  `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` (close, logoff and shutdown keep the default). The child
+  shares the console and gets the event itself; rigsem keeps waiting, records the run and exits
+  with the child's code. Never `SetConsoleCtrlHandler(NULL, TRUE)`: that ignore flag is inherited
+  by the child, which then can no longer be stopped with Ctrl+C.
 - **doctor.** Checks: OS version, logical CPUs, RAM, each GPU adapter found (name, dedicated
-  VRAM, integrated), PDH GPU adapter counter readable, PDH per-process GPU counter readable, job
-  objects usable (create one), rigsem.db location writable (the CLI adds this).
+  VRAM, integrated), PDH GPU adapter counter readable, PDH per-process GPU counter readable (both
+  GPU counter checks are skipped, as ok, when no GPU was found), job objects usable (create one),
+  rigsem.db location writable (the CLI adds this).
 
 ## Ledger
 
@@ -168,8 +176,22 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
 4. **Order.** Strict FIFO with backfill: the candidate is admitted if it fits and either
    (a) it is the oldest waiting ticket, or (b) no older waiting ticket has waited longer than
    `queue.starvation_s` (younger jobs may jump older ones that do not fit yet, until an old one
-   starves; then the queue holds for it).
-5. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
+   starves; then the queue holds for it). One exception: a starved older ticket does not hold a
+   candidate that needs no GPU (`gpu != heavy` and `vram == 0`) when the older ticket's only
+   blocking reasons are GPU rules: the heavy slot is busy and/or a game runs. An older ticket that
+   is oversized (exclusive), waits behind an exclusive job, or is short of RAM, VRAM or CPU always
+   holds the queue. Its reasons are computed with the same capacity and fit checks. Games are only
+   detected for heavy-GPU candidates; for other candidates a heavy older ticket that fits
+   everything else counts as waiting for a game when `gpu.defer_for_games` is on.
+5. **Idle rule.** Memory held by programs outside rigsem must not make the queue wait forever.
+   When no rigsem job runs, the candidate is the oldest waiting ticket and it has waited longer
+   than `queue.idle_admit_s` (default 600; 0 disables), it is admitted even though the real
+   checks (`req.ram <= ram_free_now`, `req.vram <= vram_free_now`) fail. The ledger, CPU,
+   heavy-slot and game rules still apply; oversized tickets already start through the exclusive
+   rule. The decision is `AdmitIdle`, and the runner prints
+   `rigsem: started <kind> after 10m0s although only 3.1 GB RAM is free (memory held by programs
+   outside rigsem)`.
+6. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
    blocking check, e.g. `RAM: needs 8.0 GB, 3.2 GB free`, `VRAM: needs 6.0 GB, 2.9 GB free`,
    `CPU: needs 8 threads, 4 free`, `GPU: heavy slot busy (python:train.py)`,
    `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`.
@@ -220,7 +242,8 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
    then every `queue.notify_every_s` print `rigsem: still waiting (2m10s): <reasons>`. Sleep
    `queue.poll_ms`. If the wrapper gets an error while waiting, release the ticket and run the
    job anyway with a warning (fail open: rigsem must not make work impossible).
-3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s`. `ignore_ctrl_c`;
+3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
+   `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, .. }`.
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
@@ -280,7 +303,10 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 
 - Ignore anything but `tool_name` `Bash` (if `hook.wrap_bash`) and `PowerShell` (if
   `hook.wrap_powershell`).
-- Do nothing if the command already mentions `rigsem`, matches `hook.ignore_patterns`, or is not
+- Do nothing on systems other than Windows (no working `rigsem run` there).
+- Do nothing if a simple command of the line runs `rigsem` itself (program file stem `rigsem`,
+  also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
+  line does not count), the command matches `hook.ignore_patterns`, or it is not
   heavy. `is_heavy`: split the command into simple commands on `&&`, `||`, `;`, `|`, newlines
   (respecting quotes), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
   each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
@@ -294,7 +320,18 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   script that starts with `/` or `name=/path` into a Windows path. (`$BASH` is Git Bash's own path; the MSYS layer converts
   it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.)
 - PowerShell rewrite: `& rigsem run --kind '<kind>' [--session '<id>'] -- (Get-Process -Id $PID).Path
-  -NoProfile -NonInteractive -EncodedCommand <base64 of UTF-16LE command>`.
+  -NoProfile -NonInteractive -Command '<runner>'`, where the runner is
+  `. ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('<b64>')) +
+  [char]10 + '$rigsemOk = $?')); if ($rigsemOk) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE }
+  else { exit 1 }` (single quotes doubled inside the outer single-quoted string; `<b64>` is the
+  base64 of the UTF-16LE command). The outer argument contains no double quotes, so Windows
+  PowerShell 5.1 and PowerShell 7 pass it to rigsem identically. Not `-EncodedCommand`: it makes
+  PowerShell write CLIXML error records to a redirected stderr. Exit code: `exit N` in the
+  script wins; otherwise 0 when the last statement succeeded, else the native exit code when a
+  program failed (plain `-Command` would report 1), else 1. `$?` is captured inside the script
+  because it does not survive the scriptblock call.
+- A rewritten command longer than 30000 characters is not used (Windows command lines end at
+  32767): the hook returns nothing and the call runs unchanged.
 - Output: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow",
   "updatedInput":{...original tool_input with command replaced...},"additionalContext":"rigsem:
   this command runs through rigsem (kind <kind>); it may wait in the queue while the PC is busy."}}`.
@@ -308,9 +345,13 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 with one line under 300 characters, e.g. `rigsem: heavy commands run through "rigsem run" (see the
 rigsem skill). Now: 2 running, 1 waiting; RAM 12.3 GB free, VRAM 9.8 GB free.`
 
-Both entry points: any error → print nothing, exit 0. Target run time under 30 ms.
+Both entry points: any error → print nothing, exit 0. This includes argument errors: when
+parsing fails and the first argument is `hook` (for example a newer plugin calls a subcommand an
+older exe lacks), rigsem exits 0 silently, because exit 2 from a PreToolUse hook blocks the tool
+call. Target run time under 30 ms.
 
 ## Out of scope for 0.1
 
-Linux and macOS ports (stubs exist), an MCP server, killing or throttling of any kind, GPU clock
+Linux and macOS ports (the stub fails open: `rigsem run` runs the job as a plain child process
+without a reservation, prints one warning line and exits with the child's code), an MCP server, killing or throttling of any kind, GPU clock
 or power control, multi-GPU reservations (one adapter is managed), a GUI.

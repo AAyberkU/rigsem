@@ -36,8 +36,10 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
            [--override] [--session S] [--quiet] -- <program> [args...]
 ```
 
-- Everything after `--` is the command, started directly (no shell). For shell syntax use
-  `rigsem run -- bash -c "a && b"` or `rigsem run -- pwsh -NoProfile -Command "..."`.
+- Everything after `--` is the command, started directly (no shell). For shell syntax, from Git
+  Bash use `rigsem run -- "$BASH" -c " a && b"` (plain `bash` may resolve to WSL's bash.exe; the
+  leading space keeps Git Bash from rewriting a script that starts with `/`), from PowerShell
+  `rigsem run -- pwsh -NoProfile -Command "a; b"`.
 - rigsem exits with the job's exit code. The job's stdout and stderr pass through unchanged;
   rigsem's own lines start with `rigsem:` and go to stderr.
 
@@ -80,6 +82,9 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
 ```
 
 - `queued` and `still waiting`: the PC is busy. This is normal. Wait.
+- `started ... although only ... is free (memory held by programs outside rigsem)`: nothing of
+  rigsem ran and the job had waited 10 minutes, so it started anyway. Expect it to be slower if
+  the PC swaps.
 - `warning`: the job used more than it reserved. Nothing was stopped. The next run reserves more.
 - `spilled ... of VRAM into system RAM`: the job ran out of VRAM and is slower.
 - `done`: one summary line with the measured peaks. Quote it when you report resource use.

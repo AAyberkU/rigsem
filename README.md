@@ -146,7 +146,10 @@ defaults (1 GB RAM, 1 thread). `--override` uses your numbers even when history 
 How a job is admitted: it must fit both the ledger (the sum of reservations) and the real free
 memory, and a heavy GPU job needs a free heavy slot (default 1). The queue is FIFO with backfill:
 a smaller job may pass an older one that does not fit yet, until that older job has waited 5
-minutes. Then the queue holds for it.
+minutes. Then the queue holds for it (a job that needs no GPU still passes an older job that only
+waits for the heavy GPU slot or for a game). When no rigsem job runs and the oldest job has waited
+10 minutes, it starts even if programs outside rigsem hold the RAM or VRAM it reserved, so the
+queue never waits forever for memory rigsem does not manage.
 
 ## Configuration
 
@@ -177,7 +180,7 @@ rejected, so typos show up.
 | Windows 11 ARM64 | Built in releases, untested. |
 | AMD and Intel GPUs | Supported through vendor-neutral Windows counters (DXGI and PDH). **Untested. Help wanted.** |
 | Integrated GPUs / APUs | VRAM requests are counted as RAM (the GPU uses system memory). |
-| Linux, macOS | Not yet. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
+| Linux, macOS | Not yet: `rigsem run` runs the job without a reservation (one warning line) and exits with its exit code; the hook does nothing. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
 
 If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
 [platform report](https://github.com/AAyberkU/rigsem/issues/new?template=platform_support.yml).
@@ -188,7 +191,10 @@ If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
 uses more than it reserved only gets a warning, and the next run reserves the measured amount.
 
 **What does it cost?** No background service. While a job runs, one wrapper process polls once a
-second. <!-- MEASURE: overhead -->
+second. Measured on a Ryzen 5 7500F with an RTX 5060 Ti (release build): the wrapper uses about
+7 MB of private memory (16 MB working set) and about 0.5% of one CPU thread while sampling, GPU
+counters included. The hook adds about 15-25 ms to a shell command; starting a job adds about
+0.2 s. The exe is about 3 MB.
 
 **Why not a CPU cap?** A cap makes a job slower even when the PC is idle. Below Normal priority
 already lets your own apps win when they need the CPU, and costs nothing when they do not. You can
@@ -203,7 +209,9 @@ you disagree.
 warning. If the Claude Code hook errors, the command runs unchanged.
 
 **What about jobs started outside rigsem?** They are not queued, but rigsem sees their memory use
-in its measurements of free RAM and VRAM, and can hold heavy GPU jobs while a game runs.
+in its measurements of free RAM and VRAM, and can hold heavy GPU jobs while a game runs. If only
+such memory keeps the oldest job waiting while no rigsem job runs, it starts after
+`queue.idle_admit_s` (10 minutes) with a note.
 
 **Does it send data anywhere?** No. It has no network code and no telemetry. The database and
 config stay on your PC.

@@ -262,3 +262,136 @@ fn hook_rewrite_runs_in_git_bash() {
     assert_eq!(text(&run.stdout), "a b|it's|3|X=/tmp/y|");
     assert!(text(&run.stderr).contains("rigsem: done printf in "), "{}", text(&run.stderr));
 }
+
+/// PATH with the built rigsem.exe first, so a rewritten command finds `rigsem`.
+fn path_with_rigsem() -> std::ffi::OsString {
+    let exe_dir = PathBuf::from(env!("CARGO_BIN_EXE_rigsem")).parent().unwrap().to_path_buf();
+    std::env::join_paths(
+        std::iter::once(exe_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap()
+}
+
+/// The hook's PowerShell rewrite, run by Windows PowerShell 5.1 and (when installed) PowerShell 7
+/// as the outer shell calling the real rigsem.exe: the outer quoting survives native-argument
+/// passing, the script text (quotes, unicode) arrives intact, stderr stays readable text and
+/// the native exit code comes back.
+#[test]
+fn hook_rewrite_runs_in_powershell() {
+    let home = Home::new("powershell", "");
+    let script = "$a = 'it''s \u{fc}\u{2014}\"q\"'; Write-Output \"[$($a.Length)]\" ([int][char]$a[5]) ([int][char]$a[6]); \
+                  [Console]::Error.WriteLine('to-stderr'); Write-Error 'boom'; cargo build --rigsem-no-such-flag 2>$null; \
+                  cmd /c \"echo nat-err 1>&2 & exit 7\"";
+    let input = json!({ "session_id": "s'1", "permission_mode": "bypassPermissions", "tool_name": "PowerShell", "tool_input": { "command": script } })
+        .to_string();
+    let out = home.hook("pretooluse", &input);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let wrapped = v["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().to_string();
+    assert!(wrapped.starts_with("& rigsem run --kind 'cargo:build' --session 's''1' -- "), "{wrapped}");
+
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let run = match Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &format!("{wrapped}; exit $LASTEXITCODE")])
+            .env("PATH", path_with_rigsem())
+            .env("RIGSEM_HOME", &home.dir)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(run) => run,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: {shell} not found");
+                continue;
+            }
+            Err(e) => panic!("{shell}: {e}"),
+        };
+        let err = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(7), "{shell}: {err}");
+        assert_eq!(text(&run.stdout).replace("\r\n", "\n"), "[10]\n252\n8212\n", "{shell}: {err}");
+        for want in ["to-stderr", "boom", "nat-err", "rigsem: done cargo:build in "] {
+            assert!(err.contains(want), "{shell}: missing {want:?} in {err}");
+        }
+        assert!(!err.contains("CLIXML"), "{shell}: {err}");
+    }
+}
+
+/// A future plugin may call a hook subcommand this exe does not have; that must not block the
+/// tool call (exit 2 would).
+#[test]
+fn hook_argument_errors_exit_0_silently() {
+    let home = Home::new("hookargs", "");
+    for args in [&["hook", "future-event"][..], &["hook", "pretooluse", "--bogus"], &["hook"]] {
+        let out = home.output(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out.stderr));
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{args:?}: {}", text(&out.stderr));
+    }
+    // Other commands still report usage errors.
+    assert_eq!(home.output(&["no-such-command"]).status.code(), Some(2));
+}
+
+/// With no rigsem job running, the oldest job starts after `queue.idle_admit_s` even though
+/// the machine has less free RAM than it reserved (here: far more RAM is pretended than exists).
+#[test]
+fn idle_rule_starts_a_job_held_back_by_outside_memory() {
+    let home = Home::new("idle", "idle_admit_s = 1\n[ram]\ntotal_override_mb = 4000000\n");
+    let out = home.output(&["run", "--kind", "e2e:idle", "--ram", "2000G", "--", "cmd", "/c", "exit", "4"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(err.contains("rigsem: queued e2e:idle (position 1 of 1): RAM: needs 2000.0 GB, "), "{err}");
+    assert!(err.contains("rigsem: started e2e:idle after "), "{err}");
+    assert!(
+        err.contains(" although only ") && err.contains(" GB RAM is free (memory held by programs outside rigsem)"),
+        "{err}"
+    );
+}
+
+/// Ctrl+C reaches the job and the job decides: a Python child that catches KeyboardInterrupt
+/// sees it under rigsem exactly as without it, and rigsem exits with the child's code.
+/// Skipped when no Python is on PATH.
+#[test]
+fn ctrl_c_reaches_the_job() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let python = ["python.exe", "python3.exe", "py.exe"].into_iter().find(|p| {
+        Command::new(p).args(["-c", "pass"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    });
+    let Some(python) = python else {
+        eprintln!("skipped: no Python on PATH");
+        return;
+    };
+    // A clean baseline: this test process may have inherited "ignore Ctrl+C" from the shell
+    // that started cargo, and children inherit it. Without it, Ctrl+C is delivered normally.
+    // SAFETY: a null handler with `add = false` only clears the process-wide ignore flag.
+    unsafe { windows::Win32::System::Console::SetConsoleCtrlHandler(None, false) }.unwrap();
+    let home = Home::new("ctrlc", "");
+    let child = home.dir.join("child.py");
+    std::fs::write(
+        &child,
+        "import ctypes, sys, time\n\
+         k = ctypes.windll.kernel32\n\
+         time.sleep(0.5)\n\
+         try:\n    k.GenerateConsoleCtrlEvent(0, 0)\n    time.sleep(5)\n    res, code = 'survived', 0\n\
+         except KeyboardInterrupt:\n    res, code = 'interrupted', 5\n\
+         open(sys.argv[1], 'w').write(res)\n\
+         sys.exit(code)\n",
+    )
+    .unwrap();
+    let results: Vec<(String, Option<i32>)> = [false, true]
+        .into_iter()
+        .map(|wrapped| {
+            let result = home.dir.join(format!("result-{wrapped}.txt"));
+            let mut cmd = if wrapped {
+                let mut c = home.cmd(&["run", "-q", "--", python]);
+                c.arg(&child);
+                c
+            } else {
+                let mut c = Command::new(python);
+                c.arg(&child);
+                c
+            };
+            let status = cmd.arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
+            (std::fs::read_to_string(&result).unwrap_or_default(), status.code())
+        })
+        .collect();
+    assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
+    assert_eq!(results[1], results[0], "under rigsem");
+}

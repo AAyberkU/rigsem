@@ -78,6 +78,7 @@ The reservation for a job with no history and no estimate.
 | `poll_ms` | `1000` | How often a waiting job re-checks the queue. |
 | `starvation_s` | `300` | After the oldest waiting job has waited this long, younger jobs may no longer pass it. |
 | `notify_every_s` | `60` | While waiting, print a progress line this often. `0` prints only the first line. |
+| `idle_admit_s` | `600` | When no rigsem job runs and the oldest waiting job has waited this long, start it even though the machine reports less free RAM or VRAM than it reserved (memory held by programs outside rigsem). The CPU, heavy-GPU-slot and game rules still apply. The job prints a note when it starts this way. `0` disables. |
 
 ## `[sampling]`
 

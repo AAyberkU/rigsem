@@ -29,10 +29,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_AFFINITY,
-    JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
-    JobObjectBasicAccountingInformation, JobObjectBasicLimitInformation, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, GetCurrentProcess, GetExitCodeProcess, GetProcessAffinityMask,
@@ -337,10 +337,15 @@ fn job_totals(job: HANDLE) -> Result<Totals> {
 }
 
 /// A new unnamed job object with the priority and affinity limits from `opts`.
+///
+/// `JOB_OBJECT_LIMIT_BREAKAWAY_OK` lets a program that asks for `CREATE_BREAKAWAY_FROM_JOB`
+/// start its child at all (otherwise CreateProcess fails with access denied); such children
+/// are then followed by the descendant tracking in `sample`. Silent breakaway is not set, so
+/// every other child stays in the job.
 pub(super) fn create_job(opts: &LaunchOptions) -> Result<OwnedHandle> {
     // SAFETY: default security, no name; the returned handle is owned by `job`.
     let job = own(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.context("CreateJobObjectW")?);
-    let mut limits = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    let mut limits = JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags: JOB_OBJECT_LIMIT_BREAKAWAY_OK, ..Default::default() };
     if opts.below_normal {
         limits.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
         limits.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS.0;
@@ -349,28 +354,26 @@ pub(super) fn create_job(opts: &LaunchOptions) -> Result<OwnedHandle> {
         limits.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
         limits.Affinity = mask;
     }
-    if limits.LimitFlags == JOB_OBJECT_LIMIT(0) {
-        return Ok(job);
-    }
     if set_basic_limits(&job, &limits).is_err() && limits.LimitFlags.0 & JOB_OBJECT_LIMIT_AFFINITY.0 != 0 {
-        // An enclosing job may forbid our affinity; the priority limit alone is still worth having.
+        // An enclosing job may forbid our affinity; the other limits are still worth having.
         limits.LimitFlags = JOB_OBJECT_LIMIT(limits.LimitFlags.0 & !JOB_OBJECT_LIMIT_AFFINITY.0);
         limits.Affinity = 0;
-        if limits.LimitFlags != JOB_OBJECT_LIMIT(0) {
-            set_basic_limits(&job, &limits)?;
-        }
+        set_basic_limits(&job, &limits)?;
     }
     Ok(job)
 }
 
+/// Set the basic limits through the extended structure: the breakaway flag is accepted only
+/// there (the basic class rejects it with "invalid parameter").
 fn set_basic_limits(job: &OwnedHandle, limits: &JOBOBJECT_BASIC_LIMIT_INFORMATION) -> Result<()> {
-    // SAFETY: `limits` is a valid JOBOBJECT_BASIC_LIMIT_INFORMATION of the size passed.
+    let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { BasicLimitInformation: *limits, ..Default::default() };
+    // SAFETY: `info` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
     unsafe {
         SetInformationJobObject(
             raw(job),
-            JobObjectBasicLimitInformation,
-            std::ptr::from_ref(limits).cast(),
-            size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         )
     }
     .context("SetInformationJobObject")
@@ -465,6 +468,7 @@ fn abandon_suspended(child: &mut Child, process: HANDLE) {
 mod tests {
     use super::*;
     use crate::platform::{is_alive, resolve_program};
+    use windows::Win32::System::JobObjects::{JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
     use windows::Win32::System::Threading::GetPriorityClass;
 
     fn cmd(args: &[&str]) -> (std::path::PathBuf, Vec<OsString>) {
@@ -569,6 +573,20 @@ mod tests {
     }
 
     #[test]
+    fn job_allows_breakaway_but_not_silently() {
+        for opts in [LaunchOptions::default(), LaunchOptions { below_normal: false, ..LaunchOptions::default() }] {
+            let job = create_job(&opts).unwrap();
+            // SAFETY: the class is paired with its own information struct.
+            let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+                unsafe { query_job(raw(&job), JobObjectExtendedLimitInformation) }.unwrap();
+            let flags = info.BasicLimitInformation.LimitFlags.0;
+            assert_ne!(flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK.0, 0, "{flags:#x}");
+            assert_eq!(flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK.0, 0, "{flags:#x}");
+            assert_eq!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0, 0, "{flags:#x}");
+        }
+    }
+
+    #[test]
     fn reserve_highest_bits() {
         assert_eq!(reserve_highest(0b1111_1111_1111, 2), 0b0011_1111_1111);
         assert_eq!(reserve_highest(0b1010, 1), 0b0010);
@@ -612,7 +630,7 @@ mod tests {
         let mut cost = [(Duration::ZERO, 0u32); 2];
         let mut n = 0u32;
         while job.wait_timeout(Duration::from_millis(500)).unwrap().is_none() {
-            let with_gpu = n % 2 == 0;
+            let with_gpu = n.is_multiple_of(2);
             let t = Instant::now();
             let s = job.sample(with_gpu).unwrap();
             if n >= 2 {

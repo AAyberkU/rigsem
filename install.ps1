@@ -53,13 +53,39 @@
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (-not $userPath) { $userPath = '' }
-    $entries = $userPath.Split(';') | Where-Object { $_ }
-    $present = $entries | Where-Object { $_.TrimEnd('\') -ieq $installDir.TrimEnd('\') }
-    if (-not $present) {
-        $newPath = (@($entries) + $installDir) -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    # Read and write the raw registry value: [Environment]::GetEnvironmentVariable expands
+    # entries like %USERPROFILE%\bin and SetEnvironmentVariable would store them expanded.
+    $added = $false
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $userPath = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $entries = $userPath.Split(';') | Where-Object { $_ }
+        $present = $entries | Where-Object {
+            $_.TrimEnd('\') -ieq $installDir.TrimEnd('\') -or
+            [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $installDir.TrimEnd('\')
+        }
+        if (-not $present) {
+            $newPath = (@($entries) + $installDir) -join ';'
+            $envKey.SetValue('Path', $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            $added = $true
+        }
+    } finally {
+        $envKey.Close()
+    }
+    if ($added) {
+        # Tell Explorer and other programs that the environment changed, so terminals started
+        # from now on see the new PATH (terminals that are already open never do).
+        try {
+            if (-not ('RigsemInstall.Native' -as [type])) {
+                Add-Type -Namespace RigsemInstall -Name Native -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+            }
+            $result = [UIntPtr]::Zero
+            # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG, 5 s.
+            [void][RigsemInstall.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+        } catch { }
         Write-Host "rigsem: added $installDir to your user PATH (open a new terminal to use it)"
     }
     if (($env:Path.Split(';') | Where-Object { $_.TrimEnd('\') -ieq $installDir.TrimEnd('\') }) -eq $null) {

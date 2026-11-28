@@ -713,3 +713,152 @@ fn gb_formats_one_decimal() {
         assert_eq!(gb(mb), want, "{mb} MiB");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// starvation and the GPU-only exemption
+
+const STARVED: i64 = NOW - 3_000 * 1000;
+
+#[test]
+fn starved_heavy_gpu_ticket_blocked_on_ram_holds_a_cpu_job() {
+    // A heavy-GPU job (8 GB RAM + 2 GB VRAM) has waited 10x the starvation limit, blocked on RAM
+    // because CPU-only jobs keep taking it. A new CPU-only job must be held for it.
+    let starved = waiting(1, res(8 * GB, 2 * GB, 1, GpuClass::Heavy), STARVED);
+    let cpu_job = waiting(2, res(2 * GB, 0, 1, GpuClass::None), NOW);
+    let busy = [running(9, "cargo:build", res(3 * GB, 0, 4, GpuClass::None))];
+    let queue = [starved.clone(), cpu_job.clone()];
+    let cfg = Config::default();
+    assert!(matches!(decide(&starved, &queue, &busy, &idle(), None, &cfg, NOW), Decision::Wait(_)));
+    let d = decide(&cpu_job, &queue, &busy, &idle(), None, &cfg, NOW);
+    assert_eq!(
+        d,
+        Decision::Wait(WaitInfo { position: 2, waiting_total: 2, reasons: vec!["queue: 1 older job first".into()] })
+    );
+}
+
+#[test]
+fn starved_heavy_gpu_ticket_waiting_only_for_the_gpu_lets_a_cpu_job_pass() {
+    let cfg = Config::default();
+    let gpu_job = res(2 * GB, 2 * GB, 1, GpuClass::Heavy);
+    let starved = waiting(1, gpu_job, STARVED);
+    let cpu_job = waiting(2, res(2 * GB, 0, 1, GpuClass::None), NOW);
+    let queue = [starved.clone(), cpu_job.clone()];
+
+    // Heavy slot busy: the starved job waits for the slot only.
+    let slot_busy = [running(9, "train", res(GB, GB, 1, GpuClass::Heavy))];
+    assert!(matches!(decide(&starved, &queue, &slot_busy, &idle(), None, &cfg, NOW), Decision::Wait(_)));
+    assert_eq!(decide(&cpu_job, &queue, &slot_busy, &idle(), None, &cfg, NOW), Decision::Admit { exclusive: false });
+
+    // A candidate that needs VRAM or the heavy slot is still held.
+    for needs_gpu in [res(GB, 512, 1, GpuClass::Light), res(GB, 0, 1, GpuClass::Heavy)] {
+        let c = waiting(2, needs_gpu, NOW);
+        let q = [starved.clone(), c.clone()];
+        let d = decide(&c, &q, &slot_busy, &idle(), None, &cfg, NOW);
+        assert!(matches!(&d, Decision::Wait(w) if w.reasons.iter().any(|r| r.starts_with("queue:"))), "{d:?}");
+    }
+
+    // Slot busy and RAM short: not GPU-only, so the CPU job is held.
+    let both = [running(9, "train", res(8 * GB, GB, 1, GpuClass::Heavy))];
+    assert!(matches!(decide(&cpu_job, &queue, &both, &idle(), None, &cfg, NOW), Decision::Wait(_)));
+}
+
+#[test]
+fn starved_heavy_gpu_ticket_waiting_for_a_game_lets_a_cpu_job_pass() {
+    let starved = waiting(1, res(2 * GB, 2 * GB, 1, GpuClass::Heavy), STARVED);
+    let cpu_job = waiting(2, small(), NOW);
+    let queue = [starved.clone(), cpu_job.clone()];
+    let games = cfg_with(|c| c.gpu.defer_for_games = true);
+    assert!(matches!(decide(&starved, &queue, &[], &idle(), Some("GTA5.exe"), &games, NOW), Decision::Wait(_)));
+    // The game is known (a heavy candidate looked) or only implied by defer_for_games.
+    for game in [Some("GTA5.exe"), None] {
+        assert_eq!(decide(&cpu_job, &queue, &[], &idle(), game, &games, NOW), Decision::Admit { exclusive: false });
+    }
+    // Without game deferral a heavy ticket that fits is about to start: keep FIFO.
+    let d = decide(&cpu_job, &queue, &[], &idle(), None, &Config::default(), NOW);
+    assert!(matches!(d, Decision::Wait(_)), "{d:?}");
+}
+
+#[test]
+fn starved_oversized_or_cpu_short_heavy_ticket_holds_a_cpu_job() {
+    let cfg = cfg_with(|c| c.gpu.defer_for_games = true);
+    let cpu_job = waiting(2, small(), NOW);
+    let busy = [running(9, "a", res(GB, 0, 12, GpuClass::None))];
+    for starved_req in [
+        res(2 * GB, 20 * GB, 1, GpuClass::Heavy), // larger than the GPU: exclusive
+        res(2 * GB, GB, 8, GpuClass::Heavy),      // CPU short
+    ] {
+        let starved = waiting(1, starved_req, STARVED);
+        let queue = [starved, cpu_job.clone()];
+        let d = decide(&cpu_job, &queue, &busy, &idle(), None, &cfg, NOW);
+        assert!(matches!(&d, Decision::Wait(w) if w.reasons == ["queue: 1 older job first"]), "{starved_req:?}: {d:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// idle admission (`queue.idle_admit_s`)
+
+const IDLE_LIMIT_MS: i64 = 600 * 1000;
+
+/// 3.5 GB available; with the 0.5 GB margin 3.0 GB is really free, 9.5 GB usable.
+fn crowded() -> SystemSnapshot {
+    machine(3 * GB + 512, 0)
+}
+
+#[test]
+fn idle_rule_admits_the_oldest_job_when_only_real_memory_is_short() {
+    let cfg = Config::default();
+    let job = waiting(1, res(4 * GB, 0, 1, GpuClass::None), NOW - IDLE_LIMIT_MS - 1);
+    let queue = [job.clone()];
+    assert_eq!(
+        decide(&job, &queue, &[], &crowded(), None, &cfg, NOW),
+        Decision::AdmitIdle { short: "only 3.0 GB RAM is free".into() }
+    );
+
+    // RAM and VRAM both short (the GPU has 1.5 GB of its 10 GB free).
+    let gpu = waiting(1, res(4 * GB, 2 * GB, 1, GpuClass::Light), NOW - IDLE_LIMIT_MS - 1);
+    let snap = machine(3 * GB + 512, 8 * GB);
+    assert_eq!(
+        decide(&gpu, std::slice::from_ref(&gpu), &[], &snap, None, &cfg, NOW),
+        Decision::AdmitIdle { short: "only 3.0 GB RAM and 1.5 GB VRAM are free".into() }
+    );
+}
+
+#[test]
+fn idle_rule_does_not_apply_otherwise() {
+    let job_req = res(4 * GB, 0, 1, GpuClass::None);
+    let old = NOW - IDLE_LIMIT_MS - 1;
+    let ram_reason = "RAM: needs 4.0 GB, 3.0 GB free";
+    let wait = |position, total, reasons: &[&str]| {
+        Decision::Wait(WaitInfo { position, waiting_total: total, reasons: reasons.iter().map(|r| r.to_string()).collect() })
+    };
+
+    // Not waited long enough (the limit itself is not enough either).
+    let fresh = waiting(1, job_req, NOW - IDLE_LIMIT_MS);
+    assert_eq!(
+        decide(&fresh, std::slice::from_ref(&fresh), &[], &crowded(), None, &Config::default(), NOW),
+        wait(1, 1, &[ram_reason])
+    );
+
+    // Disabled.
+    let job = waiting(1, job_req, old);
+    let off = cfg_with(|c| c.queue.idle_admit_s = 0);
+    assert_eq!(decide(&job, std::slice::from_ref(&job), &[], &crowded(), None, &off, NOW), wait(1, 1, &[ram_reason]));
+
+    // A rigsem job runs (it uses what it reserved).
+    let busy = [running(9, "a", res(GB, 0, 1, GpuClass::None))];
+    assert!(matches!(
+        decide(&job, std::slice::from_ref(&job), &busy, &crowded(), None, &Config::default(), NOW),
+        Decision::Wait(_)
+    ));
+
+    // Not the oldest waiting job.
+    let older = waiting(1, res(9 * GB, 0, 1, GpuClass::None), NOW - 10);
+    let second = waiting(2, job_req, old);
+    let queue = [older, second.clone()];
+    assert_eq!(decide(&second, &queue, &[], &crowded(), None, &Config::default(), NOW), wait(2, 2, &[ram_reason]));
+
+    // The game rule still applies.
+    let heavy = waiting(1, res(4 * GB, GB, 1, GpuClass::Heavy), old);
+    let d = decide(&heavy, std::slice::from_ref(&heavy), &[], &crowded(), Some("GTA5.exe"), &Config::default(), NOW);
+    assert_eq!(d, wait(1, 1, &[ram_reason, "GPU: waiting while a game runs (GTA5.exe)"]));
+}

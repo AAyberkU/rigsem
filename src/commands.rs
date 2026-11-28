@@ -72,7 +72,7 @@ impl StatusView {
             .map(|t| {
                 let reasons = match admission::decide(t, &queue, &running, &snap, game, cfg, now_ms) {
                     Decision::Wait(info) => info.reasons,
-                    Decision::Admit { .. } => vec!["starting".to_string()],
+                    Decision::Admit { .. } | Decision::AdmitIdle { .. } => vec!["starting".to_string()],
                 };
                 (t.clone(), reasons)
             })
@@ -286,9 +286,10 @@ pub fn plan(a: &RunArgs, json: bool) -> Result<i32> {
     let decision = admission::decide(&candidate, &queue, &running, &snap, game.as_deref(), &cfg, now);
 
     if json {
-        let (would_start, exclusive, wait) = match &decision {
-            Decision::Admit { exclusive } => (true, *exclusive, None),
-            Decision::Wait(info) => (false, false, Some(info)),
+        let (would_start, exclusive, idle, wait) = match &decision {
+            Decision::Admit { exclusive } => (true, *exclusive, None, None),
+            Decision::AdmitIdle { short } => (true, false, Some(short), None),
+            Decision::Wait(info) => (false, false, None, Some(info)),
         };
         print_json(&json!({
             "kind": kind,
@@ -296,6 +297,7 @@ pub fn plan(a: &RunArgs, json: bool) -> Result<i32> {
             "plan": plan,
             "would_start": would_start,
             "exclusive": exclusive,
+            "idle_admit": idle,
             "wait": wait,
         }))?;
         return Ok(0);
@@ -303,6 +305,9 @@ pub fn plan(a: &RunArgs, json: bool) -> Result<i32> {
     let verdict = match decision {
         Decision::Admit { exclusive: false } => "would start now".to_string(),
         Decision::Admit { exclusive: true } => "would start now, alone (larger than the machine)".to_string(),
+        Decision::AdmitIdle { short } => {
+            format!("would start now although {short} (memory held by programs outside rigsem)")
+        }
         Decision::Wait(info) => {
             format!("would wait (position {} of {}): {}", info.position, info.waiting_total, info.reasons.join("; "))
         }
