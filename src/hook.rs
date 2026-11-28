@@ -19,9 +19,9 @@ const MAX_CONTEXT_CHARS: usize = 299;
 const MAX_REWRITE_CHARS: usize = 30_000;
 
 /// PreToolUse for Bash and PowerShell. Returns the JSON to print, or None for "no opinion".
-/// Only Windows has a working `rigsem run`; elsewhere the hook stays silent.
+/// Only Windows and macOS have a working `rigsem run`; elsewhere the hook stays silent.
 pub fn pre_tool_use(input_json: &str, cfg: &Config) -> Option<String> {
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         return None;
     }
     rewrite(input_json, cfg)
@@ -149,6 +149,14 @@ fn runs_rigsem(command: &str) -> bool {
     simple_commands(command).iter().any(|w| w.first().is_some_and(|p| program_stem(p) == "rigsem"))
 }
 
+/// The shell word that runs the wrapped script. Git Bash sets `$BASH`. On macOS the Bash tool
+/// may run zsh (`$BASH` is unset there), so the script then runs in zsh, the shell it was
+/// written for, and in `sh` when neither is set.
+#[cfg(windows)]
+const SHELL_WORD: &str = "\"$BASH\"";
+#[cfg(not(windows))]
+const SHELL_WORD: &str = "\"${BASH:-$([ -n \"$ZSH_VERSION\" ] && echo zsh || echo sh)}\"";
+
 /// Rewrite a Bash command so it runs inside `rigsem run`.
 ///
 /// The script gets one leading space: Git Bash (MSYS) rewrites an argument that starts with
@@ -159,7 +167,7 @@ pub fn wrap_bash(command: &str, kind: &str, session: Option<&str>) -> String {
     if let Some(id) = session {
         s.push_str(&format!(" --session {}", sh_quote(id)));
     }
-    s.push_str(&format!(" -- \"$BASH\" -c {}", sh_quote(&format!(" {command}"))));
+    s.push_str(&format!(" -- {SHELL_WORD} -c {}", sh_quote(&format!(" {command}"))));
     s
 }
 
@@ -303,7 +311,9 @@ mod tests {
         assert_eq!(h["permissionDecision"], "allow");
         assert_eq!(
             h["updatedInput"]["command"],
-            "rigsem run --kind 'cargo:build' --session 's-123' -- \"$BASH\" -c ' cd app && cargo build --release'"
+            format!(
+                "rigsem run --kind 'cargo:build' --session 's-123' -- {SHELL_WORD} -c ' cd app && cargo build --release'"
+            )
         );
         assert_eq!(h["updatedInput"]["description"], "Build it");
         assert_eq!(h["updatedInput"]["timeout"], 600000);
@@ -368,9 +378,9 @@ mod tests {
     }
 
     #[test]
-    fn hook_is_silent_off_windows() {
+    fn hook_is_silent_where_run_is_not_ported() {
         let got = pre_tool_use(&input("Bash", "cargo build"), &cfg());
-        assert_eq!(got.is_some(), cfg!(windows));
+        assert_eq!(got.is_some(), cfg!(any(windows, target_os = "macos")));
     }
 
     #[test]
@@ -419,7 +429,10 @@ mod tests {
         let inp = json!({"permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": "make"}})
             .to_string();
         let v: Value = serde_json::from_str(&rewrite(&inp, &cfg()).unwrap()).unwrap();
-        assert_eq!(v["hookSpecificOutput"]["updatedInput"]["command"], "rigsem run --kind 'make' -- \"$BASH\" -c ' make'");
+        assert_eq!(
+            v["hookSpecificOutput"]["updatedInput"]["command"],
+            format!("rigsem run --kind 'make' -- {SHELL_WORD} -c ' make'")
+        );
     }
 
     #[test]
@@ -515,6 +528,42 @@ mod tests {
         assert!(direct.status.success());
         assert_eq!(String::from_utf8_lossy(&wrapped.stdout), String::from_utf8_lossy(&direct.stdout));
         assert_eq!(String::from_utf8_lossy(&direct.stdout), "<x y><it's><q\"q>\nZ Y\n");
+    }
+
+    /// Claude Code's Bash tool runs zsh on macOS, where `$BASH` is unset: the wrapper must still
+    /// hand the script over byte for byte and run it in zsh (or sh when started from sh).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wrapping_works_in_zsh_and_sh() {
+        let cmd = "echo 'single' \"double\" $((1+2)) 'it'\\''s'\nprintf '<%s>' \"a b\"";
+        for shell in ["/bin/zsh", "/bin/sh", "/bin/bash"] {
+            let wrapped = wrap_bash(cmd, "k:it's", Some("sess'1"));
+            let capture = format!("rigsem() {{ printf '%s\\0' \"$@\"; }}\n{wrapped}");
+            let out = std::process::Command::new(shell).arg("-c").arg(&capture).output().unwrap();
+            assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+            let args: Vec<String> = String::from_utf8(out.stdout).unwrap().split('\0').map(str::to_string).collect();
+            assert_eq!(args[..6], ["run", "--kind", "k:it's", "--session", "sess'1", "--"], "{shell}");
+            assert_eq!(args[7], "-c", "{shell}");
+            assert_eq!(args[8], format!(" {cmd}"), "{shell}");
+            // Run it for real, with `rigsem` skipping its own options.
+            let run = format!("rigsem() {{ while [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; }}\n{wrapped}");
+            let direct = std::process::Command::new(shell).arg("-c").arg(cmd).output().unwrap();
+            let via = std::process::Command::new(shell).arg("-c").arg(&run).output().unwrap();
+            assert!(via.status.success(), "{shell}: {}", String::from_utf8_lossy(&via.stderr));
+            assert_eq!(via.stdout, direct.stdout, "{shell}");
+        }
+    }
+
+    /// The inner shell is zsh when the outer one is zsh.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inner_shell_follows_the_outer_shell() {
+        let wrapped = wrap_bash("echo ${ZSH_VERSION:+zsh}${BASH_VERSION:+bash}", "k", None);
+        let run = format!("rigsem() {{ while [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; }}\n{wrapped}");
+        for (outer, inner) in [("/bin/zsh", "zsh"), ("/bin/bash", "bash")] {
+            let out = std::process::Command::new(outer).arg("-c").arg(&run).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), inner, "{outer}");
+        }
     }
 
     /// The `-Command` text rigsem hands to the child PowerShell runs exactly the script, keeps
