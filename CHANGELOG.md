@@ -7,6 +7,10 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+macOS support, contributed by @Bilaxten in #4.
+
 ### Added
 
 - macOS support (Apple Silicon tested, Intel untested): RAM and CPU measurement, process-tree
