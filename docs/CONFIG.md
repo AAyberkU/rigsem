@@ -5,10 +5,13 @@ shows up as an error (`rigsem doctor` reports it).
 
 ## Where files live
 
-| File | Windows | Elsewhere |
+| File | Windows | macOS and elsewhere |
 | --- | --- | --- |
 | Config | `%APPDATA%\rigsem\config.toml` | `$XDG_CONFIG_HOME/rigsem/config.toml` (or `~/.config/...`) |
 | Database | `%LOCALAPPDATA%\rigsem\rigsem.db` | `$XDG_DATA_HOME/rigsem/rigsem.db` (or `~/.local/share/...`) |
+
+macOS has no separate path: it uses the XDG-style paths of the "elsewhere" column, so by default
+`~/.config/rigsem/config.toml` and `~/.local/share/rigsem/rigsem.db`.
 
 Set `RIGSEM_HOME` to put both files in one directory (`config.toml` and `rigsem.db`). This is
 useful for tests or a portable setup. It takes precedence over everything else.
@@ -43,7 +46,7 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `oversubscribe` | `1.0` | Jobs may reserve up to `logical CPUs * oversubscribe` threads in total. Use `1.5` to allow more parallel work than cores. |
-| `reserve_threads` | `0` | Keep this many of the highest-numbered logical threads out of every job's affinity. `0` lets jobs use every thread (they already run at Below Normal). |
+| `reserve_threads` | `0` | Keep this many of the highest-numbered logical threads out of every job's affinity. `0` lets jobs use every thread (they already run at Below Normal). No effect on macOS, which has no thread affinity. |
 
 ## `[gpu]`
 
@@ -52,8 +55,8 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | `heavy_slots` | `1` | How many heavy GPU jobs may run at once. |
 | `heavy_threshold_percent` | `60.0` | A kind whose measured mean GPU utilisation reaches this counts as heavy. |
 | `defer_for_games` | `false` | Hold heavy GPU jobs in the queue while a game runs. |
-| `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. |
-| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. |
+| `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. |
+| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. Windows only: macOS has no permission-free GPU counter, so there only `game_processes` is used. |
 
 ## `[defaults]`
 

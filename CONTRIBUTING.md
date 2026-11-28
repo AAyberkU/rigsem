@@ -48,7 +48,7 @@ non-Windows stub must compile). Tests that need Windows are gated with `#[cfg(wi
 
 ## Adding a platform
 
-The rest of rigsem talks to the machine only through `src/platform/`. To add Linux or macOS:
+The rest of rigsem talks to the machine only through `src/platform/`. To add Linux (Windows and macOS exist):
 
 1. Create a sibling module, for example `src/platform/linux.rs`.
 2. Implement every item in the commented list in `src/platform/mod.rs`: `Probe`
@@ -69,8 +69,9 @@ Hints for Linux:
   and `fdinfo` entries under `/proc/<pid>/fdinfo` for per-process use on recent kernels.
 - Config and database paths already follow XDG in `src/config.rs`.
 
-For macOS: `host_statistics64` and `proc_pidinfo` for memory, `setpriority` for niceness.
-Unified memory means VRAM is RAM, which the integrated-GPU path already handles.
+macOS is done in `src/platform/macos/` and is a worked example: `host_statistics64` and `proc_pidinfo`
+for memory, `setpriority` and `setiopolicy_np` for priority. Unified memory means VRAM is RAM, which
+the integrated-GPU path already handles.
 
 ## Testing on AMD and Intel GPUs
 

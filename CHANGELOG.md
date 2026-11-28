@@ -5,6 +5,16 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Until 1.0, command output, flags and the config format
 may change between minor versions; every such change is listed here.
 
+## [Unreleased]
+
+### Added
+
+- macOS support (Apple Silicon tested, Intel untested): RAM and CPU measurement, process-tree
+  sampling by PID plus start time, nice +10 and utility I/O priority, Ctrl+C passthrough, the Apple
+  GPU as an integrated adapter (VRAM requests count as RAM), and the Claude Code hook. GPU busy %
+  and thread reservation (`cpu.reserve_threads`) are not available there. CI runs fmt, clippy and
+  tests on `macos-latest`.
+
 ## [0.1.0] - 2026-11-28
 
 First release.

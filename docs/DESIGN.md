@@ -30,7 +30,7 @@ agent / human ──> rigsem run [--ram 4G ...] -- <cmd>      (wrapper process, 
                      │ enqueue ticket ─┐
                      │ poll every 1 s  ├──> rigsem.db  (SQLite, WAL; shared by all rigsem processes)
                      │ admitted? ──────┘
-                     │ spawn <cmd> in a Job Object: Below Normal CPU, low memory and I/O priority
+                     │ spawn <cmd> in a Job Object (Windows) or with nice +10 (macOS), low I/O priority
                      │ sample tree every 1 s (GPU every 2 s), update ticket usage, warn on overuse
                      └ child exits → release ticket, store RunRecord, print one summary line,
                        exit with the child's exit code
@@ -42,7 +42,8 @@ Modules:
 | --- | --- |
 | `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | shared types, config, API contract |
 | `src/platform/windows/` | Windows: snapshot, job objects, sampling, process identity |
-| `src/platform/unsupported.rs` | stub for other OSes |
+| `src/platform/macos/` | macOS: sysctl and Mach memory, libproc sampling, nice and I/O policy |
+| `src/platform/unsupported.rs` | stub for other OSes (Linux) |
 | `src/ledger/` | SQLite ledger, admission rules |
 | `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | kinds, plans, run lifecycle, hook, commands |
 | `.claude-plugin/`, `hooks/`, `skills/`, docs, CI | Claude Code plugin, skill, AGENTS snippet, docs, CI |
@@ -132,6 +133,58 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   VRAM, integrated), PDH GPU adapter counter readable, PDH per-process GPU counter readable (both
   GPU counter checks are skipped, as ok, when no GPU was found), job objects usable (create one),
   rigsem.db location writable (the CLI adds this).
+
+## Platform layer (macOS)
+
+Same contract as Windows, implemented in `src/platform/macos/` with the `libc` crate (libproc,
+sysctl, Mach and signal calls; no other dependency). Apple Silicon is tested; Intel builds but is
+untested.
+
+- **Process identity.** `ProcId { pid, start_time }` where `start_time` is `pbi_start_tvsec` and
+  `pbi_start_tvusec` from `proc_pidinfo(PROC_PIDTBSDINFO)`, in microseconds since the Unix epoch.
+  `is_alive` is true only when the process exists, is not a zombie and its start time matches
+  (PID reuse). A start time of 0 means "unknown": only the PID is checked.
+- **Snapshot.**
+  - RAM total: `sysctl hw.memsize`. Available: `host_statistics64(HOST_VM_INFO64)` as free +
+    inactive pages times the page size, the usual macOS definition (psutil uses it too). The
+    kernel reclaims inactive pages (file cache, idle app memory) without a hard stall.
+    `ram.total_override_mb` works as on Windows.
+  - CPUs: `sysctl hw.logicalcpu`.
+  - GPU: on Apple Silicon one adapter, named after `machdep.cpu.brand_string` plus " GPU", with
+    `adapter_id` `apple-unified`, `dedicated_total_mb` 0 and `integrated` true. Admission then
+    charges VRAM requests to RAM, which is correct for unified memory. On Intel Macs there is no
+    GPU entry (it could be discrete and this layer does not tell); VRAM is still charged to RAM.
+  - GPU used: not measured. There is no cheap counter that works without root, so
+    `dedicated_used_mb`, per-job VRAM and GPU busy % are 0. GPU memory a job allocates is part of
+    its physical footprint, so RAM measurement already sees it.
+- **Game detection.** A running process whose name (`pbi_name`, `.exe` ignored, case-insensitive)
+  matches `gpu.game_processes`. `gpu.game_gpu_threshold_percent` has no effect.
+- **Job::spawn.** `std::process::Command` (inherited stdio, cwd, env). Between `fork` and `exec`
+  the child calls `setpriority(PRIO_PROCESS, 0, 10)` when `below_normal` and
+  `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY)` when `low_io_priority`.
+  Both are inherited by everything the job starts. The utility I/O policy only yields to other
+  work under load. Failures are ignored (fail open); if the nice value did not stick, rigsem
+  prints one warning line. `low_memory_priority` and `reserve_threads` are ignored: macOS has no
+  per-process memory priority an unprivileged process may set, and no thread affinity. There are
+  no job objects and no cgroups; the child stays in rigsem's process group.
+- **Job::sample.** The tree is found by parent PID (`proc_listallpids`, `proc_pidinfo`) from the
+  root. Processes seen once stay tracked after they are reparented to launchd, so a daemonized
+  grandchild is still measured while it lives. Per member `proc_pid_rusage(RUSAGE_INFO_V2)` gives
+  `ri_phys_footprint` (summed into `working_set_mb`; the running peak of the sum is
+  `peak_commit_mb`) and user + system time in Mach ticks, converted with `mach_timebase_info`.
+  `cpu_time_ms` is the sum of the last seen CPU time of every member that ever lived, or the
+  `wait4` resource usage of the root when that is larger, so short-lived children are not lost.
+- **Job::wait_timeout.** Non-blocking `wait4(WNOHANG)` every 20 ms. A normal exit gives its code,
+  a death by signal gives 128 + signal, like a shell.
+- **resolve_program.** A name with a `/` is used as given. Otherwise search `PATH` in order for a
+  regular file with an execute bit. The current directory is not searched.
+- **ignore_ctrl_c.** `signal(SIGINT, SIG_IGN)`. An ignored signal survives `exec`, so the child
+  resets SIGINT to the default between `fork` and `exec` (unless rigsem itself was started with
+  SIGINT ignored, for example as a background job of a non-interactive shell; the child then
+  inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
+- **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
+  measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and a note that GPU
+  busy % is not measured.
 
 ## Ledger
 
@@ -303,7 +356,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 
 - Ignore anything but `tool_name` `Bash` (if `hook.wrap_bash`) and `PowerShell` (if
   `hook.wrap_powershell`).
-- Do nothing on systems other than Windows (no working `rigsem run` there).
+- Do nothing on systems other than Windows and macOS (no working `rigsem run` there).
 - Do nothing if a simple command of the line runs `rigsem` itself (program file stem `rigsem`,
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not
@@ -319,6 +372,10 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   with single quotes escaped as `'\''`. The leading space stops Git Bash (MSYS) from converting a
   script that starts with `/` or `name=/path` into a Windows path. (`$BASH` is Git Bash's own path; the MSYS layer converts
   it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.)
+- On macOS the Bash tool may run zsh, where `$BASH` is unset, so the shell word is
+  `"${BASH:-$([ -n "$ZSH_VERSION" ] && echo zsh || echo sh)}"`: bash when the tool runs bash, zsh
+  when it runs zsh, `sh` otherwise. The script is the same single-quoted `' <command>'`. Shell
+  functions and aliases of the outer shell are not visible inside it, as on Windows.
 - PowerShell rewrite: `& rigsem run --kind '<kind>' [--session '<id>'] -- (Get-Process -Id $PID).Path
   -NoProfile -NonInteractive -Command '<runner>'`, where the runner is
   `. ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('<b64>')) +
@@ -352,6 +409,6 @@ call. Target run time under 30 ms.
 
 ## Out of scope for 0.1
 
-Linux and macOS ports (the stub fails open: `rigsem run` runs the job as a plain child process
+A Linux port (the stub fails open: `rigsem run` runs the job as a plain child process
 without a reservation, prints one warning line and exits with the child's code), an MCP server, killing or throttling of any kind, GPU clock
 or power control, multi-GPU reservations (one adapter is managed), a GUI.
