@@ -1,0 +1,95 @@
+//! `rigsem doctor` checks and the GPU entry. Each check reports instead of failing.
+
+use super::probe::physical_memory_mb;
+use super::process::{current_process, usage};
+use super::{logical_cpus, sysctl_string};
+use crate::platform::Check;
+use crate::types::GpuInfo;
+use anyhow::{Context, Result};
+
+/// Adapter id of the one GPU macOS reports.
+const ADAPTER_ID: &str = "apple-unified";
+
+/// The Apple GPU as an integrated adapter that shares system RAM. None on Intel Macs, where the
+/// GPU may be discrete and this layer cannot tell: they run without a GPU entry (VRAM requests
+/// are then charged to RAM as well).
+pub(super) fn apple_gpu() -> Option<GpuInfo> {
+    if !cfg!(target_arch = "aarch64") {
+        return None;
+    }
+    let chip = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".to_string());
+    Some(GpuInfo { name: format!("{chip} GPU"), adapter_id: ADAPTER_ID.into(), dedicated_total_mb: 0, integrated: true })
+}
+
+pub fn list_gpus() -> Result<Vec<GpuInfo>> {
+    Ok(apple_gpu().into_iter().collect())
+}
+
+pub fn doctor() -> Vec<Check> {
+    let mut checks = vec![os_check(), cpu_check(), ram_check(), gpu_check(), process_check(), priority_check()];
+    checks.push(Check {
+        name: "gpu-load".into(),
+        ok: true,
+        detail: "GPU busy % is not measured on macOS (no permission-free counter); jobs report RAM only".into(),
+    });
+    checks
+}
+
+fn check(name: &str, result: Result<String>) -> Check {
+    match result {
+        Ok(detail) => Check { name: name.into(), ok: true, detail },
+        Err(e) => Check { name: name.into(), ok: false, detail: format!("{e:#}") },
+    }
+}
+
+fn gb(mib: u64) -> String {
+    format!("{:.1} GB", mib as f64 / 1024.0)
+}
+
+fn os_check() -> Check {
+    let version = sysctl_string("kern.osproductversion").context("cannot read the macOS version");
+    let arch = if cfg!(target_arch = "aarch64") { "Apple Silicon" } else { "Intel (untested)" };
+    check("os", version.map(|v| format!("macOS {v}, {arch}")))
+}
+
+fn cpu_check() -> Check {
+    let chip = sysctl_string("machdep.cpu.brand_string").unwrap_or_default();
+    check("cpu", Ok(format!("{} logical threads {chip}", logical_cpus()).trim().to_string()))
+}
+
+fn ram_check() -> Check {
+    check("ram", physical_memory_mb().map(|(t, a)| format!("{} total, {} available", gb(t), gb(a))))
+}
+
+fn gpu_check() -> Check {
+    check(
+        "gpu",
+        Ok(match apple_gpu() {
+            Some(g) => format!("{} (integrated, unified memory: VRAM requests count as RAM)", g.name),
+            None => "not detected; VRAM requests count as RAM".to_string(),
+        }),
+    )
+}
+
+/// Can rigsem read memory and CPU time of a process (its own is enough to prove the call works)?
+fn process_check() -> Check {
+    let pid = current_process().pid;
+    check(
+        "process-info",
+        usage(pid)
+            .map(|u| format!("proc_pid_rusage works ({} used by rigsem)", gb(u.footprint >> 20)))
+            .context("proc_pid_rusage failed"),
+    )
+}
+
+/// Lowering priority is the only soft lever; it needs no privileges.
+fn priority_check() -> Check {
+    // SAFETY: plain syscall without pointers.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    check(
+        "priority",
+        Ok(format!(
+            "jobs run at nice +10 (or rigsem's own, if higher) with the utility I/O policy (rigsem itself: nice {nice})"
+        )),
+    )
+}

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Identity of a process that survives PID reuse: PID plus its creation time
-/// (Windows FILETIME, 100 ns ticks since 1601).
+/// (Windows FILETIME, 100 ns ticks since 1601; macOS microseconds since the Unix epoch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcId {
     pub pid: u32,

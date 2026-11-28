@@ -1,0 +1,291 @@
+//! A job: one child process tree with soft background priorities.
+//!
+//! macOS has no job objects, so the tree is found by parent PID on every sample. Descendants
+//! that were seen once stay tracked after they are reparented to launchd. Priorities are set in
+//! the child between `fork` and `exec` and are inherited by everything it starts:
+//! - CPU: nice +10 (`setpriority`), the Below Normal equivalent.
+//! - Disk: the utility I/O policy (`setiopolicy_np`), which only yields to other work under load.
+//!
+//! The child stays in rigsem's process group, so a Ctrl+C at the terminal reaches it directly.
+//! Nothing here kills, suspends or caps the job.
+
+use super::process::{child_should_reset_sigint, entries, entry, usage};
+use crate::platform::LaunchOptions;
+use crate::types::{JobSample, ProcId};
+use anyhow::{Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// nice value of a background job (Windows Below Normal).
+const BACKGROUND_NICE: libc::c_int = 10;
+
+/// `IOPOL_TYPE_DISK`, `IOPOL_SCOPE_PROCESS` and `IOPOL_UTILITY` from `<sys/resource.h>`.
+const IOPOL_TYPE_DISK: libc::c_int = 0;
+const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+const IOPOL_UTILITY: libc::c_int = 4;
+
+unsafe extern "C" {
+    fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+}
+
+/// How often `wait_timeout` checks whether the child has exited.
+const POLL: Duration = Duration::from_millis(20);
+
+pub struct Job {
+    root: ProcId,
+    exit_code: Option<i32>,
+    /// CPU time of the root (and the children it waited for) as reported when it was reaped, ns.
+    root_cpu_ns: u64,
+    /// Last seen CPU time of every process that was ever a member, ns. Finished members stay.
+    tracked: HashMap<ProcId, u64>,
+    peak_footprint: u64,
+}
+
+impl Job {
+    /// Start `program args` with inherited stdio, cwd and environment, applying `opts`.
+    pub fn spawn(program: &Path, args: &[OsString], opts: &LaunchOptions) -> Result<Job> {
+        let (nice, low_io, reset_sigint) = (opts.below_normal, opts.low_io_priority, child_should_reset_sigint());
+        // Raising the nice value is always allowed, lowering it is not: never go below our own.
+        let target = own_nice().max(BACKGROUND_NICE);
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        // SAFETY: the closure runs between fork and exec and only makes plain syscalls
+        // (signal, setpriority, setiopolicy_np); it allocates nothing. Failures are ignored on
+        // purpose: a job without a lowered priority still runs (fail open).
+        unsafe {
+            cmd.pre_exec(move || {
+                if reset_sigint {
+                    // rigsem ignores Ctrl+C while it waits; an ignored signal would survive exec.
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                }
+                if nice {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, target);
+                }
+                if low_io {
+                    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY);
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().with_context(|| format!("cannot start {}", program.display()))?;
+        // Dropping the handle neither waits nor kills; the exit status is read with `wait4`.
+        let pid = child.id();
+        if nice && !priority_applied(pid, target) {
+            eprintln!("rigsem: warning: could not lower the job's priority; it runs at normal priority");
+        }
+        let root = ProcId { pid, start_time: entry(pid).map_or(0, |e| e.start_time) };
+        Ok(Job { root, exit_code: None, root_cpu_ns: 0, tracked: HashMap::new(), peak_footprint: 0 })
+    }
+
+    pub fn root(&self) -> ProcId {
+        self.root
+    }
+
+    /// Wait up to `timeout` for the root process to exit; Some(exit code) when it has.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>> {
+        if self.exit_code.is_some() {
+            return Ok(self.exit_code);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(code) = self.reap()? {
+                return Ok(Some(code));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(POLL.min(deadline - now));
+        }
+    }
+
+    /// Non-blocking `wait4`: the exit code, and the CPU time of the root and its waited-for children.
+    fn reap(&mut self) -> Result<Option<i32>> {
+        let mut status: libc::c_int = 0;
+        // SAFETY: zeroed rusage is a valid out-value; `status` is a valid out-pointer.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let pid = self.root.pid as libc::pid_t;
+        let rc = loop {
+            // SAFETY: both pointers are valid for the call.
+            let rc = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut ru) };
+            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break rc;
+        };
+        if rc == 0 {
+            return Ok(None);
+        }
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error()).context("cannot wait for the job");
+        }
+        let micros = |t: libc::timeval| t.tv_sec.max(0) as u64 * 1_000_000 + t.tv_usec.max(0) as u64;
+        self.root_cpu_ns = (micros(ru.ru_utime) + micros(ru.ru_stime)) * 1000;
+        let code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            1
+        };
+        self.exit_code = Some(code);
+        Ok(self.exit_code)
+    }
+
+    /// Measure the tree. GPU counters do not exist on macOS, so `with_gpu` changes nothing and the
+    /// GPU fields stay 0 (unified memory is already part of the footprint).
+    pub fn sample(&mut self, _with_gpu: bool) -> Result<JobSample> {
+        let all = entries();
+        let live: HashMap<u32, ProcId> = all.iter().map(|e| (e.pid, e.id())).collect();
+        let mut members: HashSet<ProcId> = HashSet::new();
+        if self.exit_code.is_none()
+            && live.get(&self.root.pid).is_some_and(|id| self.root.start_time == 0 || *id == self.root)
+        {
+            members.insert(live[&self.root.pid]);
+        }
+        // Earlier members that are still alive keep being measured after they are reparented.
+        members.extend(self.tracked.keys().filter(|id| live.get(&id.pid) == Some(id)).copied());
+        // New descendants: repeat until no live process has a member as its parent.
+        loop {
+            let pids: HashSet<u32> = members.iter().map(|m| m.pid).collect();
+            let new: Vec<ProcId> =
+                all.iter().filter(|e| pids.contains(&e.ppid) && !pids.contains(&e.pid)).map(|e| e.id()).collect();
+            if new.is_empty() {
+                break;
+            }
+            members.extend(new);
+        }
+        let mut footprint = 0u64;
+        let mut procs: Vec<ProcId> = Vec::new();
+        for id in members {
+            let Some(u) = usage(id.pid) else { continue };
+            footprint += u.footprint;
+            let cpu = self.tracked.entry(id).or_insert(0);
+            *cpu = (*cpu).max(u.cpu_ns);
+            procs.push(id);
+        }
+        procs.sort_by_key(|p| p.pid);
+        self.peak_footprint = self.peak_footprint.max(footprint);
+        let tracked_ns: u64 = self.tracked.values().sum();
+        Ok(JobSample {
+            procs,
+            cpu_time_ms: tracked_ns.max(self.root_cpu_ns) / 1_000_000,
+            working_set_mb: footprint >> 20,
+            peak_commit_mb: self.peak_footprint >> 20,
+            ..JobSample::default()
+        })
+    }
+}
+
+/// rigsem's own nice value.
+fn own_nice() -> libc::c_int {
+    nice_of(0).unwrap_or(0)
+}
+
+/// The nice value of a process (0 = the caller), or None when it cannot be read.
+fn nice_of(pid: u32) -> Option<libc::c_int> {
+    // SAFETY: errno is thread-local; getpriority can legitimately return -1, so clear it first.
+    unsafe { *libc::__error() = 0 };
+    // SAFETY: plain syscall without pointers.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+    (nice != -1 || std::io::Error::last_os_error().raw_os_error() == Some(0)).then_some(nice)
+}
+
+/// Did the child get the lowered priority? Reads back its nice value. A child that already
+/// exited cannot be read; that is not a failure to lower anything.
+fn priority_applied(pid: u32, target: libc::c_int) -> bool {
+    nice_of(pid).is_none_or(|nice| nice >= target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Job {
+        let args: Vec<OsString> = vec!["-c".into(), script.into()];
+        Job::spawn(Path::new("/bin/sh"), &args, &LaunchOptions::default()).unwrap()
+    }
+
+    fn wait_exit(job: &mut Job) -> i32 {
+        for _ in 0..300 {
+            if let Some(code) = job.wait_timeout(Duration::from_millis(100)).unwrap() {
+                return code;
+            }
+        }
+        panic!("job did not exit");
+    }
+
+    #[test]
+    fn exit_code_is_returned() {
+        let mut job = sh("exit 7");
+        assert_eq!(wait_exit(&mut job), 7);
+        assert_eq!(job.wait_timeout(Duration::ZERO).unwrap(), Some(7));
+    }
+
+    #[test]
+    fn signal_death_is_128_plus_signal() {
+        let mut job = sh("kill -TERM $$; sleep 5");
+        assert_eq!(wait_exit(&mut job), 128 + libc::SIGTERM);
+    }
+
+    #[test]
+    fn tree_is_sampled_with_its_children() {
+        // A shell that holds a ~200 MiB python child in memory for a few seconds.
+        let mut job = sh(
+            "python3 -c 'import time; b = bytearray(200*1024*1024); b[::4096] = b\"x\" * len(b[::4096]); time.sleep(3)'; exit 0",
+        );
+        let mut best = 0;
+        let mut most_procs = 0;
+        for _ in 0..40 {
+            let s = job.sample(false).unwrap();
+            best = best.max(s.working_set_mb);
+            most_procs = most_procs.max(s.procs.len());
+            if best >= 150 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(best >= 150, "tree footprint {best} MiB");
+        assert!(most_procs >= 2, "{most_procs} processes");
+        let s = job.sample(false).unwrap();
+        assert!(s.peak_commit_mb >= best);
+        assert!(s.procs.contains(&job.root()), "{:?}", s.procs);
+        // The job outlives the check; wait for it so no process is left behind.
+        assert_eq!(wait_exit(&mut job), 0);
+    }
+
+    #[test]
+    fn cpu_time_includes_finished_children() {
+        let mut job = sh("python3 -c 'import time; t=time.time()\nwhile time.time()-t<0.6: pass'");
+        assert_eq!(wait_exit(&mut job), 0);
+        let s = job.sample(false).unwrap();
+        assert!(s.cpu_time_ms >= 300, "{} ms", s.cpu_time_ms);
+        assert!(s.procs.is_empty(), "{:?}", s.procs);
+    }
+
+    #[test]
+    fn child_runs_at_lower_priority() {
+        let mut job = sh("sleep 2");
+        assert_eq!(nice_of(job.root().pid), Some(own_nice().max(BACKGROUND_NICE)));
+        assert_eq!(wait_exit(&mut job), 0);
+    }
+
+    #[test]
+    fn root_identity_has_a_start_time() {
+        let mut job = sh("sleep 1");
+        assert!(job.root().start_time > 0);
+        assert!(crate::platform::is_alive(&job.root()));
+        assert!(!crate::platform::is_alive(&ProcId { start_time: job.root().start_time + 1, ..job.root() }));
+        assert_eq!(wait_exit(&mut job), 0);
+        assert!(!crate::platform::is_alive(&job.root()));
+    }
+
+    #[test]
+    fn missing_program_is_an_error() {
+        assert!(Job::spawn(Path::new("/nonexistent/rigsem-test"), &[], &LaunchOptions::default()).is_err());
+    }
+}
