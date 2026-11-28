@@ -3,12 +3,15 @@
 //! None and rigsem runs without NVIDIA numbers (fail open).
 //!
 //! NVML keeps the GPU's device files open between `nvmlInit` and `nvmlShutdown`, which can keep
-//! a laptop's discrete GPU awake. So every use is one short session (about 15 ms) and the library
-//! handle is the only thing kept.
+//! a laptop's discrete GPU awake. So when a GPU uses runtime power management
+//! (`power/control` is `auto`), every use is one short session (about 15 ms) and the library
+//! handle is the only thing kept. When no NVIDIA GPU can suspend, one session stays open for the
+//! life of the process instead, so queue polls and GPU samples do not pay for `nvmlInit` again.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type Ret = c_int;
 type Device = *mut c_void;
@@ -161,24 +164,58 @@ impl ProcessUtil {
     }
 }
 
-/// An initialised NVML. Dropping it shuts NVML down again.
+/// An initialised NVML. Dropping a short session shuts NVML down again; the kept one stays open.
 pub(super) struct Session {
     api: &'static Api,
+    /// This value made its own `nvmlInit` (a short session) and shuts NVML down when dropped.
+    owned: bool,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // SAFETY: paired with the successful nvmlInit in `session`.
-        unsafe { (self.api.shutdown)() };
+        if self.owned {
+            // SAFETY: paired with the successful nvmlInit in `session`.
+            unsafe { (self.api.shutdown)() };
+        }
     }
 }
 
-/// Start NVML for the length of one query. None when the library is missing or init fails
-/// (no NVIDIA driver loaded).
+/// Start NVML. When no NVIDIA GPU uses runtime power management, the first successful init is
+/// kept for the rest of the process and every later call reuses it. Otherwise this is a short
+/// session for the length of one query, so a laptop dGPU can suspend between queries. None when
+/// the library is missing or init fails (no NVIDIA driver loaded).
 pub(super) fn session() -> Option<Session> {
+    static KEPT: AtomicBool = AtomicBool::new(false);
     let api = api()?;
+    let keep = keep_open();
+    if keep && KEPT.load(Ordering::Acquire) {
+        return Some(Session { api, owned: false });
+    }
     // SAFETY: plain call without arguments.
-    (unsafe { (api.init)() } == SUCCESS).then_some(Session { api })
+    if unsafe { (api.init)() } != SUCCESS {
+        return None;
+    }
+    if keep {
+        // Never shut down; the process exit closes it. A racing second init only raises NVML's
+        // reference count.
+        KEPT.store(true, Ordering::Release);
+    }
+    Some(Session { api, owned: !keep })
+}
+
+/// May an NVML session stay open? Only when every NVIDIA GPU has runtime power management off,
+/// so an open session cannot keep a GPU from suspending. Decided once per process.
+fn keep_open() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(super::gpu::nvidia_always_on)
+}
+
+/// NVML's `busId` (`00000000:01:00.0`, 8-hex domain) or `busIdLegacy` in the form sysfs uses:
+/// lowercase, the domain with at least 4 hex digits (`0000:01:00.0`, `10000:e1:00.0`).
+fn sysfs_slot(bus_id: &str) -> Option<String> {
+    let (domain, rest) = bus_id.trim().split_once(':')?;
+    let domain = u32::from_str_radix(domain, 16).ok()?;
+    Some(format!("{domain:04x}:{}", rest.to_lowercase()))
 }
 
 fn text(buf: &[c_char]) -> String {
@@ -228,7 +265,9 @@ impl Session {
         }
         Some(DeviceInfo {
             name: text(&name),
-            slot: text(&pci.bus_id_legacy).to_lowercase(),
+            slot: sysfs_slot(&text(&pci.bus_id))
+                .or_else(|| sysfs_slot(&text(&pci.bus_id_legacy)))
+                .unwrap_or_else(|| text(&pci.bus_id_legacy).to_lowercase()),
             total_bytes: mem.total,
             used_bytes: mem.used,
         })
@@ -347,6 +386,15 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(m[&7], ProcessUtil { sm: 60.0, enc: 5.0, dec: 0.0 });
         assert_eq!(m[&9].busiest(), 5.0);
+    }
+
+    #[test]
+    fn bus_ids_become_sysfs_slots() {
+        assert_eq!(sysfs_slot("00000000:01:00.0").as_deref(), Some("0000:01:00.0"));
+        assert_eq!(sysfs_slot("0000:0A:00.0").as_deref(), Some("0000:0a:00.0"));
+        assert_eq!(sysfs_slot("00010000:E1:00.0").as_deref(), Some("10000:e1:00.0"));
+        assert_eq!(sysfs_slot(""), None);
+        assert_eq!(sysfs_slot("zz:01:00.0"), None);
     }
 
     #[test]

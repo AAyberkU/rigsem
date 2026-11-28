@@ -205,7 +205,9 @@ untested.
   work under load. Failures are ignored (fail open); if the nice value did not stick, rigsem
   prints one warning line. `low_memory_priority` and `reserve_threads` are ignored: macOS has no
   per-process memory priority an unprivileged process may set, and no thread affinity. There are
-  no job objects and no cgroups; the child stays in rigsem's process group.
+  no job objects and no cgroups; the child stays in rigsem's process group. A `SIGCHLD` that
+  rigsem inherited as ignored is reset to the default before the spawn: with it ignored, exited
+  children are reaped automatically and `wait4` could not read the exit code.
 - **Job::sample.** The tree is found by parent PID (`proc_listallpids`, `proc_pidinfo`) from the
   root. Processes seen once stay tracked after they are reparented to launchd, so a daemonized
   grandchild is still measured while it lives. Per member `proc_pid_rusage(RUSAGE_INFO_V2)` gives
@@ -237,28 +239,49 @@ AMD Radeon 780M APU).
 - **Process identity.** `ProcId { pid, start_time }` where `start_time` is field 22 of
   `/proc/<pid>/stat` (clock ticks since boot). `is_alive` is true only when the process exists,
   is not a zombie and its start time matches. When `/proc` hides the process (`hidepid`),
-  `kill(pid, 0)` decides, and only for a start time of 0 ("unknown").
+  `kill(pid, 0)` decides, and only for a start time of 0 ("unknown"). The stat file is read as
+  bytes and decoded lossily: the kernel cuts `comm` to 15 bytes, possibly inside a multi-byte
+  character, and such a process must not drop out of sampling.
 - **Snapshot.**
   - RAM: `MemTotal` and `MemAvailable` from `/proc/meminfo` (the kernel's own estimate of what a
     new program can take without swapping). When rigsem runs inside a cgroup v2 with a limit (a
     container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`), total and available are
-    lowered to the tightest limit on its cgroup path, available being the limit minus
+    lowered to the tightest limit on its cgroup path, the root of the cgroup mount included
+    (inside a container with its own cgroup namespace the path is `/` and the container's limit
+    is in that root; a host's real root has no limit file), available being the limit minus
     `memory.current` minus inactive file cache. Jobs start in that cgroup, so that is their room.
     `ram.total_override_mb` works as on Windows.
   - CPUs: `available_parallelism` (rigsem's affinity mask and cgroup CPU quota).
   - GPU: NVIDIA GPUs through NVML, AMD and Intel through DRM sysfs (`/sys/class/drm/card*`).
-    `adapter_id` is `pci-<slot>`. The default is the adapter with the most dedicated memory;
-    `vram.adapter` picks by name.
+    `adapter_id` is `pci-<slot>`. The default is a discrete adapter before an integrated one,
+    then the one with the most dedicated memory; `vram.adapter` picks by name.
     - NVIDIA: `libnvidia-ml.so.1` is loaded at run time with `dlopen` (no build dependency; when
       it is missing there is simply no NVIDIA entry). Name, total and used memory from
-      `nvmlDeviceGetMemoryInfo`.
-    - AMD (amdgpu): `mem_info_vram_total` and `mem_info_vram_used` in sysfs. An APU is told apart
-      with the `AMDGPU_INFO_DEV_INFO` ioctl on the render node (`AMDGPU_IDS_FLAGS_FUSION`), else
-      by less than 512 MB of VRAM. An APU counts as integrated, so VRAM requests are charged to RAM.
+      `nvmlDeviceGetMemoryInfo`; NVML's `busId`, normalised to the sysfs form, gives the slot.
+    - NVML sessions: `nvmlInit` opens every NVIDIA device file (about 15 ms) and NVML keeps them
+      open until `nvmlShutdown`, which keeps a GPU from runtime-suspending. When a GPU uses
+      runtime power management (its `power/control` is `auto`, the laptop default), every query
+      is its own short session, so the GPU can suspend between them. When every NVIDIA GPU has
+      it off (`on`), one session stays open for the life of the process, so a waiting job's
+      queue poll (every 1 s) and a running job's GPU sample (every 2 s) cost a query instead of
+      an init and a shutdown.
+    - AMD (amdgpu): `mem_info_vram_total` and `mem_info_vram_used` in sysfs. The name is the
+      board's `product_name` in sysfs when the driver fills it, else the entry for device and
+      revision in libdrm's `/usr/share/libdrm/amdgpu.ids`, else `AMD GPU 1002:<device>`. An APU
+      is told apart with the `AMDGPU_INFO_DEV_INFO` ioctl on the render node, opened read-only
+      (`AMDGPU_IDS_FLAGS_FUSION`), else by less than 512 MB of VRAM. An APU counts as integrated,
+      so VRAM requests are charged to RAM.
     - Intel integrated GPUs (i915, xe at `00:02.0`) are listed as integrated with no dedicated
       memory. Discrete Intel GPUs are not listed yet.
     - A laptop dGPU that is runtime-suspended (`power/runtime_status` is `suspended`) is not
-      queried: nothing uses it, its use reads 0 and it is not woken up.
+      queried: nothing uses it, its use reads 0. rigsem does not call NVML while the NVIDIA GPU
+      is runtime-suspended: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
+      `0x10de`, class `0x03xxxx`) is suspended, the adapter is listed from sysfs as
+      `NVIDIA GPU 10DE:<device>` with its memory unknown. It stays the default; until a snapshot
+      finds it awake and reads its name and memory through NVML, it is left out of the snapshot,
+      so VRAM requests count as RAM (unless `vram.total_override_mb` is set). The state is checked
+      just before each NVML use; a GPU that suspends right after that check can still be woken
+      once. Not yet verified on real hardware.
 - **Game detection.** A running process whose `comm` (or, for names cut to 15 bytes, the file
   name of argv[0], also a Windows path under Wine or Proton) matches `gpu.game_processes`,
   case-insensitive, `.exe` ignored. Else, with `gpu.game_gpu_threshold_percent > 0`, the busiest
@@ -271,9 +294,12 @@ AMD Radeon 780M APU).
   best-effort level 7 (`ioprio_set`; the idle class could starve, and a rigsem already in the idle
   class keeps it), and with `cpu.reserve_threads` the highest-numbered allowed CPUs are left out
   of the child's affinity (`sched_setaffinity`; programs may widen it again). All are inherited by
-  the tree. Failures are ignored (fail open); if the nice value did not stick, rigsem prints one
-  warning line. `low_memory_priority` is ignored: the only per-process knob Linux offers an
-  unprivileged process is `oom_score_adj`, which picks who gets killed, so it stays untouched.
+  the tree. The I/O level only has an effect with the BFQ I/O scheduler; with none, mq-deadline or
+  kyber (NVMe disks default to none) the job's disk I/O is not lowered. A `SIGCHLD` that rigsem
+  inherited as ignored is reset to the default before the spawn, as on macOS. Failures are
+  ignored (fail open); if the nice value did not stick, rigsem prints one warning line.
+  `low_memory_priority` is ignored: the only per-process knob Linux offers an unprivileged
+  process is `oom_score_adj`, which picks who gets killed, so it stays untouched.
   The child stays in rigsem's process group. The scheduler weighs nice only against processes in
   the same CPU group: with the cpu cgroup controller on (systemd's default) that is the cgroup the
   agent runs in, with autogroup and no controller it is the session. `doctor` says which.
@@ -297,8 +323,10 @@ AMD Radeon 780M APU).
 - **ignore_ctrl_c.** As on macOS: `SIGINT` ignored in rigsem, reset to the default in the child
   unless rigsem itself started with it ignored.
 - **doctor.** Checks: kernel and distribution, CPUs, RAM (and the cgroup limit when there is one),
-  every GPU entry, NVML (driver version and whether per-process memory is readable), how a job's
-  GPU load is measured, process measurement, the priority settings.
+  every GPU entry, NVML (driver version and whether per-process memory is readable; not queried
+  while the NVIDIA GPU is runtime-suspended), how a job's GPU load is measured, process
+  measurement, the priority settings and the I/O scheduler of the disk holding the current
+  directory (the I/O priority needs BFQ; when the disk cannot be told, a note says so).
 
 ## Ledger
 

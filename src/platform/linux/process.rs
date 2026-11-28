@@ -73,7 +73,13 @@ pub(super) fn parse_stat(text: &str) -> Option<ProcessEntry> {
 
 /// The process with this PID, or None when it does not exist (or is hidden from us).
 pub(super) fn entry(pid: u32) -> Option<ProcessEntry> {
-    parse_stat(&read(format!("/proc/{pid}/stat"))?)
+    parse_stat_bytes(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// `/proc/<pid>/stat` as raw bytes. The kernel cuts `comm` to 15 bytes, possibly inside a
+/// multi-byte UTF-8 character, so the text is decoded lossily instead of being rejected.
+pub(super) fn parse_stat_bytes(bytes: &[u8]) -> Option<ProcessEntry> {
+    parse_stat(&String::from_utf8_lossy(bytes))
 }
 
 /// Every process in /proc, zombies included. Processes that vanish while listing are skipped.
@@ -171,6 +177,18 @@ mod tests {
         assert!(parse_stat(&zombie).unwrap().zombie);
         assert_eq!(parse_stat("garbage"), None);
         assert_eq!(parse_stat("12 (x) S 1"), None);
+    }
+
+    #[test]
+    fn stat_with_a_name_cut_inside_a_character_is_parsed() {
+        // "abcdefghijklmnö" is 16 bytes; the kernel keeps 15, the first byte of "ö" (0xC3).
+        let mut line = b"4242 (abcdefghijklmn".to_vec();
+        line.push(0xC3);
+        line.extend_from_slice(b") S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 30 20 20 0 1 0 98765 1000 10 1844\n");
+        assert!(std::str::from_utf8(&line).is_err());
+        let e = parse_stat_bytes(&line).unwrap();
+        assert_eq!((e.pid, e.ppid, e.start_time), (4242, 1, 98765));
+        assert_eq!(e.name, "abcdefghijklmn\u{FFFD}");
     }
 
     #[test]

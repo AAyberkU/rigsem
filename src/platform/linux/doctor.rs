@@ -18,8 +18,12 @@ pub fn doctor() -> Vec<Check> {
     for a in &adapters {
         let kind = if a.info.integrated { "integrated" } else { "discrete" };
         let mark = if selected.as_deref() == Some(a.slot.as_str()) { ", default" } else { "" };
-        let detail =
-            format!("{}: {} dedicated, {kind}{mark} ({})", a.info.name, gb(a.info.dedicated_total_mb), a.info.adapter_id);
+        let memory = if a.vendor == Vendor::Nvidia && a.info.dedicated_total_mb == 0 {
+            "memory unknown while it sleeps".to_string()
+        } else {
+            format!("{} dedicated", gb(a.info.dedicated_total_mb))
+        };
+        let detail = format!("{}: {memory}, {kind}{mark} ({})", a.info.name, a.info.adapter_id);
         checks.push(check("gpu", Ok(detail)));
     }
     if let Some(c) = nvml_check(&adapters) {
@@ -64,12 +68,19 @@ fn ram_check() -> Check {
 }
 
 /// NVIDIA cards need NVML. Reported when NVML loads or when the PCI bus shows an NVIDIA GPU.
+/// Not queried while every NVIDIA GPU is runtime-suspended: that would wake it.
 fn nvml_check(adapters: &[gpu::Adapter]) -> Option<Check> {
-    let nvidia_on_pci = gpu::drm_cards().iter().any(|c| c.driver == "nvidia") || pci_has_nvidia_display();
+    let nvidia_on_pci = gpu::drm_cards().iter().any(|c| c.driver == "nvidia") || !gpu::nvidia_pci_slots().is_empty();
     if !nvml::available() {
         return nvidia_on_pci.then(|| {
             check("nvml", Err(anyhow::anyhow!("NVIDIA GPU present but libnvidia-ml.so.1 not loadable; its VRAM is unknown")))
         });
+    }
+    if gpu::nvidia_asleep() {
+        return Some(check(
+            "nvml",
+            Ok("not queried: the NVIDIA GPU is runtime-suspended and rigsem does not wake it".into()),
+        ));
     }
     let Some(s) = nvml::session() else {
         return nvidia_on_pci.then(|| check("nvml", Err(anyhow::anyhow!("NVML loaded but nvmlInit failed"))));
@@ -82,15 +93,6 @@ fn nvml_check(adapters: &[gpu::Adapter]) -> Option<Check> {
         format!("per-process memory readable ({} processes)", m.len())
     });
     Some(check("nvml", Ok(format!("driver {driver}, {procs}"))))
-}
-
-fn pci_has_nvidia_display() -> bool {
-    let Ok(dir) = std::fs::read_dir("/sys/bus/pci/devices") else { return false };
-    dir.filter_map(Result::ok).any(|e| {
-        let vendor = read(e.path().join("vendor")).unwrap_or_default();
-        let class = read(e.path().join("class")).unwrap_or_default();
-        vendor.trim() == "0x10de" && class.trim().starts_with("0x03")
-    })
 }
 
 /// How a job's GPU memory and busy % are measured on the default adapter (informational).
@@ -132,10 +134,58 @@ fn priority_check() -> Check {
     check(
         "priority",
         Ok(format!(
-            "jobs run at nice +{BACKGROUND_NICE} (or rigsem's own, if higher) and best-effort I/O level 7 (rigsem itself: nice {}){note}",
-            own_nice()
+            "jobs run at nice +{BACKGROUND_NICE} (or rigsem's own, if higher) and best-effort I/O level 7 (rigsem itself: nice {}){note}{}",
+            own_nice(),
+            io_scheduler_note()
         )),
     )
+}
+
+/// A best-effort I/O level only has an effect with the bfq scheduler; with none, mq-deadline or
+/// kyber (the NVMe defaults) the job's disk I/O is not lowered. Names the scheduler of the disk
+/// holding the current directory when sysfs tells.
+fn io_scheduler_note() -> String {
+    match std::env::current_dir().ok().and_then(|d| io_scheduler(&d)) {
+        Some((disk, s)) if s == "bfq" => format!("; {disk} uses bfq, so the I/O priority applies"),
+        Some((disk, s)) => format!("; {disk} uses the {s} I/O scheduler, so the I/O priority has no effect (it needs bfq)"),
+        None => "; the I/O priority only has an effect with the bfq I/O scheduler".into(),
+    }
+}
+
+/// The disk holding `dir` and its active I/O scheduler. None for a file system without a block
+/// device of its own (btrfs subvolumes, overlayfs, tmpfs) and for mapped devices (dm, md), whose
+/// I/O is scheduled on the disks below them.
+fn io_scheduler(dir: &std::path::Path) -> Option<(String, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let (major, minor) = dev_major_minor(std::fs::metadata(dir).ok()?.dev());
+    let sys = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    // A partition has no queue of its own; its disk is the parent directory.
+    [sys.as_path(), sys.parent()?].into_iter().find_map(|d| {
+        let line = read(d.join("queue/scheduler"))?;
+        if std::fs::read_dir(d.join("slaves")).is_ok_and(|mut e| e.next().is_some()) {
+            return None;
+        }
+        Some((d.file_name()?.to_string_lossy().into_owned(), active_scheduler(&line)?))
+    })
+}
+
+/// `none [mq-deadline] kyber bfq` gives `mq-deadline`; a single entry without brackets is the one.
+fn active_scheduler(line: &str) -> Option<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let active = words.iter().find_map(|w| w.strip_prefix('[')?.strip_suffix(']'));
+    active
+        .or(match words[..] {
+            [only] => Some(only),
+            _ => None,
+        })
+        .map(str::to_string)
+}
+
+/// Major and minor number of a `dev_t`, as glibc's `major()` and `minor()` split it.
+fn dev_major_minor(dev: u64) -> (u64, u64) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+    (major, minor)
 }
 
 /// Is the cpu controller enabled for some ancestor of `path` (then the scheduler groups tasks by
@@ -153,6 +203,19 @@ fn cpu_controller_on_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn io_schedulers_are_read() {
+        assert_eq!(active_scheduler("none [mq-deadline] kyber bfq\n").as_deref(), Some("mq-deadline"));
+        assert_eq!(active_scheduler("[bfq] none").as_deref(), Some("bfq"));
+        assert_eq!(active_scheduler("none\n").as_deref(), Some("none"));
+        assert_eq!(active_scheduler(""), None);
+        // makedev(259, 2) and makedev(8, 300) in glibc's encoding.
+        assert_eq!(dev_major_minor(0x1_0302), (259, 2));
+        assert_eq!(dev_major_minor(0x10_082c), (8, 300));
+    }
+
     #[test]
     fn doctor_reports() {
         let checks = super::doctor();

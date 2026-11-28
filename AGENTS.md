@@ -46,7 +46,7 @@ and database stay untouched. Run heavy cargo commands through `rigsem run` when 
 - **Never hold a write transaction while sleeping.**
 - **Keep output short.** One fact per line, prefix `rigsem:`, stderr for rigsem's own messages.
   Do not add chatty output. Every read command keeps its `--json` form.
-- **The non-Windows build must compile.** Gate Windows-only tests with `#[cfg(windows)]` macOS-only tests with `#[cfg(target_os = "macos")]` and Linux-only tests with `#[cfg(target_os = "linux")]`.
+- **The non-Windows build must compile.** Gate Windows-only tests with `#[cfg(windows)]`, macOS-only tests with `#[cfg(target_os = "macos")]` and Linux-only tests with `#[cfg(target_os = "linux")]`.
 - **Config keys:** adding one means updating `src/config.rs`, `docs/CONFIG.md` and the default
   TOML test. Unknown keys stay an error.
 

@@ -57,7 +57,14 @@ impl Probe {
             Some(cap) => (cap, available.min(cap)),
             None => (total, available),
         };
-        let gpu = self.gpu.as_ref().map(|a| {
+        if let Some(a) = self.gpu.as_mut() {
+            gpu::fill_in(a);
+        }
+        // An NVIDIA GPU that slept when it was listed has no known memory size until it wakes;
+        // until then it is left out, so VRAM requests count as RAM (unless `vram.total_override_mb`).
+        let known =
+            |a: &&Adapter| a.info.integrated || a.info.dedicated_total_mb > 0 || self.vram_total_override_mb.is_some();
+        let gpu = self.gpu.as_ref().filter(known).map(|a| {
             let mut info = a.info.clone();
             if let Some(total) = self.vram_total_override_mb {
                 info.dedicated_total_mb = total;
@@ -152,10 +159,16 @@ pub(super) struct CgroupLimit {
 /// `memory.high`. None without cgroup v2 or without any limit.
 pub(super) fn cgroup_limit() -> Option<CgroupLimit> {
     let path = read("/proc/self/cgroup")?.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string))?;
-    let root = Path::new("/sys/fs/cgroup");
+    limit_on_path(Path::new("/sys/fs/cgroup"), &path)
+}
+
+/// The tightest limit from `root/<path>` up to `root` itself. The root counts too: inside a
+/// container with its own cgroup namespace the path is `/` and the container's limit sits in the
+/// root of its cgroup mount. On a host the real root has no `memory.max`, so it adds nothing.
+fn limit_on_path(root: &Path, path: &str) -> Option<CgroupLimit> {
     let mut dir: PathBuf = root.join(path.trim().trim_start_matches('/'));
     let mut best: Option<CgroupLimit> = None;
-    while dir.starts_with(root) && dir != root {
+    while dir.starts_with(root) {
         if let Some(limit) = limit_at(&dir) {
             best = Some(match best {
                 None => limit,
@@ -165,7 +178,7 @@ pub(super) fn cgroup_limit() -> Option<CgroupLimit> {
                 },
             });
         }
-        if !dir.pop() {
+        if dir == root || !dir.pop() {
             break;
         }
     }
@@ -224,6 +237,26 @@ mod tests {
         std::fs::write(dir.join("memory.max"), "max\n").unwrap();
         assert_eq!(limit_at(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgroup_walk_includes_the_root() {
+        let root = std::env::temp_dir().join(format!("rigsem-cgtree-{}", std::process::id()));
+        let leaf = root.join("user.slice").join("app.scope");
+        std::fs::create_dir_all(&leaf).unwrap();
+        // A container with its own cgroup namespace: /proc/self/cgroup is "0::/", the limit is in the root.
+        std::fs::write(root.join("memory.max"), "8589934592\n").unwrap();
+        std::fs::write(root.join("memory.current"), "1073741824\n").unwrap();
+        assert_eq!(limit_on_path(&root, "/"), Some(CgroupLimit { limit_bytes: 8 << 30, available_bytes: 7 << 30 }));
+        // Deeper in the tree the tightest limit on the way up wins, the root included.
+        std::fs::write(leaf.join("memory.high"), "2147483648\n").unwrap();
+        assert_eq!(limit_on_path(&root, "/user.slice/app.scope\n").map(|l| l.limit_bytes), Some(2 << 30));
+        std::fs::write(leaf.join("memory.high"), "max\n").unwrap();
+        assert_eq!(limit_on_path(&root, "/user.slice/app.scope").map(|l| l.limit_bytes), Some(8 << 30));
+        // No limit anywhere (a host's real root has no memory.max).
+        std::fs::remove_file(root.join("memory.max")).unwrap();
+        assert_eq!(limit_on_path(&root, "/user.slice/app.scope"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

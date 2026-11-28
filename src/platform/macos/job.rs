@@ -75,6 +75,7 @@ impl Job {
                 Ok(())
             });
         }
+        reset_ignored_sigchld();
         let child = cmd.spawn().with_context(|| format!("cannot start {}", program.display()))?;
         // Dropping the handle neither waits nor kills; the exit status is read with `wait4`.
         let pid = child.id();
@@ -219,6 +220,20 @@ impl Job {
             gpu_util_percent,
             ..JobSample::default()
         })
+    }
+}
+
+/// With `SIGCHLD` ignored (inherited from whoever started rigsem) exited children are reaped
+/// automatically and `wait4` fails with ECHILD, losing the exit code. Put back the default
+/// (which the child then inherits, as the job's own waits need it); a handler is left alone.
+fn reset_ignored_sigchld() {
+    // SAFETY: a null new action only reads the current one into `old`, a valid out-value;
+    // installing SIG_DFL touches no Rust state.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN {
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        }
     }
 }
 

@@ -93,6 +93,7 @@ impl Job {
                 Ok(())
             });
         }
+        reset_ignored_sigchld();
         let child = cmd.spawn().with_context(|| format!("cannot start {}", program.display()))?;
         // Dropping the handle neither waits nor kills; the exit status is read with `wait4`.
         let pid = child.id();
@@ -243,6 +244,20 @@ impl Job {
     }
 }
 
+/// With `SIGCHLD` ignored (inherited from whoever started rigsem) the kernel reaps exited
+/// children itself and `wait4` fails with ECHILD, losing the exit code. Put back the default
+/// (which the child then inherits, as the job's own waits need it); a handler is left alone.
+fn reset_ignored_sigchld() {
+    // SAFETY: a null new action only reads the current one into `old`, a valid out-value;
+    // installing SIG_DFL touches no Rust state.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN {
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        }
+    }
+}
+
 /// rigsem's own nice value.
 pub(super) fn own_nice() -> libc::c_int {
     nice_of(0).unwrap_or(0)
@@ -289,7 +304,7 @@ fn reserved_affinity(reserve: u32) -> Option<libc::cpu_set_t> {
     // SAFETY (CPU_ISSET / CPU_CLR): indices are below the set's capacity.
     let cpus: Vec<usize> = (0..max).filter(|&c| unsafe { libc::CPU_ISSET(c, &set) }).collect();
     let keep = cpus.len().saturating_sub(reserve as usize).max(1);
-    for &c in &cpus[keep..] {
+    for &c in cpus.get(keep..).unwrap_or(&[]) {
         unsafe { libc::CPU_CLR(c, &mut set) };
     }
     Some(set)
@@ -396,7 +411,12 @@ mod tests {
 
     #[test]
     fn reserve_threads_leaves_the_highest_cpus_out() {
-        let total = std::thread::available_parallelism().unwrap().get();
+        // The affinity mask, not available_parallelism: in a container with a CPU quota that is smaller.
+        let max = 8 * size_of::<libc::cpu_set_t>();
+        // SAFETY: an all-zero cpu_set_t is an empty set and `own` is a valid buffer of the size passed.
+        let mut own: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut own) }, 0);
+        let total = (0..max).filter(|&c| unsafe { libc::CPU_ISSET(c, &own) }).count();
         let opts = LaunchOptions { reserve_threads: 1, ..LaunchOptions::default() };
         let mut job = sh_with("sleep 1", &opts);
         let status = std::fs::read_to_string(format!("/proc/{}/status", job.root().pid)).unwrap();
@@ -406,7 +426,6 @@ mod tests {
         assert_eq!(wait_exit(&mut job), 0);
         // Asking for more than there is still leaves one CPU.
         let set = reserved_affinity(10_000).unwrap();
-        let max = 8 * size_of::<libc::cpu_set_t>();
         assert_eq!((0..max).filter(|&c| unsafe { libc::CPU_ISSET(c, &set) }).count(), 1);
     }
 

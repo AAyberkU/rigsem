@@ -166,6 +166,23 @@ fn signal_death_exits_128_plus_signal() {
     assert_eq!(out.status.code(), Some(143), "{}", text(&out.stderr));
 }
 
+/// A rigsem started with SIGCHLD ignored (an ignored signal survives exec) still gets the job's
+/// exit code: otherwise the kernel reaps the job itself and `wait4` fails.
+#[test]
+fn ignored_sigchld_keeps_the_exit_code() {
+    let home = Home::new("sigchld", "");
+    let mut c = home.cmd(&["run", "--", "sh", "-c", "exit 5"]);
+    // SAFETY: signal is async-signal-safe and runs between fork and exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let out = c.stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+}
+
 #[test]
 fn second_job_queues_until_the_first_finishes() {
     // A 2 GiB machine and 1 GiB per job: the second job has to wait.

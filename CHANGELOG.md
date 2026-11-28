@@ -10,13 +10,22 @@ may change between minor versions; every such change is listed here.
 ### Added
 
 - Linux support by @KkelebekK in #6 (x64, tested on CachyOS with NVIDIA and an AMD APU): RAM from `MemAvailable`, capped
-  by rigsem's cgroup v2 memory limit; process-tree sampling from `/proc` by PID plus start time, with
-  PSS memory; nice +10, best-effort I/O level 7 and `cpu.reserve_threads` through the child's affinity;
-  Ctrl+C passthrough; NVIDIA VRAM and GPU % per process through NVML (loaded at run time, no build
-  dependency); AMD and Intel through DRM sysfs and fdinfo; a runtime-suspended laptop dGPU is not
-  woken; game detection by name (Wine and Proton `.exe` names too) or per-process GPU use; the Claude
-  Code hook. `low_memory_priority` has no Linux equivalent and is ignored. CI runs fmt, clippy and
-  tests on `ubuntu-latest`.
+  by rigsem's cgroup v2 memory limit (also inside a container with its own cgroup namespace);
+  process-tree sampling from `/proc` by PID plus start time, with PSS memory; nice +10, best-effort
+  I/O level 7 (only effective with the BFQ I/O scheduler; `rigsem doctor` names the scheduler) and
+  `cpu.reserve_threads` through the child's affinity; Ctrl+C passthrough; NVIDIA VRAM and GPU % per
+  process through NVML (loaded at run time, no build dependency; one session is kept open when the
+  GPU has runtime power management off); AMD (named from sysfs or libdrm's `amdgpu.ids`) and Intel
+  through DRM sysfs and fdinfo; rigsem does not call NVML while the NVIDIA GPU is runtime-suspended,
+  so it does not wake a sleeping laptop dGPU (its VRAM is unknown meanwhile; not yet verified on
+  real hardware); game detection by name (Wine and Proton `.exe` names too) or per-process GPU use;
+  the Claude Code hook. `low_memory_priority` has no Linux equivalent and is ignored. CI runs fmt,
+  clippy and tests on `ubuntu-latest`.
+
+### Fixed
+
+- macOS: a job's exit code is kept when rigsem was started with `SIGCHLD` ignored (the ignored
+  signal is reset to the default before the job starts).
 
 ## [0.2.1] - 2026-11-29
 

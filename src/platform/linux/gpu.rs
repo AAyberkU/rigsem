@@ -10,7 +10,10 @@
 //!   memory; their busy time comes from DRM fdinfo where the driver reports it in ns.
 //!
 //! A laptop's discrete GPU that is runtime-suspended (`power/runtime_status`) is not queried
-//! while it sleeps: nothing can be using it, so its use reads as 0 and it is not woken up.
+//! while it sleeps: nothing can be using it, so its use reads as 0 and it is not woken up. While
+//! every NVIDIA GPU is runtime-suspended rigsem does not call NVML at all (`nvmlInit` opens the
+//! device files, which would wake the GPU): the adapter is listed from sysfs, with its memory size
+//! unknown until it is awake.
 
 use super::{mib, nvml, read};
 use crate::types::GpuInfo;
@@ -51,7 +54,19 @@ fn adapter_id(slot: &str) -> String {
 /// Every GPU rigsem can measure: NVIDIA GPUs through NVML, then AMD and Intel DRM devices.
 pub(super) fn adapters() -> Vec<Adapter> {
     let mut out: Vec<Adapter> = Vec::new();
-    if let Some(s) = nvml::session() {
+    if nvml::available() && nvidia_asleep() {
+        // NVML would wake the GPU. sysfs gives the slot and PCI id; name and memory come once it is awake.
+        for slot in nvidia_pci_slots() {
+            let device = read(format!("/sys/bus/pci/devices/{slot}/device")).unwrap_or_default();
+            let info = GpuInfo {
+                name: format!("NVIDIA GPU 10DE:{}", device.trim().trim_start_matches("0x").to_uppercase()),
+                adapter_id: adapter_id(&slot),
+                dedicated_total_mb: 0,
+                integrated: false,
+            };
+            out.push(Adapter { info, slot, vendor: Vendor::Nvidia });
+        }
+    } else if let Some(s) = nvml::session() {
         for d in s.devices() {
             let info = GpuInfo {
                 name: d.name,
@@ -70,7 +85,7 @@ pub(super) fn adapters() -> Vec<Adapter> {
             "amdgpu" => {
                 let total_mb = read_u64(&card.device.join("mem_info_vram_total")).map_or(0, mib);
                 let integrated = amd_is_apu(&card).unwrap_or(total_mb < INTEGRATED_BELOW_MB);
-                let name = format!("AMD GPU {}", card.pci_id);
+                let name = amd_name(&card);
                 Adapter {
                     info: GpuInfo { name, adapter_id: adapter_id(&card.slot), dedicated_total_mb: total_mb, integrated },
                     slot: card.slot,
@@ -95,8 +110,9 @@ pub(super) fn adapters() -> Vec<Adapter> {
     out
 }
 
-/// The adapter whose name contains `wanted` (case-insensitive), else the one with the most
-/// dedicated memory.
+/// The adapter whose name contains `wanted` (case-insensitive), else a discrete one before an
+/// integrated one, then the one with the most dedicated memory. Discrete first keeps the choice
+/// the same while a sleeping NVIDIA GPU's memory size is unknown (listed as 0).
 pub(super) fn select(adapters: Vec<Adapter>, wanted: Option<&str>) -> Option<Adapter> {
     let wanted = wanted.map(str::trim).filter(|w| !w.is_empty()).map(str::to_lowercase);
     if let Some(w) = &wanted
@@ -104,7 +120,19 @@ pub(super) fn select(adapters: Vec<Adapter>, wanted: Option<&str>) -> Option<Ada
     {
         return Some(hit.clone());
     }
-    adapters.into_iter().max_by_key(|a| a.info.dedicated_total_mb)
+    adapters.into_iter().max_by_key(|a| (!a.info.integrated, a.info.dedicated_total_mb))
+}
+
+/// An NVIDIA adapter listed while it slept has no name or memory size yet. Once it is awake,
+/// NVML fills them in; while it still sleeps this is one sysfs read.
+pub(super) fn fill_in(a: &mut Adapter) {
+    if a.vendor != Vendor::Nvidia || a.info.dedicated_total_mb > 0 || suspended(&a.slot) {
+        return;
+    }
+    if let Some(d) = nvml::session().and_then(|s| s.device_info(&a.slot)) {
+        a.info.name = d.name;
+        a.info.dedicated_total_mb = mib(d.total_bytes);
+    }
 }
 
 // The adapter chosen by the first `Probe` of this process, so a later `Job` measures the same
@@ -161,6 +189,62 @@ pub(super) fn suspended(slot: &str) -> bool {
     read(format!("/sys/bus/pci/devices/{slot}/power/runtime_status")).is_some_and(|s| s.trim() == "suspended")
 }
 
+/// PCI slots of the NVIDIA display controllers (vendor 0x10de, class 0x03xxxx) in sysfs.
+pub(super) fn nvidia_pci_slots() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/sys/bus/pci/devices") else { return Vec::new() };
+    let mut slots: Vec<String> = dir
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let field = |name: &str| read(e.path().join(name)).unwrap_or_default();
+            field("vendor").trim() == "0x10de" && field("class").trim().starts_with("0x03")
+        })
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|s| s.to_lowercase())
+        .collect();
+    slots.sort();
+    slots
+}
+
+/// Is every NVIDIA GPU runtime-suspended (and is there one)? Then NVML is left alone.
+pub(super) fn nvidia_asleep() -> bool {
+    let slots = nvidia_pci_slots();
+    !slots.is_empty() && slots.iter().all(|s| suspended(s))
+}
+
+/// Is runtime power management off for every NVIDIA GPU (`power/control` is not `auto`)? Such a
+/// GPU never suspends, so an NVML session may stay open.
+pub(super) fn nvidia_always_on() -> bool {
+    let slots = nvidia_pci_slots();
+    !slots.is_empty()
+        && slots.iter().all(|s| read(format!("/sys/bus/pci/devices/{s}/power/control")).is_some_and(|c| c.trim() != "auto"))
+}
+
+/// A readable name for an amdgpu device: the board's `product_name` in sysfs when the driver
+/// fills it, else libdrm's `amdgpu.ids` table (device and revision), else `AMD GPU 1002:15BF`.
+fn amd_name(card: &DrmCard) -> String {
+    read(card.device.join("product_name"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let device = card.pci_id.split_once(':')?.1;
+            let revision = read(card.device.join("revision"))?;
+            amdgpu_ids_name(&read("/usr/share/libdrm/amdgpu.ids")?, device, revision.trim().trim_start_matches("0x"))
+        })
+        .unwrap_or_else(|| format!("AMD GPU {}", card.pci_id))
+}
+
+/// The name for `device` and `revision` (hex) in the text of libdrm's `amdgpu.ids`, whose lines
+/// read `15BF,\tC1,\tAMD Radeon 780M` (plus `#` comments and a version line).
+fn amdgpu_ids_name(ids: &str, device: &str, revision: &str) -> Option<String> {
+    let hex = |s: &str| u32::from_str_radix(s.trim(), 16).ok();
+    let (device, revision) = (hex(device)?, hex(revision)?);
+    ids.lines().find_map(|line| {
+        let mut f = line.splitn(3, ',');
+        let (d, r, name) = (hex(f.next()?)?, hex(f.next()?)?, f.next()?.trim());
+        (d == device && r == revision && !name.is_empty()).then(|| name.to_string())
+    })
+}
+
 /// Does the amdgpu device share system memory (an APU)? Asks the driver through the render node
 /// with `AMDGPU_INFO_DEV_INFO`. A runtime-suspended device is a discrete GPU (and opening it
 /// would wake it). None when the question cannot be asked.
@@ -169,8 +253,10 @@ fn amd_is_apu(card: &DrmCard) -> Option<bool> {
         return Some(false);
     }
     let node = render_node(&card.device)?;
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(node).ok()?;
-    amdgpu_ids_flags(&file).map(|flags| flags & AMDGPU_IDS_FLAGS_FUSION != 0)
+    // The query needs no write access; read-write is only tried if a read-only open is refused.
+    let open = |write: bool| std::fs::OpenOptions::new().read(true).write(write).open(&node).ok();
+    let flags = open(false).and_then(|f| amdgpu_ids_flags(&f)).or_else(|| amdgpu_ids_flags(&open(true)?))?;
+    Some(flags & AMDGPU_IDS_FLAGS_FUSION != 0)
 }
 
 /// `/dev/dri/renderD<n>` of a PCI device.
@@ -500,6 +586,22 @@ mod tests {
         assert_eq!(select(list.clone(), Some(" amd ")).unwrap().info.dedicated_total_mb, 512);
         assert_eq!(select(list.clone(), Some("matrox")).unwrap().info.dedicated_total_mb, 8188);
         assert_eq!(select(Vec::new(), None), None);
+        // A discrete GPU whose memory is unknown (a sleeping NVIDIA GPU) still beats an integrated one.
+        let mut asleep = adapter("NVIDIA GPU 10DE:2860", 0);
+        (asleep.vendor, asleep.info.integrated) = (Vendor::Nvidia, false);
+        let list = vec![adapter("AMD GPU 1002:15BF", 256), asleep];
+        assert_eq!(select(list, None).unwrap().vendor, Vendor::Nvidia);
+    }
+
+    #[test]
+    fn amdgpu_ids_lookup() {
+        let ids = "# List of AMDGPU IDs\n1.0.0\n15BF,\tC1,\tAMD Radeon 780M\n15BF,\tC2,\tAMD Radeon 760M\n\
+            744C,\tC8,\tAMD Radeon RX 7900 XTX\n";
+        assert_eq!(amdgpu_ids_name(ids, "15BF", "c1").as_deref(), Some("AMD Radeon 780M"));
+        assert_eq!(amdgpu_ids_name(ids, "15bf", "C2").as_deref(), Some("AMD Radeon 760M"));
+        assert_eq!(amdgpu_ids_name(ids, "744C", "c8").as_deref(), Some("AMD Radeon RX 7900 XTX"));
+        assert_eq!(amdgpu_ids_name(ids, "15BF", "c9"), None);
+        assert_eq!(amdgpu_ids_name(ids, "x", "c1"), None);
     }
 
     /// The real adapters of this machine, whatever they are, are consistent.
@@ -507,7 +609,9 @@ mod tests {
     fn listed_adapters_are_sane() {
         for a in adapters() {
             assert!(a.info.adapter_id == adapter_id(&a.slot), "{a:?}");
-            assert!(a.vendor == Vendor::Intel || a.info.dedicated_total_mb > 0, "{a:?}");
+            // A sleeping NVIDIA GPU is listed from sysfs, without its memory size.
+            let asleep = a.vendor == Vendor::Nvidia && a.info.name.starts_with("NVIDIA GPU 10DE:");
+            assert!(a.vendor == Vendor::Intel || asleep || a.info.dedicated_total_mb > 0, "{a:?}");
             assert!(!a.info.integrated || a.vendor != Vendor::Nvidia, "{a:?}");
         }
     }
