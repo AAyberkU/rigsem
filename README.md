@@ -97,8 +97,18 @@ It downloads the latest release, checks its SHA-256, puts `rigsem.exe` in
 `%LOCALAPPDATA%\Programs\rigsem` and adds that folder to your user `PATH`. Open a new terminal,
 then run `rigsem doctor`.
 
-**From crates.io** (Windows and macOS; on macOS this is the install method, there is no
-release binary yet):
+**macOS: release binary (recommended).** In Terminal, no sudo needed:
+
+```
+curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | sh
+```
+
+It downloads the latest release, checks its SHA-256, and puts `rigsem` in `~/.local/bin`. If that
+folder is not on your `PATH`, it prints the line to add to your shell startup file; it never edits
+one. The release is built for Apple Silicon (`aarch64-apple-darwin`); an Intel build is published
+too, untested. Then run `rigsem doctor`.
+
+**From crates.io** (Windows and macOS):
 
 ```
 cargo install rigsem
