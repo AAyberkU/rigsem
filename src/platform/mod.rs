@@ -1,0 +1,99 @@
+//! Operating-system layer. The rest of rigsem talks to the machine only through this module.
+//!
+//! Windows is implemented in `windows/`. Other systems get `unsupported.rs`, which compiles
+//! everywhere and returns a clear "not supported yet" error, so a Linux port only has to add
+//! one sibling module with the same public items.
+
+use crate::types::{GpuInfo, JobSample, ProcId, SystemSnapshot};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use self::windows::*;
+
+#[cfg(not(windows))]
+mod unsupported;
+#[cfg(not(windows))]
+pub use self::unsupported::*;
+
+/// How a job is started. Every field is soft: nothing here can kill or stop a job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchOptions {
+    /// Below Normal CPU priority for the whole process tree (job-object priority limit).
+    pub below_normal: bool,
+    /// Low memory (page) priority, so Windows trims the job's pages before the user's apps.
+    pub low_memory_priority: bool,
+    /// Very low I/O priority.
+    pub low_io_priority: bool,
+    /// Keep this many highest-numbered logical threads out of the job's affinity (0 = none).
+    pub reserve_threads: u32,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self { below_normal: true, low_memory_priority: true, low_io_priority: true, reserve_threads: 0 }
+    }
+}
+
+/// One line of `rigsem doctor`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+// Each platform module must provide exactly these items (checked by the compiler through use):
+//
+// pub struct Probe;                         // holds open counters between calls; cheap to reuse
+// impl Probe {
+//     pub fn new(cfg: &crate::config::Config) -> anyhow::Result<Probe>;
+//     pub fn snapshot(&mut self) -> anyhow::Result<SystemSnapshot>;
+//     /// Name of a running game, or None. `exclude` = PIDs of rigsem jobs (never a game).
+//     pub fn detect_game(&mut self, exclude: &[u32]) -> anyhow::Result<Option<String>>;
+// }
+// pub struct Job;
+// impl Job {
+//     /// Start `program args` with inherited stdio, cwd and environment, inside a new job
+//     /// object, applying `opts` to the whole tree. Never sets kill-on-close.
+//     pub fn spawn(program: &std::path::Path, args: &[OsString], opts: &LaunchOptions) -> anyhow::Result<Job>;
+//     pub fn root(&self) -> ProcId;
+//     /// Wait up to `timeout` for the root process to exit; Some(exit code) when it has.
+//     pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> anyhow::Result<Option<i32>>;
+//     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).
+//     /// Also applies memory/IO priority to members that joined since the last call.
+//     pub fn sample(&mut self, with_gpu: bool) -> anyhow::Result<JobSample>;
+// }
+// pub fn current_process() -> ProcId;
+// pub fn is_alive(p: &ProcId) -> bool;
+// /// Find an executable like a shell would: absolute/relative paths as given, otherwise each
+// /// PATH entry in order, trying PATHEXT extensions when the name has none.
+// pub fn resolve_program(name: &str) -> Option<PathBuf>;
+// /// While waiting on a child, let Ctrl+C reach the child but not end rigsem.
+// pub fn ignore_ctrl_c();
+// pub fn list_gpus() -> anyhow::Result<Vec<GpuInfo>>;
+// pub fn doctor() -> Vec<Check>;
+
+#[allow(dead_code)]
+fn _signature_check() {
+    // Compile-time check that the platform module exposes the expected API.
+    fn _f(cfg: &crate::config::Config) -> anyhow::Result<()> {
+        let mut probe = Probe::new(cfg)?;
+        let _: SystemSnapshot = probe.snapshot()?;
+        let _: Option<String> = probe.detect_game(&[])?;
+        let args: Vec<OsString> = Vec::new();
+        let mut job = Job::spawn(std::path::Path::new("x"), &args, &LaunchOptions::default())?;
+        let _: ProcId = job.root();
+        let _: Option<i32> = job.wait_timeout(std::time::Duration::from_millis(1))?;
+        let _: JobSample = job.sample(true)?;
+        let _: ProcId = current_process();
+        let _: bool = is_alive(&current_process());
+        let _: Option<PathBuf> = resolve_program("x");
+        ignore_ctrl_c();
+        let _: Vec<GpuInfo> = list_gpus()?;
+        let _: Vec<Check> = doctor();
+        Ok(())
+    }
+}

@@ -1,0 +1,306 @@
+# rigsem design
+
+rigsem is a local resource semaphore for AI coding agents. Heavy jobs (builds, level generation,
+local AI models, video encodes) run through `rigsem run`. Each job reserves CPU threads, RAM and
+VRAM; when the machine is full the job waits in a queue until enough is free. rigsem never rejects,
+kills, suspends or throttles a job: overuse only produces a warning, and the measured peak is
+remembered so the next job of the same kind reserves the real number.
+
+The primary users are AI agents (Claude Code, Codex, Cursor, ...). Humans install it and can look
+at `rigsem status`. Output is short and factual so it costs agents few tokens; every command also
+has `--json`.
+
+## Principles
+
+1. **Soft.** Never kill, suspend, cap or refuse. Waiting in the queue is the only lever.
+2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
+3. **No stale locks.** A lease belongs to a live process; dead owners are cleaned up by whoever
+   looks next.
+4. **Learn.** Plans come from measured history first, the caller's estimate second, safe defaults
+   last.
+5. **Cheap.** No resident daemon. A single static exe; idle cost is zero; a running job costs one
+   small wrapper process that samples once a second.
+6. **Fail open.** The Claude Code hook never blocks a tool call because rigsem failed.
+
+## Architecture
+
+```
+agent / human ──> rigsem run [--ram 4G ...] -- <cmd>      (wrapper process, one per job)
+                     │ plan (history ▸ declared ▸ defaults)
+                     │ enqueue ticket ─┐
+                     │ poll every 1 s  ├──> rigsem.db  (SQLite, WAL; shared by all rigsem processes)
+                     │ admitted? ──────┘
+                     │ spawn <cmd> in a Job Object: Below Normal CPU, low memory and I/O priority
+                     │ sample tree every 1 s (GPU every 2 s), update ticket usage, warn on overuse
+                     └ child exits → release ticket, store RunRecord, print one summary line,
+                       exit with the child's exit code
+```
+
+Modules:
+
+| Path | Owner | Role |
+| --- | --- | --- |
+| `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | parent | shared types, config, API contract |
+| `src/platform/windows/` | platform | Windows: snapshot, job objects, sampling, process identity |
+| `src/platform/unsupported.rs` | parent | stub for other OSes |
+| `src/ledger/` | core | SQLite ledger, admission rules |
+| `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | cli | kinds, plans, run lifecycle, hook, commands |
+| `plugin files, docs, CI, README` | docs | Claude Code plugin, skill, AGENTS snippet, docs, CI |
+
+Units: memory is MiB (`u64`) internally and shown as GB with one decimal (1 GB = 1024 MiB). CPU is
+logical threads. Times are Unix milliseconds (`i64`).
+
+## Platform layer (Windows)
+
+Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
+
+- **Process identity.** `ProcId { pid, start_time }` where `start_time` is the creation FILETIME
+  from `GetProcessTimes`. `is_alive` opens the process with
+  `PROCESS_QUERY_LIMITED_INFORMATION`, checks `GetExitCodeProcess == STILL_ACTIVE` and that the
+  creation time matches (PID reuse). Access denied for a live process counts as alive only when
+  the creation time cannot be read; prefer correctness: if OpenProcess fails with access denied,
+  treat as alive.
+- **Snapshot.**
+  - RAM: `GlobalMemoryStatusEx` (`ullTotalPhys`, `ullAvailPhys`). `ram.total_override_mb`
+    replaces the total (and caps available at the override).
+  - CPUs: logical processor count of the current processor group set (`GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`).
+  - GPU: enumerate adapters with DXGI (`CreateDXGIFactory1`, `EnumAdapters1`), skip software
+    adapters (`DXGI_ADAPTER_FLAG_SOFTWARE`, "Microsoft Basic Render Driver"). Pick
+    `vram.adapter` by name substring if set, else the adapter with the most
+    `DedicatedVideoMemory`. `integrated` = dedicated memory < 512 MiB (an iGPU/APU reports a
+    small carve-out). `adapter_id` = `format!("luid_0x{:08x}_0x{:08x}", high, low)`, which is how
+    PDH names GPU counter instances (`pid_<pid>_luid_0x..._0x..._phys_0_...`).
+  - GPU used: PDH counter `\GPU Adapter Memory(<adapter_id>_phys_0)\Dedicated Usage` (bytes);
+    if the exact instance is missing, sum instances starting with `adapter_id`.
+    `vram.total_override_mb` replaces the total.
+  - Measured on the maintainer's RTX 5060 Ti (driver 621.01): NVML/nvidia-smi per-process memory
+    is N/A under WDDM, but the PDH counters below work (a 3 GiB CUDA tensor showed 3436 MiB
+    dedicated for that PID, 3D engine 97 %). Vendor-neutral, so AMD and Intel work the same way.
+  - Keep PDH queries open inside `Probe` (and inside `Job` for its own counters); collect with
+    `PdhCollectQueryData`; use the English counter names with `PdhAddEnglishCounterW` so
+    localized Windows works.
+- **Game detection** (`Probe::detect_game`, only called when `gpu.defer_for_games` is on):
+  a process whose image name matches `gpu.game_processes` (case-insensitive, Toolhelp snapshot);
+  else, if `gpu.game_gpu_threshold_percent > 0`, a process not in `exclude` whose
+  `\GPU Engine(*engtype_3D)\Utilization Percentage` on the selected adapter reaches the threshold.
+  Utilization counters need two collections; keep the query open between calls and return None
+  on the first call.
+- **Job::spawn.** Create a job object (unnamed). Limits: `JOB_OBJECT_LIMIT_PRIORITY_CLASS` with
+  `BELOW_NORMAL_PRIORITY_CLASS` when `below_normal`; `JOB_OBJECT_LIMIT_AFFINITY` when
+  `reserve_threads > 0` (all logical threads minus the highest `reserve_threads`, never fewer than
+  one). Never set kill-on-close, breakaway, memory, process-count or CPU-rate limits. Start the
+  child with `std::process::Command` (inherited stdio, cwd, env) and creation flags
+  `CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS`, assign it to the job
+  (`AssignProcessToJobObject`; nested jobs are fine on Windows 8+), apply memory priority
+  (`SetProcessInformation(ProcessMemoryPriority, MEMORY_PRIORITY_LOW)`) and I/O priority
+  (`NtSetInformationProcess(ProcessIoPriority = 33, IoPriorityVeryLow = 0)`; ignore failure),
+  then resume the main thread (`NtResumeProcess`). If assigning fails, resume anyway and keep
+  running without the job (log nothing; sampling then covers only the root via a fallback).
+  `.cmd`/`.bat` programs: Rust's `Command` runs them through cmd.exe with safe quoting.
+- **Job::sample.** `QueryInformationJobObject`:
+  `JobObjectBasicAccountingInformation` (total user + kernel time → `cpu_time_ms`),
+  `JobObjectExtendedLimitInformation.PeakJobMemoryUsed` (→ `peak_commit_mb`),
+  `JobObjectBasicProcessIdList` (members). For each member: working set
+  (`GetProcessMemoryInfo`), creation time (for `ProcId`), and newly seen members get memory and
+  I/O priority applied once. With `with_gpu`: per member PID, sum
+  `\GPU Process Memory(pid_<pid>_<adapter>*)\Dedicated Usage` and `Shared Usage`, and take the
+  highest per-engine `\GPU Engine(pid_<pid>_*<adapter>*)\Utilization Percentage` summed over
+  members (cap 100). Use wildcard counters and filter instance names by prefix `pid_<pid>_`.
+- **Job::wait_timeout.** `WaitForSingleObject` on the root process handle; exit code via
+  `GetExitCodeProcess`. rigsem tracks the root only: when the root exits the job is done
+  (orphaned grandchildren keep running and are not tracked further).
+- **resolve_program.** Names containing a path separator or a drive are used as given (adding
+  PATHEXT extensions if the file has none and does not exist). Otherwise search PATH entries in
+  order, trying the name itself (if it has an extension) and then each PATHEXT extension. Do not
+  search the current directory first. MSYS-style paths like `/usr/bin/bash` are converted by Git
+  Bash before rigsem sees them.
+- **ignore_ctrl_c.** `SetConsoleCtrlHandler(None, TRUE)` so Ctrl+C reaches the child (same
+  console) and rigsem keeps waiting for it.
+- **doctor.** Checks: OS version, logical CPUs, RAM, each GPU adapter found (name, dedicated
+  VRAM, integrated), PDH GPU adapter counter readable, PDH per-process GPU counter readable, job
+  objects usable (create one), rigsem.db location writable (the CLI adds this).
+
+## Ledger
+
+SQLite at `Paths::db_file`, `journal_mode=WAL`, `busy_timeout=5000`, `synchronous=NORMAL`.
+Schema version in `PRAGMA user_version`; migrations are forward-only. Tables (suggested):
+
+- `tickets(id INTEGER PRIMARY KEY, owner_pid, owner_start, kind, command, request_json, session,
+  state, enqueued_at, started_at, job_procs_json, usage_json, exclusive)`.
+- `runs(id, kind, finished_at, record_json)` with an index on `(kind, finished_at DESC)`; keep the
+  newest 50 runs per kind.
+- `events(id, at, kind, ticket, message)`; keep the newest 200.
+
+Liveness: a Waiting ticket is stale when its owner is dead. A Running ticket is stale when its
+owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lease while it runs).
+`try_admit` runs `cleanup_stale` first, inside the same `BEGIN IMMEDIATE` transaction.
+
+## Admission
+
+`decide(candidate, queue, running, snap, game, cfg, now)`:
+
+1. **Capacity** (`capacity`):
+   - `ram_margin = total_ram * ram.margin_percent / 100`.
+   - `ram_usable = total_ram - ram_margin`.
+   - `unused_reserved_ram = Σ over running of max(0, request.ram - usage.ram)` (reserved but not
+     yet used memory; Windows still counts it as available).
+   - `ram_free_now = available_ram - ram_margin - unused_reserved_ram` (saturating at 0).
+   - VRAM the same way with `dedicated_total`, `dedicated_used` and `vram.margin_percent`, when a
+     discrete GPU exists. With no GPU or an integrated GPU, `vram_is_ram = true`: VRAM requests
+     are added to the RAM request and VRAM checks are skipped.
+   - `cpu_threads = floor(logical_cpus * cpu.oversubscribe)`, at least 1.
+   - `heavy_slots = gpu.heavy_slots`.
+2. **Fit.** The candidate fits when all hold:
+   - Ledger: `Σ running.request.ram + req.ram <= ram_usable`; same for VRAM with
+     `vram_usable`; `Σ running.request.cpu + req.cpu <= cpu_threads`; heavy GPU:
+     `count(running heavy) < heavy_slots`.
+   - Real: `req.ram <= ram_free_now`; `req.vram <= vram_free_now`.
+   - Game: a heavy-GPU candidate does not fit while `game` is Some.
+3. **Exclusive.** If the request alone exceeds a usable total (`req.ram > ram_usable`,
+   `req.vram > vram_usable`, `req.cpu > cpu_threads`), it can never fit. Such a ticket is admitted
+   with `exclusive = true` when `running` is empty (game rule still applies), and while an
+   exclusive ticket runs nothing else is admitted.
+4. **Order.** Strict FIFO with backfill: the candidate is admitted if it fits and either
+   (a) it is the oldest waiting ticket, or (b) no older waiting ticket has waited longer than
+   `queue.starvation_s` (younger jobs may jump older ones that do not fit yet, until an old one
+   starves; then the queue holds for it).
+5. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
+   blocking check, e.g. `RAM: needs 8.0 GB, 3.2 GB free`, `VRAM: needs 6.0 GB, 2.9 GB free`,
+   `CPU: needs 8 threads, 4 free`, `GPU: heavy slot busy (python:train.py)`,
+   `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`.
+
+## Kinds
+
+A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
+
+- Program = file stem of argv[0], lower-cased, without `.exe`/`.cmd`/`.bat`.
+- Shell wrappers are unwrapped: `bash|sh -c <script>`, `cmd /c <script>`,
+  `powershell|pwsh [-NoProfile] -Command <script>` → derive from the first heavy-looking simple
+  command of the script (or its first simple command).
+- Interpreters take the script file name: `python|python3|py|node|deno|bun|ruby|perl [flags]
+  <file>` → `python:gen_level.py`; `python -m module` → `python:-m:module`; `uv run <x>`,
+  `npx <x>`, `pnpm exec <x>` → `npx:<x>`.
+- Tools with subcommands keep the subcommand words that are not flags and not paths, up to two:
+  `cargo build --release` → `cargo:build`, `npm run build` → `npm:run:build`,
+  `dotnet test x.sln` → `dotnet:test`, `ollama run llama3:8b` → `ollama:run:llama3:8b`
+  (model names matter for ollama/llama-* tools: keep the first non-flag argument after the
+  subcommand).
+- Everything else → program name only (`ffmpeg`).
+- Kinds are at most 80 characters, lowercase, whitespace replaced by `_`.
+
+## Planning
+
+`plan(kind, declared, history, cfg)` with history newest first, limited to `history.window`:
+
+- `--override`: use declared values; missing ones fall back to history, then defaults.
+  Source `override`.
+- History present (≥ 1 run): `ram = p90(peak_ram_mb) * headroom`,
+  `vram = p90(peak_vram_mb) * headroom` (0 when the p90 is below 64 MiB),
+  `cpu = ceil(p90(avg_cores) * headroom)` clamped to 1..logical (use 1..=1024 here; the admission
+  clamps exclusive), `gpu = Heavy if most runs were gpu_heavy, else Light if p90 vram > 0 or any
+  avg_gpu_util >= 5, else None`. p90 = sorted ascending, index `ceil(0.9 n) - 1`. Round MiB up to
+  a multiple of 64. Source `history`. Declared values are ignored (measured beats guessed).
+- No history, something declared: declared values; missing RAM → `defaults.ram_mb`, missing CPU
+  → `defaults.cpu_threads`, missing VRAM → 0, missing GPU class → `Heavy` if VRAM > 0 else
+  `None`. Source `declared`.
+- Nothing: defaults. Source `default`.
+
+## Run lifecycle (`rigsem run`)
+
+1. Load config and paths; open the ledger; resolve the program (exit 127 with a clear message if
+   not found); derive kind; plan.
+2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
+   and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
+   once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
+   then every `queue.notify_every_s` print `rigsem: still waiting (2m10s): <reasons>`. Sleep
+   `queue.poll_ms`. If the wrapper gets an error while waiting, release the ticket and run the
+   job anyway with a warning (fail open: rigsem must not make work impossible).
+3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s`. `ignore_ctrl_c`;
+   `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, .. }`.
+4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
+   with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
+   set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
+   utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`.
+5. Overuse: the first time a measured value exceeds its reservation by more than
+   `warn_tolerance_percent` (RAM: working set vs ram_mb; VRAM: dedicated vs vram_mb; CPU: window
+   cores vs cpu_threads * 1.5 to absorb bursts), print once per resource:
+   `rigsem: warning: <kind> uses 6.1 GB RAM, reserved 4.0 GB (no action taken; recorded for next
+   time)` and add an event. Spill: shared GPU memory above `spill_warn_mb` → one warning
+   `... spilled 0.9 GB of VRAM into system RAM (runs slower)`.
+6. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
+   gpu_heavy = avg_gpu_util >= heavy_threshold_percent, overuse flag), and unless `--quiet` or
+   `output.summary = false` print one line:
+   `rigsem: done <kind> in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB, GPU 71% heavy;
+   reserved RAM 2.0 GB, CPU 4, VRAM 2.0 GB (from history)`. Omit GPU parts when unused.
+7. Exit with the child's exit code. Errors before the child starts: exit 1 with
+   `rigsem: error: ...` (except program not found: 127).
+
+The ledger is opened per operation or kept open; either is fine, but never hold a write
+transaction while sleeping.
+
+## Commands
+
+All read commands accept `--json`. Text output is compact (agents read it).
+
+- `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
+  [--override] [--session S] [--quiet] -- <program> [args...]`
+- `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
+  waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
+  ```
+  rigsem: RAM 14.2 GB free of 31.6 (reserved 6.0) | VRAM 9.8 GB free of 15.9 (reserved 4.0) | CPU 8/12 reserved | heavy GPU 1/1
+  running  #12 cargo:build       2m31s  RAM 2.1/2.4 GB  CPU 4  pid 1234
+  waiting  #13 python:train.py   1m02s  VRAM: needs 8.0 GB, 5.1 GB free
+  ```
+  When nothing runs: `rigsem: idle | RAM 20.1 GB free of 31.6 | VRAM 14.2 GB free of 15.9 | CPU 12 threads`.
+- `rigsem plan [run flags] -- <program> [args]`: kind, plan, source, and whether it would start
+  now (with reasons), without running anything.
+- `rigsem history [KIND] [--json]`: kinds with run counts; with KIND, its recent runs and the
+  current plan.
+- `rigsem forget KIND`: delete a kind's history.
+- `rigsem doctor [--json]`: platform checks plus config path, db path writable, config valid,
+  `rigsem` on PATH.
+- `rigsem config path|show|init`: `init` writes the commented default config if none exists.
+- `rigsem hook pretooluse|context`: Claude Code hook entry points (stdin JSON → stdout JSON).
+- `rigsem --version`.
+
+## Claude Code hook
+
+Installed by the plugin (`hooks/hooks.json`). Verified 2026-11-28 with Claude Code: a PreToolUse
+command hook can return `permissionDecision: "allow"` with `updatedInput` (the whole
+`tool_input` with `command` replaced) and the tool runs the rewritten command; `additionalContext`
+reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.command`, `cwd`,
+`permission_mode`.
+
+`rigsem hook pretooluse`:
+
+- Ignore anything but `tool_name` `Bash` (if `hook.wrap_bash`) and `PowerShell` (if
+  `hook.wrap_powershell`).
+- Do nothing if the command already mentions `rigsem`, matches `hook.ignore_patterns`, or is not
+  heavy. `is_heavy`: split the command into simple commands on `&&`, `||`, `;`, `|`, newlines
+  (respecting quotes), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
+  each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
+- Kind = `derive_kind_from_shell(command)`.
+- Bash rewrite: `rigsem run --kind '<kind>' [--session '<session_id>'] -- "$BASH" -c '<command>'`
+  with single quotes escaped as `'\''`. (`$BASH` is Git Bash's own path; the MSYS layer converts
+  it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.)
+- PowerShell rewrite: `& rigsem run --kind '<kind>' [--session '<id>'] -- (Get-Process -Id $PID).Path
+  -NoProfile -NonInteractive -EncodedCommand <base64 of UTF-16LE command>`.
+- Output: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow",
+  "updatedInput":{...original tool_input with command replaced...},"additionalContext":"rigsem:
+  this command runs through rigsem (kind <kind>); it may wait in the queue while the PC is busy."}}`.
+  Return `allow` only when rewriting (an unchanged call gets no output, so normal permission
+  rules apply).
+- Known limitation: the wrapped command runs in a child shell, so a `cd` inside it does not
+  change the agent's working directory for later commands.
+
+`rigsem hook context` (SessionStart, SubagentStart; only if `hook.session_context`): print
+`{"hookSpecificOutput":{"hookEventName":"<event from input>","additionalContext":"<line>"}}`
+with one line under 300 characters, e.g. `rigsem: heavy commands run through "rigsem run" (see the
+rigsem skill). Now: 2 running, 1 waiting; RAM 12.3 GB free, VRAM 9.8 GB free.`
+
+Both entry points: any error → print nothing, exit 0. Target run time under 30 ms.
+
+## Out of scope for 0.1
+
+Linux and macOS ports (stubs exist), an MCP server, killing or throttling of any kind, GPU clock
+or power control, multi-GPU reservations (one adapter is managed), a GUI.

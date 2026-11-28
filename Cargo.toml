@@ -1,0 +1,47 @@
+[package]
+name = "rigsem"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A local resource semaphore for AI coding agents: heavy jobs reserve CPU, RAM and VRAM, wait in a queue when the PC is full, and learn their real usage."
+license = "MIT"
+repository = "https://github.com/AAyberkU/rigsem"
+homepage = "https://github.com/AAyberkU/rigsem"
+readme = "README.md"
+keywords = ["scheduler", "vram", "ai-agents", "semaphore", "windows"]
+categories = ["command-line-utilities", "concurrency", "development-tools"]
+exclude = ["/.github", "/docs/research"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+regex = "1.13.2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+
+# Owned by the platform layer (src/platform/windows/). Add only the features it needs.
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Console",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Wdk_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
