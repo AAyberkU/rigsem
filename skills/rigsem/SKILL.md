@@ -40,7 +40,7 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   Bash use `rigsem run -- "$BASH" -c " a && b"` (plain `bash` may resolve to WSL's bash.exe; the
   leading space keeps Git Bash from rewriting a script that starts with `/`), from PowerShell
   `rigsem run -- pwsh -NoProfile -Command "a; b"`; on macOS use `rigsem run -- zsh -c "a && b"`
-  (or `sh -c`).
+  (or `sh -c`), on Linux `rigsem run -- bash -c "a && b"` (or `sh -c`).
 - rigsem exits with the job's exit code. The job's stdout and stderr pass through unchanged;
   rigsem's own lines start with `rigsem:` and go to stderr.
 

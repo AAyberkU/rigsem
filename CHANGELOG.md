@@ -7,6 +7,17 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- Linux support (x64, tested on CachyOS with NVIDIA and an AMD APU): RAM from `MemAvailable`, capped
+  by rigsem's cgroup v2 memory limit; process-tree sampling from `/proc` by PID plus start time, with
+  PSS memory; nice +10, best-effort I/O level 7 and `cpu.reserve_threads` through the child's affinity;
+  Ctrl+C passthrough; NVIDIA VRAM and GPU % per process through NVML (loaded at run time, no build
+  dependency); AMD and Intel through DRM sysfs and fdinfo; a runtime-suspended laptop dGPU is not
+  woken; game detection by name (Wine and Proton `.exe` names too) or per-process GPU use; the Claude
+  Code hook. `low_memory_priority` has no Linux equivalent and is ignored. CI runs fmt, clippy and
+  tests on `ubuntu-latest`.
+
 ### Fixed
 
 - `install.ps1` upgrades while a job is running (the running `rigsem.exe` is moved aside), and

@@ -5,7 +5,7 @@ This file is for coding agents that change rigsem itself. To use rigsem, follow
 
 ## What this is
 
-rigsem is a local resource semaphore for AI coding agents on Windows and macOS: `rigsem run` reserves CPU,
+rigsem is a local resource semaphore for AI coding agents on Windows, macOS and Linux: `rigsem run` reserves CPU,
 RAM and VRAM, queues when the PC is full, runs the job at Below Normal priority and remembers its
 measured usage. Read `docs/DESIGN.md` (the spec) before changing behavior.
 
@@ -30,6 +30,7 @@ and database stay untouched. Run heavy cargo commands through `rigsem run` when 
 | `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | Shared types, config, API contract. Change only with a reason; every module depends on them. |
 | `src/platform/windows/` | Windows implementation. |
 | `src/platform/macos/` | macOS implementation (libproc, sysctl, Mach). |
+| `src/platform/linux/` | Linux implementation (/proc, cgroup v2 reads, NVML via dlopen, DRM fdinfo). |
 | `src/platform/unsupported.rs` | Stub for other systems. Must always compile. |
 | `src/ledger/` | SQLite ledger and admission rules. |
 | `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | Kinds, plans, run lifecycle, hook, commands. |
@@ -45,7 +46,7 @@ and database stay untouched. Run heavy cargo commands through `rigsem run` when 
 - **Never hold a write transaction while sleeping.**
 - **Keep output short.** One fact per line, prefix `rigsem:`, stderr for rigsem's own messages.
   Do not add chatty output. Every read command keeps its `--json` form.
-- **The non-Windows build must compile.** Gate Windows-only tests with `#[cfg(windows)]` and macOS-only tests with `#[cfg(target_os = "macos")]`.
+- **The non-Windows build must compile.** Gate Windows-only tests with `#[cfg(windows)]` macOS-only tests with `#[cfg(target_os = "macos")]` and Linux-only tests with `#[cfg(target_os = "linux")]`.
 - **Config keys:** adding one means updating `src/config.rs`, `docs/CONFIG.md` and the default
   TOML test. Unknown keys stay an error.
 

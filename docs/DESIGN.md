@@ -30,7 +30,7 @@ agent / human ──> rigsem run [--ram 4G ...] -- <cmd>      (wrapper process, 
                      │ enqueue ticket ─┐
                      │ poll every 1 s  ├──> rigsem.db  (SQLite, WAL; shared by all rigsem processes)
                      │ admitted? ──────┘
-                     │ spawn <cmd> in a Job Object (Windows) or with nice +10 (macOS), low I/O priority
+                     │ spawn <cmd> in a Job Object (Windows) or with nice +10 (macOS, Linux), low I/O priority
                      │ sample tree every 1 s (GPU every 2 s), update ticket usage, warn on overuse
                      └ child exits → release ticket, store RunRecord, print one summary line,
                        exit with the child's exit code
@@ -43,7 +43,8 @@ Modules:
 | `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | shared types, config, API contract |
 | `src/platform/windows/` | Windows: snapshot, job objects, sampling, process identity |
 | `src/platform/macos/` | macOS: sysctl and Mach memory, libproc sampling, nice and I/O policy |
-| `src/platform/unsupported.rs` | stub for other OSes (Linux) |
+| `src/platform/linux/` | Linux: /proc and cgroup memory, /proc tree sampling, NVML and DRM fdinfo GPU, nice, ioprio and affinity |
+| `src/platform/unsupported.rs` | stub for other OSes |
 | `src/ledger/` | SQLite ledger, admission rules |
 | `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | kinds, plans, run lifecycle, hook, commands |
 | `.claude-plugin/`, `hooks/`, `skills/`, docs, CI | Claude Code plugin, skill, AGENTS snippet, docs, CI |
@@ -225,6 +226,79 @@ untested.
   measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
   GPU counters and the per-process GPU time are readable (informational: unavailable only means a
   job's GPU load is unmeasured).
+
+## Platform layer (Linux)
+
+Same contract, implemented in `src/platform/linux/` with the `libc` crate only. It only reads:
+no cgroup is created or written, and nothing kills, stops or caps a process. Tested on x86_64
+(CachyOS, kernel 7.3, cgroup v2, NVIDIA RTX 4070 Laptop with the proprietary 620 driver plus an
+AMD Radeon 780M APU).
+
+- **Process identity.** `ProcId { pid, start_time }` where `start_time` is field 22 of
+  `/proc/<pid>/stat` (clock ticks since boot). `is_alive` is true only when the process exists,
+  is not a zombie and its start time matches. When `/proc` hides the process (`hidepid`),
+  `kill(pid, 0)` decides, and only for a start time of 0 ("unknown").
+- **Snapshot.**
+  - RAM: `MemTotal` and `MemAvailable` from `/proc/meminfo` (the kernel's own estimate of what a
+    new program can take without swapping). When rigsem runs inside a cgroup v2 with a limit (a
+    container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`), total and available are
+    lowered to the tightest limit on its cgroup path, available being the limit minus
+    `memory.current` minus inactive file cache. Jobs start in that cgroup, so that is their room.
+    `ram.total_override_mb` works as on Windows.
+  - CPUs: `available_parallelism` (rigsem's affinity mask and cgroup CPU quota).
+  - GPU: NVIDIA GPUs through NVML, AMD and Intel through DRM sysfs (`/sys/class/drm/card*`).
+    `adapter_id` is `pci-<slot>`. The default is the adapter with the most dedicated memory;
+    `vram.adapter` picks by name.
+    - NVIDIA: `libnvidia-ml.so.1` is loaded at run time with `dlopen` (no build dependency; when
+      it is missing there is simply no NVIDIA entry). Name, total and used memory from
+      `nvmlDeviceGetMemoryInfo`.
+    - AMD (amdgpu): `mem_info_vram_total` and `mem_info_vram_used` in sysfs. An APU is told apart
+      with the `AMDGPU_INFO_DEV_INFO` ioctl on the render node (`AMDGPU_IDS_FLAGS_FUSION`), else
+      by less than 512 MB of VRAM. An APU counts as integrated, so VRAM requests are charged to RAM.
+    - Intel integrated GPUs (i915, xe at `00:02.0`) are listed as integrated with no dedicated
+      memory. Discrete Intel GPUs are not listed yet.
+    - A laptop dGPU that is runtime-suspended (`power/runtime_status` is `suspended`) is not
+      queried: nothing uses it, its use reads 0 and it is not woken up.
+- **Game detection.** A running process whose `comm` (or, for names cut to 15 bytes, the file
+  name of argv[0], also a Windows path under Wine or Proton) matches `gpu.game_processes`,
+  case-insensitive, `.exe` ignored. Else, with `gpu.game_gpu_threshold_percent > 0`, the busiest
+  process that is not in `exclude`, not rigsem and not the desktop (Xorg, Xwayland, KWin, GNOME
+  Shell and other compositors) whose GPU busy share since the previous check reaches the
+  threshold: per-process utilisation from NVML, or DRM fdinfo engine time on AMD and Intel (the
+  first DRM check only takes the baseline).
+- **Job::spawn.** `std::process::Command` (inherited stdio, cwd, env). Between `fork` and `exec`
+  the child sets, when asked: nice +10 (`setpriority`; never below rigsem's own nice), I/O class
+  best-effort level 7 (`ioprio_set`; the idle class could starve, and a rigsem already in the idle
+  class keeps it), and with `cpu.reserve_threads` the highest-numbered allowed CPUs are left out
+  of the child's affinity (`sched_setaffinity`; programs may widen it again). All are inherited by
+  the tree. Failures are ignored (fail open); if the nice value did not stick, rigsem prints one
+  warning line. `low_memory_priority` is ignored: the only per-process knob Linux offers an
+  unprivileged process is `oom_score_adj`, which picks who gets killed, so it stays untouched.
+  The child stays in rigsem's process group. The scheduler weighs nice only against processes in
+  the same CPU group: with the cpu cgroup controller on (systemd's default) that is the cgroup the
+  agent runs in, with autogroup and no controller it is the session. `doctor` says which.
+- **Job::sample.** The tree is found by parent PID in `/proc` from the root. Processes seen once
+  stay tracked after they are reparented, so a daemonized grandchild is measured while it lives.
+  Memory is the summed PSS of the live members (`/proc/<pid>/smaps_rollup`, so pages shared
+  inside the tree count once; RSS from `statm` when smaps is unreadable), its running peak is
+  `peak_commit_mb`. CPU time counts every member that ever lived (`utime + stime` and the reaped
+  children's `cutime + cstime` from `/proc/<pid>/stat`) without counting a child twice once its
+  parent has reaped it, and the root's `wait4` resource usage when it exited. With `with_gpu`:
+  NVIDIA per-process memory from the compute and graphics process lists
+  (`nvmlDeviceGetComputeRunningProcesses_v3`, `..GraphicsRunningProcesses_v3`) and per-process
+  utilisation (`nvmlDeviceGetProcessUtilization`, busiest of SM, encoder and decoder); AMD and
+  Intel from DRM fdinfo of the members' open `/dev/dri` files (`drm-resident-vram`, plus GTT on
+  an integrated GPU; busiest `drm-engine-*` time over the wall time). Busy % is NaN when it
+  cannot be measured.
+- **Job::wait_timeout.** Non-blocking `wait4(WNOHANG)` every 20 ms. A normal exit gives its code,
+  a death by signal gives 128 + signal.
+- **resolve_program.** As on macOS: a name with a `/` is used as given, else `PATH` in order for a
+  regular file with an execute bit.
+- **ignore_ctrl_c.** As on macOS: `SIGINT` ignored in rigsem, reset to the default in the child
+  unless rigsem itself started with it ignored.
+- **doctor.** Checks: kernel and distribution, CPUs, RAM (and the cgroup limit when there is one),
+  every GPU entry, NVML (driver version and whether per-process memory is readable), how a job's
+  GPU load is measured, process measurement, the priority settings.
 
 ## Ledger
 
@@ -411,7 +485,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 
 - Ignore anything but `tool_name` `Bash` (if `hook.wrap_bash`) and `PowerShell` (if
   `hook.wrap_powershell`).
-- Do nothing on systems other than Windows and macOS (no working `rigsem run` there).
+- Do nothing on systems other than Windows, macOS and Linux (no working `rigsem run` there).
 - Do nothing if a simple command of the line runs `rigsem` itself (program file stem `rigsem`,
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not
@@ -427,7 +501,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   with single quotes escaped as `'\''`. The leading space stops Git Bash (MSYS) from converting a
   script that starts with `/` or `name=/path` into a Windows path. (`$BASH` is Git Bash's own path; the MSYS layer converts
   it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.)
-- On macOS the Bash tool may run zsh, where `$BASH` is unset, so the shell word is
+- On macOS and Linux the Bash tool may run zsh, where `$BASH` is unset, so the shell word is
   `"${BASH:-$([ -n "${ZSH_VERSION-}" ] && echo zsh || echo sh)}"`: bash when the tool runs bash, zsh
   when it runs zsh, `sh` otherwise. The script is the same single-quoted `' <command>'`. Shell
   functions and aliases of the outer shell are not visible inside it, as on Windows.
@@ -464,6 +538,6 @@ call. Target run time under 30 ms.
 
 ## Out of scope for 0.1
 
-A Linux port (the stub fails open: `rigsem run` runs the job as a plain child process
+Other operating systems (the stub fails open: `rigsem run` runs the job as a plain child process
 without a reservation, prints one warning line and exits with the child's code), an MCP server, killing or throttling of any kind, GPU clock
 or power control, multi-GPU reservations (one adapter is managed), a GUI.

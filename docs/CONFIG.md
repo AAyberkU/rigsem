@@ -5,12 +5,12 @@ shows up as an error (`rigsem doctor` reports it).
 
 ## Where files live
 
-| File | Windows | macOS and elsewhere |
+| File | Windows | macOS, Linux and elsewhere |
 | --- | --- | --- |
 | Config | `%APPDATA%\rigsem\config.toml` | `$XDG_CONFIG_HOME/rigsem/config.toml` (or `~/.config/...`) |
 | Database | `%LOCALAPPDATA%\rigsem\rigsem.db` | `$XDG_DATA_HOME/rigsem/rigsem.db` (or `~/.local/share/...`) |
 
-macOS has no separate path: it uses the XDG-style paths of the "elsewhere" column, so by default
+macOS and Linux have no separate path: they use the XDG-style paths of the "elsewhere" column, so by default
 `~/.config/rigsem/config.toml` and `~/.local/share/rigsem/rigsem.db`.
 
 Set `RIGSEM_HOME` to put both files in one directory (`config.toml` and `rigsem.db`). This is
@@ -46,7 +46,7 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `oversubscribe` | `1.0` | Jobs may reserve up to `logical CPUs * oversubscribe` threads in total. Use `1.5` to allow more parallel work than cores. |
-| `reserve_threads` | `0` | Keep this many of the highest-numbered logical threads out of every job's affinity. `0` lets jobs use every thread (they already run at Below Normal). No effect on macOS, which has no thread affinity. |
+| `reserve_threads` | `0` | Keep this many of the highest-numbered logical threads out of every job's affinity. `0` lets jobs use every thread (they already run at Below Normal). No effect on macOS, which has no thread affinity. On Linux it sets the job's starting affinity (`sched_setaffinity`); programs in the job may widen it again. |
 
 ## `[gpu]`
 
@@ -55,8 +55,8 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | `heavy_slots` | `1` | How many heavy GPU jobs may run at once. |
 | `heavy_threshold_percent` | `60.0` | A kind whose measured mean GPU utilisation reaches this counts as heavy. |
 | `defer_for_games` | `false` | Hold heavy GPU jobs in the queue while a game runs. |
-| `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. |
-| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. |
+| `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. On Linux the process name or, for Wine and Proton games, the `.exe` name (both case-insensitive). |
+| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. On Linux the per-process GPU busy share from NVML (NVIDIA) or DRM fdinfo engine time (AMD, Intel; first check is a baseline); the X server and compositors never count. |
 
 ## `[defaults]`
 
