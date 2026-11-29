@@ -7,6 +7,11 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows tests no longer assume the maintainer's GPU or that Git's `usr/bin` is on `PATH`, and the
+  process-tree sampling test has a longer window.
+
 ## [0.2.1] - 2026-11-29
 
 macOS release archives and installer by @Bilaxten in #5.
