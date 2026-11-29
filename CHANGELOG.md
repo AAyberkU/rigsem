@@ -7,6 +7,10 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+Linux support by @KkelebekK (#6, #8, #9), with testing and Windows test fixes by @Bilaxten (#7).
+
 ### Added
 
 - Linux support by @KkelebekK in #6 (x64, tested on CachyOS with NVIDIA and an AMD APU): RAM from `MemAvailable`, capped

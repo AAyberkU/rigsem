@@ -1,6 +1,6 @@
 [package]
 name = "rigsem"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A local resource semaphore for AI coding agents: heavy jobs reserve CPU, RAM and VRAM, wait in a queue when the PC is full, and learn their real usage."
