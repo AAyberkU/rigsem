@@ -72,8 +72,23 @@ waited in the queue, then started on their own when room came free.
 Without rigsem the browser kept working, but typing in a terminal lagged and a new terminal took
 seconds to open. With rigsem nothing lagged.
 
-The same load on Linux, with and without `linux.systemd_scope`, runs with
-`python3 docs/research/load_test.py` (see its header).
+Linux: Ryzen 7 7840HS (16 threads), 15 GB RAM, RTX 4070 Laptop, CachyOS (kernel 7.3, its default
+scheduler and `ananicy-cpp`, which runs KWin at real-time priority). About 70 seconds: all 16 threads
+busy, a 3.5 GB RAM holder and a CUDA job holding 2 GB of VRAM at full GPU use. The probe (5 ms sleep,
+nice 0) ran as a user service in `app.slice`, like a desktop app. The three load runs went in random
+order and the user did not know which was which while rating.
+
+| | Idle PC | Without rigsem | rigsem, `systemd_scope` off | rigsem, `systemd_scope` on |
+| --- | --- | --- | --- | --- |
+| Median wake-up delay | 0.06 ms | 0.06 ms | 0.06 ms | 0.06 ms |
+| 99th percentile | 0.10 ms | 1.38 ms | 1.09 ms | 1.04 ms |
+| Worst case | 0.44 ms | 12.9 ms | 6.8 ms | 3.6 ms |
+| Stalls over 50 ms | 0 | 0 | 0 | 0 |
+| User's rating (browser, typing in a terminal, opening a new terminal) | | 5 out of 5 | 3 out of 5 | 4 out of 5 |
+
+On this desktop the load did not cause stalls even without rigsem, so the differences are within
+the noise of single runs and the ratings do not follow the measurements. `linux.systemd_scope`
+therefore stays off by default. The test is `python3 docs/research/load_test.py` (see its header).
 
 ## Principles
 
