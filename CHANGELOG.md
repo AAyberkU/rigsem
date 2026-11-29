@@ -11,6 +11,7 @@ may change between minor versions; every such change is listed here.
 
 - Windows tests no longer assume the maintainer's GPU or that Git's `usr/bin` is on `PATH`, and the
   process-tree sampling test has a longer window.
+- Two end-to-end tests no longer depend on how much RAM is free or on a fast first queue poll.
 
 ## [0.2.1] - 2026-11-29
 
