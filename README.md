@@ -97,7 +97,7 @@ It downloads the latest release, checks its SHA-256, puts `rigsem.exe` in
 `%LOCALAPPDATA%\Programs\rigsem` and adds that folder to your user `PATH`. Open a new terminal,
 then run `rigsem doctor`.
 
-**macOS: release binary (recommended).** In Terminal, no sudo needed:
+**macOS and Linux: release binary (recommended).** In a terminal, no sudo needed:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | sh
@@ -105,11 +105,13 @@ curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | s
 
 It downloads the latest release, checks its SHA-256, and puts `rigsem` in `~/.local/bin`. If that
 folder is not on your `PATH`, it prints the line to add to your shell startup file; it never edits
-one. The release is built for Apple Silicon (`aarch64-apple-darwin`); an Intel build is published
-too, untested. Then run `rigsem doctor`.
+one. The macOS release is built for Apple Silicon (`aarch64-apple-darwin`); an Intel build is published
+too, untested. The Linux release is built for x86_64 and aarch64 against glibc 2.35 (Ubuntu 22.04,
+Debian 12, Fedora 36 and newer); on musl systems (Alpine) or older glibc the script says so and
+points to `cargo install`. A static musl build is not offered because it could not load NVIDIA's
+NVML library. The aarch64 Linux build is untested. Then run `rigsem doctor`.
 
-**From crates.io** (Windows, macOS and Linux; on Linux this is the install method, there is no release
-binary yet):
+**From crates.io** (Windows, macOS and Linux):
 
 ```
 cargo install rigsem

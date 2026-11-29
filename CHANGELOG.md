@@ -21,6 +21,11 @@ may change between minor versions; every such change is listed here.
   real hardware); game detection by name (Wine and Proton `.exe` names too) or per-process GPU use;
   the Claude Code hook. `low_memory_priority` has no Linux equivalent and is ignored. CI runs fmt,
   clippy and tests on `ubuntu-latest`.
+- Linux release archives (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), built against
+  glibc 2.35 on Ubuntu 22.04 runners (a static musl binary could not load NVML); the release job
+  fails if the binary needs a newer glibc. `install.sh` installs them on Linux and stops with a
+  `cargo install rigsem` hint on musl or glibc older than 2.35; it prints the `PATH` hint for
+  `~/.bashrc` on Linux and for fish.
 
 ### Fixed
 
