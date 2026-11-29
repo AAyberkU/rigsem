@@ -39,7 +39,7 @@ jobs:
           Compress-Archive -Path "$dir/*" -DestinationPath $zip -Force
           $hash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText((Join-Path $PWD "$zip.sha256"), $hash)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rigsem-${{ matrix.target }}
           path: |
@@ -72,7 +72,7 @@ jobs:
           cp "target/$target/release/rigsem" README.md LICENSE "$dir/"
           tar -czf "dist/rigsem-$target.tar.gz" -C "$dir" rigsem README.md LICENSE
           shasum -a 256 "dist/rigsem-$target.tar.gz" | cut -d ' ' -f 1 | tr -d '\n' > "dist/rigsem-$target.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rigsem-${{ matrix.target }}
           path: |
@@ -121,7 +121,7 @@ jobs:
           cp "target/$target/release/rigsem" README.md LICENSE "$dir/"
           tar -czf "dist/rigsem-$target.tar.gz" -C "$dir" rigsem README.md LICENSE
           sha256sum "dist/rigsem-$target.tar.gz" | cut -d ' ' -f 1 | tr -d '\n' > "dist/rigsem-$target.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rigsem-${{ matrix.target }}
           path: |
