@@ -88,6 +88,8 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
   the PC swaps.
 - `warning`: the job used more than it reserved. Nothing was stopped. The next run reserves more.
 - `spilled ... of VRAM into system RAM`: the job ran out of VRAM and is slower.
+- `warning: no systemd scope (...)` (Linux, with `linux.systemd_scope` on): the job runs with
+  nice only. Nothing to do.
 - `done`: one summary line with the measured peaks. Quote it when you report resource use.
 - Exit code 127: program not found. Exit 1 with `rigsem: error:`: rigsem could not start the job.
 
@@ -117,4 +119,7 @@ Read commands accept `--json`.
   your working directory for later commands. Use absolute paths or `cd` in a separate call.
 - rigsem tracks the job's root process. Background processes the job leaves behind keep running
   untracked.
+- On Linux with `linux.systemd_scope` on, a job runs in its own systemd user scope
+  (`background.slice/rigsem-<pid>-<start>.scope`) with a low CPU weight. It is a priority, not a
+  limit: the job is as fast as before when the PC is otherwise idle.
 - If `rigsem` is not found, tell the user to install it (see the README) and continue without it.

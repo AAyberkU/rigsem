@@ -42,12 +42,31 @@ pub struct LaunchOptions {
     /// Keep this many highest-numbered logical threads out of the job's affinity (0 = none). Ignored on macOS.
     /// On Linux the child's `sched_setaffinity` mask, which the job's own programs may widen again.
     pub reserve_threads: u32,
+    /// Linux only: start the job in its own transient systemd user scope with these weights
+    /// (`linux.systemd_scope`). Weights only, never a quota or limit; where no user manager is
+    /// reachable the job starts as without it. Ignored elsewhere.
+    pub systemd_scope: Option<ScopeWeights>,
 }
 
 impl Default for LaunchOptions {
     fn default() -> Self {
-        Self { below_normal: true, low_memory_priority: true, low_io_priority: true, reserve_threads: 0 }
+        Self {
+            below_normal: true,
+            low_memory_priority: true,
+            low_io_priority: true,
+            reserve_threads: 0,
+            systemd_scope: None,
+        }
     }
+}
+
+/// Weights of a job's systemd scope (`CPUWeight`, `IOWeight`; systemd's default is 100).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeWeights {
+    /// 1 to 10000.
+    pub cpu: u32,
+    /// 1 to 10000, or 0 to leave `IOWeight` unset.
+    pub io: u32,
 }
 
 /// One line of `rigsem doctor`.
