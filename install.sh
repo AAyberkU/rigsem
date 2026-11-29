@@ -12,8 +12,12 @@ set -eu
 repo='AAyberkU/rigsem'
 
 os=$(uname -s)
+if [ "$os" = "Linux" ]; then
+    echo "rigsem: there is no Linux release binary yet; install with: cargo install rigsem" >&2
+    exit 1
+fi
 if [ "$os" != "Darwin" ]; then
-    echo "rigsem: $os is not supported yet (macOS and Windows only)" >&2
+    echo "rigsem: $os is not supported yet (Windows, macOS and Linux only)" >&2
     exit 1
 fi
 

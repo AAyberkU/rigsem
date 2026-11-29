@@ -1,8 +1,8 @@
 # rigsem
 
-**A local resource semaphore for AI coding agents on Windows and macOS.** Heavy jobs run through
+**A local resource semaphore for AI coding agents on Windows, macOS and Linux.** Heavy jobs run through
 `rigsem run`. Each job reserves CPU, RAM and VRAM, waits in a queue when the PC is full, runs at
-Below Normal priority (nice +10 on macOS), and its real usage is measured and remembered for the next job of the same
+Below Normal priority (nice +10 on macOS and Linux), and its real usage is measured and remembered for the next job of the same
 kind.
 
 rigsem is **soft**: it never kills, throttles or rejects a job. Overuse only produces a warning.
@@ -85,7 +85,7 @@ seconds to open. With rigsem nothing lagged.
 
 ## Install
 
-Requires Windows 10 or 11 on x64 (ARM64 builds are published too), or macOS on Apple Silicon.
+Requires Windows 10 or 11 on x64 (ARM64 builds are published too), macOS on Apple Silicon, or Linux.
 
 **Windows: release exe (recommended).** In PowerShell, no admin needed:
 
@@ -108,7 +108,8 @@ folder is not on your `PATH`, it prints the line to add to your shell startup fi
 one. The release is built for Apple Silicon (`aarch64-apple-darwin`); an Intel build is published
 too, untested. Then run `rigsem doctor`.
 
-**From crates.io** (Windows and macOS):
+**From crates.io** (Windows, macOS and Linux; on Linux this is the install method, there is no release
+binary yet):
 
 ```
 cargo install rigsem
@@ -212,7 +213,8 @@ rejected, so typos show up.
 | macOS, Apple Silicon | Supported (built and tested on an M-series Mac). RAM and CPU are measured, jobs run at nice +10 with the utility I/O policy, and the GPU counts as integrated unified memory: VRAM requests are charged to RAM. GPU memory comes from IOKit (no root) and a job's GPU % is its own: GPU time per process from the accelerator's user clients, so a video or game running next to a CPU-only job does not make the job look GPU heavy. The driver updates that time in chunks of a few seconds, so a very short job can end before any of its GPU time is counted: it is recorded as unmeasured, not as 0%. A run without a GPU measurement (very short, or a Mac without such clients) keeps the GPU class it was planned with instead of teaching a new one. Available RAM counts only memory macOS can free without compressing or swapping. `gpu.game_gpu_threshold_percent` uses the same per-process GPU time. |
 | macOS, Intel | Builds, **untested**. No GPU entry; VRAM requests are charged to RAM. |
 | Integrated GPUs / APUs | VRAM requests are counted as RAM (the GPU uses system memory). |
-| Linux | Not yet: `rigsem run` runs the job without a reservation (one warning line) and exits with its exit code; the hook does nothing. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
+| Linux, x64 | Supported (tested on CachyOS, kernel 7.3, with an NVIDIA RTX 4070 Laptop GPU and an AMD 780M APU). RAM from `MemAvailable`, lowered to rigsem's cgroup memory limit when there is one; per-job memory is PSS, so pages shared inside the tree count once. Jobs run at nice +10 with best-effort I/O level 7 (the I/O level only has an effect with the BFQ I/O scheduler; NVMe disks default to none, `rigsem doctor` shows yours), and `cpu.reserve_threads` works. NVIDIA through NVML (loaded at run time, no root): VRAM and GPU % per process. AMD and Intel through DRM sysfs and fdinfo (per-process GPU use needs a kernel and driver that report DRM fdinfo statistics). rigsem does not call NVML while the NVIDIA GPU is runtime-suspended, so it does not wake a sleeping laptop dGPU; its VRAM is unknown until the GPU is awake, and VRAM requests count as RAM meanwhile (verified on an RTX 4070 Laptop GPU). |
+| Other systems | Not yet: `rigsem run` runs the job without a reservation (one warning line) and exits with its exit code; the hook does nothing. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
 
 If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
 [platform report](https://github.com/AAyberkU/rigsem/issues/new?template=platform_support.yml).

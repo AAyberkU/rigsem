@@ -27,9 +27,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-CI runs the same checks on Windows, and `cargo build` plus `cargo test` on Linux (the
-non-Windows stub must compile). Tests that need Windows are gated with `#[cfg(windows)]`. Use
-`RIGSEM_HOME` pointing at a temporary directory so tests never touch your real config or database.
+CI runs the same checks on Windows, macOS and Linux. Tests that need Windows are gated with
+`#[cfg(windows)]`. Use `RIGSEM_HOME` pointing at a temporary directory so tests never touch your
+real config or database.
 
 ## Code layout
 
@@ -38,6 +38,7 @@ non-Windows stub must compile). Tests that need Windows are gated with `#[cfg(wi
 | `src/types.rs`, `src/config.rs`, `src/main.rs` | Shared types, config keys and defaults, entry point |
 | `src/platform/mod.rs` | The contract every operating system module implements |
 | `src/platform/windows/` | Windows: snapshot, job objects, sampling, process identity, doctor |
+| `src/platform/macos/`, `src/platform/linux/` | macOS and Linux |
 | `src/platform/unsupported.rs` | Stub that compiles on other systems |
 | `src/ledger/` | SQLite ledger and admission rules |
 | `src/planner.rs` | Kinds and plans (history, declared, defaults) |
@@ -48,9 +49,10 @@ non-Windows stub must compile). Tests that need Windows are gated with `#[cfg(wi
 
 ## Adding a platform
 
-The rest of rigsem talks to the machine only through `src/platform/`. To add Linux (Windows and macOS exist):
+The rest of rigsem talks to the machine only through `src/platform/`. Windows, macOS and Linux
+exist. To add another system (for example FreeBSD):
 
-1. Create a sibling module, for example `src/platform/linux.rs`.
+1. Create a sibling module, for example `src/platform/freebsd/`.
 2. Implement every item in the commented list in `src/platform/mod.rs`: `Probe`
    (`new`, `snapshot`, `detect_game`), `Job` (`spawn`, `root`, `wait_timeout`, `sample`),
    `current_process`, `is_alive`, `resolve_program`, `ignore_ctrl_c`, `list_gpus` and `doctor`.
@@ -58,16 +60,9 @@ The rest of rigsem talks to the machine only through `src/platform/`. To add Lin
    `unsupported.rs` stays the fallback for the rest.
 4. Keep it soft: lower priority only. Never kill, freeze or cap a job.
 
-Hints for Linux:
-
-- Priority: `setpriority` for CPU niceness and `ioprio_set` for I/O priority. cgroups v2 can group
-  and account a job's process tree (write it as a measurement, not as a limit).
-- Memory: `/proc/meminfo` (`MemTotal`, `MemAvailable`) and `/proc/<pid>/status` or `smaps_rollup`
-  per process.
-- Process identity: `(pid, start time from /proc/<pid>/stat)` survives PID reuse.
-- VRAM: NVML for NVIDIA, `/sys/class/drm/card*/device/mem_info_vram_used` (amdgpu sysfs) for AMD,
-  and `fdinfo` entries under `/proc/<pid>/fdinfo` for per-process use on recent kernels.
-- Config and database paths already follow XDG in `src/config.rs`.
+Linux is done in `src/platform/linux/`: `/proc` for memory, CPU time and the process tree,
+`setpriority`, `ioprio_set` and `sched_setaffinity` for priority, NVML (via `dlopen`) and DRM fdinfo for
+the GPU. It is the closest worked example for another Unix.
 
 macOS is done in `src/platform/macos/` and is a worked example: `host_statistics64` and `proc_pidinfo`
 for memory, `setpriority` and `setiopolicy_np` for priority. Unified memory means VRAM is RAM, which

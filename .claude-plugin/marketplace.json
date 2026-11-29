@@ -11,7 +11,7 @@
       "source": "./",
       "description": "Wraps heavy commands in rigsem so parallel agents queue for CPU, RAM and VRAM instead of freezing the PC. Needs the rigsem exe on PATH.",
       "category": "productivity",
-      "tags": ["resources", "queue", "vram", "windows", "macos"]
+      "tags": ["resources", "queue", "vram", "windows", "macos", "linux"]
     }
   ]
 }

@@ -19,9 +19,9 @@ const MAX_CONTEXT_CHARS: usize = 299;
 const MAX_REWRITE_CHARS: usize = 30_000;
 
 /// PreToolUse for Bash and PowerShell. Returns the JSON to print, or None for "no opinion".
-/// Only Windows and macOS have a working `rigsem run`; elsewhere the hook stays silent.
+/// Only Windows, macOS and Linux have a working `rigsem run`; elsewhere the hook stays silent.
 pub fn pre_tool_use(input_json: &str, cfg: &Config) -> Option<String> {
-    if !cfg!(any(windows, target_os = "macos")) {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return None;
     }
     rewrite(input_json, cfg)
@@ -149,9 +149,9 @@ fn runs_rigsem(command: &str) -> bool {
     simple_commands(command).iter().any(|w| w.first().is_some_and(|p| program_stem(p) == "rigsem"))
 }
 
-/// The shell word that runs the wrapped script. Git Bash sets `$BASH`. On macOS the Bash tool
-/// may run zsh (`$BASH` is unset there), so the script then runs in zsh, the shell it was
-/// written for, and in `sh` when neither is set.
+/// The shell word that runs the wrapped script. Git Bash sets `$BASH`. On macOS and Linux the
+/// Bash tool may run zsh (`$BASH` is unset there), so the script then runs in zsh, the shell it
+/// was written for, and in `sh` when neither is set.
 #[cfg(windows)]
 const SHELL_WORD: &str = "\"$BASH\"";
 #[cfg(not(windows))]
@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn hook_is_silent_where_run_is_not_ported() {
         let got = pre_tool_use(&input("Bash", "cargo build"), &cfg());
-        assert_eq!(got.is_some(), cfg!(any(windows, target_os = "macos")));
+        assert_eq!(got.is_some(), cfg!(any(windows, target_os = "macos", target_os = "linux")));
     }
 
     #[test]
@@ -535,10 +535,10 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&direct.stdout), "<x y><it's><q\"q>\nZ Y\n");
     }
 
-    /// Claude Code's Bash tool runs zsh on macOS, where `$BASH` is unset: the wrapper must still
-    /// hand the script over byte for byte and run it in zsh (or sh when started from sh), also
-    /// from a shell with `set -u`. Shells that are not installed are skipped.
-    #[cfg(target_os = "macos")]
+    /// Claude Code's Bash tool runs zsh on macOS (and can on Linux), where `$BASH` is unset: the
+    /// wrapper must still hand the script over byte for byte and run it in zsh (or sh when started
+    /// from sh), also from a shell with `set -u`. Shells that are not installed are skipped.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn wrapping_works_in_zsh_and_sh() {
         let cmd = "echo 'single' \"double\" $((1+2)) 'it'\\''s'\nprintf '<%s>' \"a b\"";
@@ -569,7 +569,7 @@ mod tests {
     }
 
     /// The inner shell is zsh when the outer one is zsh.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn inner_shell_follows_the_outer_shell() {
         let wrapped = wrap_bash("echo ${ZSH_VERSION:+zsh}${BASH_VERSION:+bash}", "k", None);

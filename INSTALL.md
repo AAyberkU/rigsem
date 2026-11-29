@@ -1,6 +1,6 @@
 # Install rigsem (guide for AI agents)
 
-Follow these steps on Windows 10 or 11, or on macOS (Apple Silicon; see "macOS" below). They need no admin rights. Tell the user in one or two
+Follow these steps on Windows 10 or 11, on macOS (Apple Silicon; see "macOS" below) or on Linux (see "Linux" below). They need no admin rights. Tell the user in one or two
 sentences what rigsem is first: a local queue that lets heavy jobs (builds, local AI models,
 encodes) from several agents share the PC's CPU, RAM and VRAM without freezing it. It never kills
 or throttles anything.
@@ -43,6 +43,12 @@ untested. Alternative: install Rust with the official installer
 (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y`; `-y` accepts the
 defaults without prompting. Then open a new terminal or run `. "$HOME/.cargo/env"`) and run `cargo install rigsem`. Make sure `~/.cargo/bin` is on `PATH`. Use `cargo`, `rigsem doctor`
 and `rigsem run -- echo hello` from the steps below; the PowerShell lines are Windows only.
+
+**Linux.** There is no release binary yet. Install Rust (your distribution's `rustup` package, or
+<https://rustup.rs>, then `rustup default stable`) and run `cargo install rigsem`; the bundled SQLite
+needs a C compiler (`gcc` or `clang`). Make sure `~/.cargo/bin` is on `PATH`. For NVIDIA VRAM the
+proprietary driver's `libnvidia-ml.so.1` must be installed (it comes with the driver). The steps
+below apply as on macOS.
 
 ## 3. Verify
 
@@ -99,6 +105,7 @@ Useful choices to offer: hold heavy GPU jobs while a game runs (`gpu.defer_for_g
 ## Uninstall
 
 On macOS delete `~/.local/bin/rigsem` (or run `cargo uninstall rigsem` if you installed with cargo) and delete `~/.config/rigsem` and `~/.local/share/rigsem`.
+On Linux run `cargo uninstall rigsem` and delete `~/.config/rigsem` and `~/.local/share/rigsem`.
 On Windows delete `%LOCALAPPDATA%\Programs\rigsem`, remove that folder from the user `PATH`, delete
 `%APPDATA%\rigsem` and `%LOCALAPPDATA%\rigsem`, and run
 `claude plugin uninstall rigsem@rigsem` if the plugin was installed. Ask the user before deleting.
