@@ -163,11 +163,12 @@ fn history_records_a_run() {
 
 #[test]
 fn plan_does_not_run_anything() {
-    let home = Home::new("plan", "");
-    let p = home.json(&["plan", "--json", "--ram", "2G", "--", "cargo", "build", "--release"]);
+    // A tiny request and no margin, so "would start" does not depend on how much RAM is free.
+    let home = Home::new("plan", "[ram]\nmargin_percent = 0.0\n");
+    let p = home.json(&["plan", "--json", "--ram", "64M", "--", "cargo", "build", "--release"]);
     assert_eq!(p["kind"], "cargo:build");
     assert_eq!(p["plan"]["source"], "declared");
-    assert_eq!(p["plan"]["resources"]["ram_mb"], 2048);
+    assert_eq!(p["plan"]["resources"]["ram_mb"], 64);
     assert_eq!(p["would_start"], true);
     let s = home.json(&["status", "--json"]);
     assert_eq!(s["idle"], true);
@@ -332,7 +333,9 @@ fn hook_argument_errors_exit_0_silently() {
 /// the machine has less free RAM than it reserved (here: far more RAM is pretended than exists).
 #[test]
 fn idle_rule_starts_a_job_held_back_by_outside_memory() {
-    let home = Home::new("idle", "idle_admit_s = 1\n[ram]\ntotal_override_mb = 4000000\n");
+    // idle_admit_s leaves room for a slow first poll on a busy machine: if the first admission
+    // check came after the idle time, the job would start without the "queued" line.
+    let home = Home::new("idle", "idle_admit_s = 4\n[ram]\ntotal_override_mb = 4000000\n");
     let out = home.output(&["run", "--kind", "e2e:idle", "--ram", "2000G", "--", "cmd", "/c", "exit", "4"]);
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(4), "{err}");

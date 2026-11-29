@@ -17,8 +17,7 @@ may change between minor versions; every such change is listed here.
   process through NVML (loaded at run time, no build dependency; one session is kept open when the
   GPU has runtime power management off); AMD (named from sysfs or libdrm's `amdgpu.ids`) and Intel
   through DRM sysfs and fdinfo; rigsem does not call NVML while the NVIDIA GPU is runtime-suspended,
-  so it does not wake a sleeping laptop dGPU (its VRAM is unknown meanwhile; not yet verified on
-  real hardware); game detection by name (Wine and Proton `.exe` names too) or per-process GPU use;
+  so it does not wake a sleeping laptop dGPU (its VRAM is unknown meanwhile; verified on an RTX 4070 Laptop GPU); game detection by name (Wine and Proton `.exe` names too) or per-process GPU use;
   the Claude Code hook. `low_memory_priority` has no Linux equivalent and is ignored. CI runs fmt,
   clippy and tests on `ubuntu-latest`.
 
@@ -26,6 +25,9 @@ may change between minor versions; every such change is listed here.
 
 - macOS: a job's exit code is kept when rigsem was started with `SIGCHLD` ignored (the ignored
   signal is reset to the default before the job starts).
+- Windows tests no longer assume the maintainer's GPU or that Git's `usr/bin` is on `PATH`, and the
+  process-tree sampling test has a longer window.
+- Two end-to-end tests no longer depend on how much RAM is free or on a fast first queue poll.
 
 ## [0.2.1] - 2026-11-29
 
