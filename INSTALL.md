@@ -44,9 +44,17 @@ untested. Alternative: install Rust with the official installer
 defaults without prompting. Then open a new terminal or run `. "$HOME/.cargo/env"`) and run `cargo install rigsem`. Make sure `~/.cargo/bin` is on `PATH`. Use `cargo`, `rigsem doctor`
 and `rigsem run -- echo hello` from the steps below; the PowerShell lines are Windows only.
 
-**Linux.** There is no release binary yet. Install Rust (your distribution's `rustup` package, or
-<https://rustup.rs>, then `rustup default stable`) and run `cargo install rigsem`; the bundled SQLite
-needs a C compiler (`gcc` or `clang`). Make sure `~/.cargo/bin` is on `PATH`. For NVIDIA VRAM the
+**Linux.** Preferred (release build, SHA-256 verified), the same script as on macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | sh
+```
+
+It installs to `~/.local/bin` and prints the `PATH` line for `~/.bashrc` or `~/.zshrc` (for fish:
+`fish_add_path ~/.local/bin`) when that folder is not on `PATH`. The binary needs glibc 2.35 or newer
+(x86_64 or aarch64). On musl (Alpine) or older glibc the script stops and says so; then install Rust
+(your distribution's `rustup` package, or <https://rustup.rs>, then `rustup default stable`) and run
+`cargo install rigsem`; the bundled SQLite needs a C compiler (`gcc` or `clang`). Make sure `~/.cargo/bin` is on `PATH`. For NVIDIA VRAM the
 proprietary driver's `libnvidia-ml.so.1` must be installed (it comes with the driver). The steps
 below apply as on macOS.
 

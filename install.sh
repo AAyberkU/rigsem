@@ -1,5 +1,5 @@
 #!/bin/sh
-# rigsem installer (macOS).
+# rigsem installer (macOS and Linux).
 #   curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | sh
 # Downloads the latest GitHub release, checks its SHA-256, installs rigsem into
 # ~/.local/bin. No sudo needed. Your shell startup files are never edited.
@@ -12,20 +12,40 @@ set -eu
 repo='AAyberkU/rigsem'
 
 os=$(uname -s)
-if [ "$os" = "Linux" ]; then
-    echo "rigsem: there is no Linux release binary yet; install with: cargo install rigsem" >&2
-    exit 1
-fi
-if [ "$os" != "Darwin" ]; then
-    echo "rigsem: $os is not supported yet (Windows, macOS and Linux only)" >&2
-    exit 1
-fi
-
-case $(uname -m) in
-    arm64 | aarch64) target='aarch64-apple-darwin' ;;
-    x86_64) target='x86_64-apple-darwin' ;;
+case "$os" in
+    Darwin)
+        case $(uname -m) in
+            arm64 | aarch64) target='aarch64-apple-darwin' ;;
+            x86_64) target='x86_64-apple-darwin' ;;
+            *)
+                echo "rigsem: unsupported architecture '$(uname -m)' (macOS arm64 and x86_64 only)" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    Linux)
+        case $(uname -m) in
+            x86_64 | amd64) target='x86_64-unknown-linux-gnu' ;;
+            aarch64 | arm64) target='aarch64-unknown-linux-gnu' ;;
+            *)
+                echo "rigsem: unsupported architecture '$(uname -m)' (Linux x86_64 and aarch64 only); install with: cargo install rigsem" >&2
+                exit 1
+                ;;
+        esac
+        # The release binary is built against glibc 2.35. musl systems (Alpine) and older glibc
+        # need a build from source.
+        if ! command -v ldd >/dev/null 2>&1 || ! ldd --version 2>&1 | grep -qi -e glibc -e 'gnu libc'; then
+            echo "rigsem: the Linux release binary needs glibc; install with: cargo install rigsem" >&2
+            exit 1
+        fi
+        glibc=$(ldd --version 2>&1 | head -n 1 | grep -o '[0-9][0-9]*\.[0-9][0-9]*$' || true)
+        if [ -n "$glibc" ] && [ "$(printf '%s\n2.35\n' "$glibc" | sort -t . -k 1,1n -k 2,2n | head -n 1)" != "2.35" ]; then
+            echo "rigsem: the Linux release binary needs glibc 2.35 or newer (found $glibc); install with: cargo install rigsem" >&2
+            exit 1
+        fi
+        ;;
     *)
-        echo "rigsem: unsupported architecture '$(uname -m)' (macOS arm64 and x86_64 only)" >&2
+        echo "rigsem: $os is not supported yet (Windows, macOS and Linux only)" >&2
         exit 1
         ;;
 esac
@@ -69,7 +89,7 @@ dest="$install_dir/rigsem"
 # Copy next to the target, then rename: an already running rigsem keeps its old file.
 cp "$tmp/x/rigsem" "$dest.new"
 chmod 755 "$dest.new"
-xattr -d com.apple.quarantine "$dest.new" 2>/dev/null || true
+if [ "$os" = "Darwin" ]; then xattr -d com.apple.quarantine "$dest.new" 2>/dev/null || true; fi
 mv -f "$dest.new" "$dest"
 
 echo "rigsem: installed $("$dest" --version) at $dest"
@@ -78,12 +98,20 @@ case ":$PATH:" in
     *":$install_dir:"*) ;;
     *)
         case "${SHELL:-}" in
-            */zsh) rc='~/.zshrc' ;;
-            */bash) rc='~/.bash_profile' ;;
-            *) rc='your shell startup file' ;;
+            */fish)
+                echo "rigsem: $install_dir is not on your PATH. Run this once, then open a new terminal:"
+                echo "fish_add_path ~/.local/bin"
+                ;;
+            *)
+                case "${SHELL:-}" in
+                    */zsh) rc='~/.zshrc' ;;
+                    */bash) if [ "$os" = "Linux" ]; then rc='~/.bashrc'; else rc='~/.bash_profile'; fi ;;
+                    *) rc='your shell startup file' ;;
+                esac
+                echo "rigsem: $install_dir is not on your PATH. Add this line to $rc, then open a new terminal:"
+                echo "export PATH=\"\$HOME/.local/bin:\$PATH\""
+                ;;
         esac
-        echo "rigsem: $install_dir is not on your PATH. Add this line to $rc, then open a new terminal:"
-        echo "export PATH=\"\$HOME/.local/bin:\$PATH\""
         ;;
 esac
 echo 'rigsem: run "rigsem doctor" to check your setup'
