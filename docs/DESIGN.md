@@ -282,7 +282,8 @@ AMD Radeon 780M APU).
       finds it awake and reads its name and memory through NVML, it is left out of the snapshot,
       so VRAM requests count as RAM (unless `vram.total_override_mb` is set). The state is checked
       just before each NVML use; a GPU that suspends right after that check can still be woken
-      once. Not yet verified on real hardware.
+      once. Verified on an RTX 4070 Laptop GPU (RTD3): `status`, `run`, `status --json` and
+      `doctor` leave a suspended GPU suspended.
 - **Game detection.** A running process whose `comm` (or, for names cut to 15 bytes, the file
   name of argv[0], also a Windows path under Wine or Proton) matches `gpu.game_processes`,
   case-insensitive, `.exe` ignored. Else, with `gpu.game_gpu_threshold_percent > 0`, the busiest

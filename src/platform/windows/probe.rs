@@ -175,12 +175,12 @@ mod tests {
         assert!(snap.ram_available_mb > 0 && snap.ram_available_mb <= snap.ram_total_mb, "{snap:?}");
         assert!(snap.logical_cpus >= 1);
         assert_eq!(snap.logical_cpus as usize, std::thread::available_parallelism().unwrap().get());
-        // Maintainer machine: an RTX 5060 Ti with 16 GB. Elsewhere (CI) only check consistency.
+        // Any GPU: only check consistency, not the size of a particular card.
         if let Some(gpu) = &snap.gpu {
             assert!(gpu.info.adapter_id.starts_with("luid_0x"), "{gpu:?}");
             if gpu.info.name.contains("NVIDIA") {
                 assert!(!gpu.info.integrated, "{gpu:?}");
-                assert!((14_000..=17_000).contains(&gpu.info.dedicated_total_mb), "{gpu:?}");
+                assert!((1..=262_144).contains(&gpu.info.dedicated_total_mb), "{gpu:?}");
                 assert!(gpu.dedicated_used_mb > 0, "PDH adapter counter: {gpu:?}");
             }
         }

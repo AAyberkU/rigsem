@@ -490,8 +490,9 @@ mod tests {
 
     #[test]
     fn tree_runs_below_normal_and_is_sampled() {
-        // cmd.exe (root) starts ping.exe (grandchild of rigsem), which runs about 2 s.
-        let (program, args) = cmd(&["/c", "ping -n 3 127.0.0.1 >nul"]);
+        // cmd.exe (root) starts ping.exe (grandchild of rigsem), which runs about 6 s,
+        // long enough to be sampled when the machine is busy.
+        let (program, args) = cmd(&["/c", "ping -n 7 127.0.0.1 >nul"]);
         let mut job = Job::spawn(&program, &args, &LaunchOptions::default()).unwrap();
         assert!(job.job.is_some(), "job object assigned");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

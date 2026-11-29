@@ -115,7 +115,7 @@ It downloads the latest release, checks its SHA-256, puts `rigsem.exe` in
 `%LOCALAPPDATA%\Programs\rigsem` and adds that folder to your user `PATH`. Open a new terminal,
 then run `rigsem doctor`.
 
-**macOS: release binary (recommended).** In Terminal, no sudo needed:
+**macOS and Linux: release binary (recommended).** In a terminal, no sudo needed:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | sh
@@ -123,11 +123,13 @@ curl -fsSL https://raw.githubusercontent.com/AAyberkU/rigsem/main/install.sh | s
 
 It downloads the latest release, checks its SHA-256, and puts `rigsem` in `~/.local/bin`. If that
 folder is not on your `PATH`, it prints the line to add to your shell startup file; it never edits
-one. The release is built for Apple Silicon (`aarch64-apple-darwin`); an Intel build is published
-too, untested. Then run `rigsem doctor`.
+one. The macOS release is built for Apple Silicon (`aarch64-apple-darwin`); an Intel build is published
+too, untested. The Linux release is built for x86_64 and aarch64 against glibc 2.35 (Ubuntu 22.04,
+Debian 12, Fedora 36 and newer); on musl systems (Alpine) or older glibc the script says so and
+points to `cargo install`. A static musl build is not offered because it could not load NVIDIA's
+NVML library. The aarch64 Linux build is untested. Then run `rigsem doctor`.
 
-**From crates.io** (Windows, macOS and Linux; on Linux this is the install method, there is no release
-binary yet):
+**From crates.io** (Windows, macOS and Linux):
 
 ```
 cargo install rigsem
@@ -231,7 +233,7 @@ rejected, so typos show up.
 | macOS, Apple Silicon | Supported (built and tested on an M-series Mac). RAM and CPU are measured, jobs run at nice +10 with the utility I/O policy, and the GPU counts as integrated unified memory: VRAM requests are charged to RAM. GPU memory comes from IOKit (no root) and a job's GPU % is its own: GPU time per process from the accelerator's user clients, so a video or game running next to a CPU-only job does not make the job look GPU heavy. The driver updates that time in chunks of a few seconds, so a very short job can end before any of its GPU time is counted: it is recorded as unmeasured, not as 0%. A run without a GPU measurement (very short, or a Mac without such clients) keeps the GPU class it was planned with instead of teaching a new one. Available RAM counts only memory macOS can free without compressing or swapping. `gpu.game_gpu_threshold_percent` uses the same per-process GPU time. |
 | macOS, Intel | Builds, **untested**. No GPU entry; VRAM requests are charged to RAM. |
 | Integrated GPUs / APUs | VRAM requests are counted as RAM (the GPU uses system memory). |
-| Linux, x64 | Supported (tested on CachyOS, kernel 7.3, with an NVIDIA RTX 4070 Laptop GPU and an AMD 780M APU). RAM from `MemAvailable`, lowered to rigsem's cgroup memory limit when there is one; per-job memory is PSS, so pages shared inside the tree count once. Jobs run at nice +10 with best-effort I/O level 7 (the I/O level only has an effect with the BFQ I/O scheduler; NVMe disks default to none, `rigsem doctor` shows yours), and `cpu.reserve_threads` works. On a systemd desktop, `linux.systemd_scope = true` (off by default) starts each job in its own systemd user scope in `background.slice` with a low `CPUWeight` and `IOWeight`, so it yields to the whole desktop and not only to the agent's own CPU group; where no systemd user manager is reachable (servers, containers, WSL, SSH) jobs silently keep plain nice. NVIDIA through NVML (loaded at run time, no root): VRAM and GPU % per process. AMD and Intel through DRM sysfs and fdinfo (per-process GPU use needs a kernel and driver that report DRM fdinfo statistics). rigsem does not call NVML while the NVIDIA GPU is runtime-suspended, so it does not wake a sleeping laptop dGPU; its VRAM is unknown until the GPU is awake, and VRAM requests count as RAM meanwhile (not yet verified on real hardware). |
+| Linux, x64 | Supported (tested on CachyOS, kernel 7.3, with an NVIDIA RTX 4070 Laptop GPU and an AMD 780M APU). RAM from `MemAvailable`, lowered to rigsem's cgroup memory limit when there is one; per-job memory is PSS, so pages shared inside the tree count once. Jobs run at nice +10 with best-effort I/O level 7 (the I/O level only has an effect with the BFQ I/O scheduler; NVMe disks default to none, `rigsem doctor` shows yours), and `cpu.reserve_threads` works. On a systemd desktop, `linux.systemd_scope = true` (off by default) starts each job in its own systemd user scope in `background.slice` with a low `CPUWeight` and `IOWeight`, so it yields to the whole desktop and not only to the agent's own CPU group; where no systemd user manager is reachable (servers, containers, WSL, SSH) jobs silently keep plain nice. NVIDIA through NVML (loaded at run time, no root): VRAM and GPU % per process. AMD and Intel through DRM sysfs and fdinfo (per-process GPU use needs a kernel and driver that report DRM fdinfo statistics). rigsem does not call NVML while the NVIDIA GPU is runtime-suspended, so it does not wake a sleeping laptop dGPU; its VRAM is unknown until the GPU is awake, and VRAM requests count as RAM meanwhile (verified on an RTX 4070 Laptop GPU). |
 | Other systems | Not yet: `rigsem run` runs the job without a reservation (one warning line) and exits with its exit code; the hook does nothing. Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). |
 
 If you have an AMD or Intel GPU, please run `rigsem doctor` and open a

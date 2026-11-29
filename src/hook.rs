@@ -521,10 +521,15 @@ mod tests {
             return;
         };
         let cmd = "a='x y'; printf '<%s>' \"$a\" 'it'\\''s' \"q\\\"q\"\necho\necho \"${a/x/z}\" | tr a-z A-Z";
-        let direct = std::process::Command::new(&bash).arg("-c").arg(cmd).output().unwrap();
+        // `tr` lives in Git for Windows' `usr/bin`, which is not always on PATH.
+        let dir = bash.parent().unwrap().to_path_buf();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = [dir.join("..").join("usr").join("bin"), dir].into_iter().chain(std::env::split_paths(&old_path));
+        let path = std::env::join_paths(dirs).unwrap();
+        let direct = std::process::Command::new(&bash).env("PATH", &path).arg("-c").arg(cmd).output().unwrap();
         let script =
             format!("rigsem() {{ while [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; }}\n{}", wrap_bash(cmd, "k", None));
-        let wrapped = std::process::Command::new(&bash).arg("-c").arg(&script).output().unwrap();
+        let wrapped = std::process::Command::new(&bash).env("PATH", &path).arg("-c").arg(&script).output().unwrap();
         assert!(direct.status.success());
         assert_eq!(String::from_utf8_lossy(&wrapped.stdout), String::from_utf8_lossy(&direct.stdout));
         assert_eq!(String::from_utf8_lossy(&direct.stdout), "<x y><it's><q\"q>\nZ Y\n");
