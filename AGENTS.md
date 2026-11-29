@@ -30,7 +30,7 @@ and database stay untouched. Run heavy cargo commands through `rigsem run` when 
 | `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | Shared types, config, API contract. Change only with a reason; every module depends on them. |
 | `src/platform/windows/` | Windows implementation. |
 | `src/platform/macos/` | macOS implementation (libproc, sysctl, Mach). |
-| `src/platform/linux/` | Linux implementation (/proc, cgroup v2 reads, NVML via dlopen, DRM fdinfo). |
+| `src/platform/linux/` | Linux implementation (/proc, cgroup v2 reads, NVML via dlopen, DRM fdinfo, optional systemd user scope). |
 | `src/platform/unsupported.rs` | Stub for other systems. Must always compile. |
 | `src/ledger/` | SQLite ledger and admission rules. |
 | `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | Kinds, plans, run lifecycle, hook, commands. |

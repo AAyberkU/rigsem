@@ -213,6 +213,50 @@ fn ctrl_c_is_handled_by_the_job_not_by_rigsem() {
     assert!(err.contains("rigsem: done") && err.contains("exit 42"), "{err}");
 }
 
+const SCOPE_ON: &str = "[linux]\nsystemd_scope = true\n";
+
+/// With `linux.systemd_scope` the job runs in a `background.slice` scope where a systemd user
+/// manager is reachable, and otherwise exactly where rigsem runs (silently, no warning). The exit
+/// code and the measurement come through either way.
+#[test]
+fn systemd_scope_runs_the_job_or_falls_back_silently() {
+    let home = Home::new("scope", SCOPE_ON);
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let own = own.lines().find(|l| l.starts_with("0::")).unwrap_or_default().to_string();
+    let out = home.output(&["run", "--kind", "scoped", "--", "sh", "-c", "grep '^0::' /proc/self/cgroup; exit 7"]);
+    assert_eq!(out.status.code(), Some(7));
+    let (stdout, err) = (text(&out.stdout), text(&out.stderr));
+    let line = stdout.trim();
+    assert!(line.contains("/background.slice/rigsem-") || line == own, "job in {line}, rigsem in {own}");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(err.contains("rigsem: done scoped") && err.contains("exit 7"), "{err}");
+    // Without a session bus there is never a scope, and still no warning.
+    let out = home
+        .cmd(&["run", "--", "sh", "-c", "grep '^0::' /proc/self/cgroup"])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(text(&out.stdout).trim(), own);
+    assert!(!text(&out.stderr).contains("warning"), "{}", text(&out.stderr));
+}
+
+/// Ctrl+C reaches a job in its own scope as it does without one: the scope does not change the
+/// process group.
+#[test]
+fn ctrl_c_reaches_a_job_in_a_systemd_scope() {
+    let home = Home::new("scope-sigint", SCOPE_ON);
+    let mut child = home.spawn_in_group(&["run", "--kind", "scoped-sleeper", "--", "sh", "-c", "echo ready; exec sleep 30"]);
+    wait_ready(&mut child);
+    // SAFETY: signals the child's own process group, which holds rigsem and the job.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGINT) };
+    let (code, err) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("rigsem: done scoped-sleeper") && err.contains("exit 130"), "{err}");
+}
+
 /// A job that keeps the default SIGINT action dies of it: rigsem reports 128 + 2 like a shell
 /// and still records the run. This also proves that rigsem's own "ignore" did not leak into the job.
 #[test]

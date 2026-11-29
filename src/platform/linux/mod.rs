@@ -7,10 +7,11 @@
 //!   GPU memory and busy time of a set of processes (NVML, DRM fdinfo).
 //! - `probe`: machine snapshot (RAM, the cgroup memory limit, CPUs, the GPU) and game detection.
 //! - `job`: spawning a child with soft background priorities and sampling its process tree.
+//! - `scope`: the optional systemd user scope a job starts in (`linux.systemd_scope`).
 //! - `doctor`: `rigsem doctor` checks.
 //!
-//! Everything here only reads: no cgroup is created or written, and nothing kills, stops or caps
-//! a process.
+//! Everything here only reads, except the optional scope: with `linux.systemd_scope` the user's
+//! systemd creates a cgroup with low weights for the job. Nothing kills, stops or caps a process.
 
 mod doctor;
 mod gpu;
@@ -18,6 +19,7 @@ mod job;
 mod nvml;
 mod probe;
 mod process;
+mod scope;
 
 pub use doctor::doctor;
 pub use gpu::list_gpus;

@@ -117,6 +117,16 @@ Python scripts named like `train`, `generate` or `render`, `ollama`, `llama-*`, 
 | --- | --- | --- |
 | `summary` | `true` | Print the one-line summary on stderr when a job ends. `--quiet` also hides it. |
 
+## `[linux]`
+
+Ignored on Windows and macOS.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `systemd_scope` | `false` | Start each job in its own transient systemd user scope in `background.slice`, with the weights below. With the cpu cgroup controller on, nice +10 only ranks a job against the processes in the agent's own CPU group (for example `app.slice`); the desktop in `session.slice` and apps in other groups get no benefit. The scope lowers the job against the whole user session. Only weights are set, never a quota or a memory limit. It is used only where rigsem runs under the systemd user manager (`user@<uid>.service`) with a session bus and `busctl`, and when no cgroup between rigsem and the user manager, and not `background.slice`, has a memory, swap, CPU or I/O limit (the job would leave or enter that limit). Elsewhere (servers, containers, WSL, SSH and text-console logins, a `systemd-run -p MemoryMax=...` wrapper) jobs silently run with nice only. `rigsem doctor` says which applies and, on a systemd desktop, suggests turning it on. |
+| `cpu_weight` | `10` | `CPUWeight` of the scope, 1 to 10000 (systemd's default is 100, `background.slice` itself has 30). Out-of-range values are clamped. |
+| `io_weight` | `10` | `IOWeight` of the scope, 1 to 10000. `0` leaves it unset. Like the I/O priority, it only has an effect with an I/O scheduler that honours weights (BFQ). |
+
 ## Example
 
 A gaming PC that shares its GPU with games, where agents may use more threads than cores:

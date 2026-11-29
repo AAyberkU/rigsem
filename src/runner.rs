@@ -86,7 +86,11 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let gpu_present = gpu_present.unwrap_or_else(|| platform::list_gpus().is_ok_and(|g| !g.is_empty()));
 
     platform::ignore_ctrl_c();
-    let opts = LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, ..LaunchOptions::default() };
+    let opts = LaunchOptions {
+        reserve_threads: cfg.cpu.reserve_threads,
+        systemd_scope: cfg.linux.scope_weights(),
+        ..LaunchOptions::default()
+    };
     let mut job = match Job::spawn(&program, &a.args, &opts) {
         Ok(job) => job,
         Err(e) => {

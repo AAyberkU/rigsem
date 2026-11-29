@@ -43,7 +43,7 @@ Modules:
 | `src/types.rs`, `src/config.rs`, `src/main.rs`, `src/platform/mod.rs` | shared types, config, API contract |
 | `src/platform/windows/` | Windows: snapshot, job objects, sampling, process identity |
 | `src/platform/macos/` | macOS: sysctl and Mach memory, libproc sampling, nice and I/O policy |
-| `src/platform/linux/` | Linux: /proc and cgroup memory, /proc tree sampling, NVML and DRM fdinfo GPU, nice, ioprio and affinity |
+| `src/platform/linux/` | Linux: /proc and cgroup memory, /proc tree sampling, NVML and DRM fdinfo GPU, nice, ioprio and affinity, optional systemd scope |
 | `src/platform/unsupported.rs` | stub for other OSes |
 | `src/ledger/` | SQLite ledger, admission rules |
 | `src/planner.rs`, `src/runner.rs`, `src/hook.rs`, `src/cli.rs` | kinds, plans, run lifecycle, hook, commands |
@@ -231,8 +231,9 @@ untested.
 
 ## Platform layer (Linux)
 
-Same contract, implemented in `src/platform/linux/` with the `libc` crate only. It only reads:
-no cgroup is created or written, and nothing kills, stops or caps a process. Tested on x86_64
+Same contract, implemented in `src/platform/linux/` with the `libc` crate only. It only reads,
+except with `linux.systemd_scope`, where the user's systemd creates a scope with low weights for
+the job; nothing kills, stops or caps a process. Tested on x86_64
 (CachyOS, kernel 7.3, cgroup v2, NVIDIA RTX 4070 Laptop with the proprietary 620 driver plus an
 AMD Radeon 780M APU).
 
@@ -303,6 +304,36 @@ AMD Radeon 780M APU).
   The child stays in rigsem's process group. The scheduler weighs nice only against processes in
   the same CPU group: with the cpu cgroup controller on (systemd's default) that is the cgroup the
   agent runs in, with autogroup and no controller it is the session. `doctor` says which.
+- **systemd scope (`linux.systemd_scope`, off by default).** The job gets a transient scope of its
+  own, `rigsem-<pid>-<start time>.scope` in `background.slice`, with `CPUWeight` and optionally
+  `IOWeight` (`linux.cpu_weight`, `linux.io_weight`), so it yields to every other group in the
+  user session and not only to its own. Only weights: no `CPUQuota`, `MemoryMax`, `MemoryHigh` or
+  `TasksMax` beyond the manager's default. How:
+  - The child blocks between `fork` and `exec` on a close-on-exec pipe (the gate), after sending
+    its PID on a second pipe. A helper thread in rigsem calls the user manager's
+    `StartTransientUnit` with `PIDs=[pid]`, `Slice`, the weights, `Description` and
+    `CollectMode=inactive-or-failed` through `busctl --user` (part of systemd; no D-Bus library
+    needed), waits until `/proc/<pid>/cgroup` shows the scope (at most 2 s) and opens the gate. The
+    job's first instruction already runs in the scope and everything it starts inherits it.
+    `systemd-run --scope` was not used: it would sit between rigsem and the job until its `exec`,
+    and when it cannot reach the bus it exits without running the job, with an exit code rigsem
+    could not tell from the job's own.
+  - The job stays rigsem's direct child in rigsem's process group, so exit code, Ctrl+C, tree
+    sampling, `ProcId` and the queue work as without a scope. nice +10 and the I/O level still
+    apply inside the scope.
+  - The scope is not tied to rigsem (no `AddRef`, no controller): it stays while any process of the
+    job lives, also after rigsem exits or is killed, and systemd removes it once it is empty.
+  - Used only when rigsem runs under `user@<uid>.service` (its own cgroup path says so; a login
+    session's `session-N.scope` from SSH or a text console does not count), a session bus is set
+    (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`), `busctl` is on `PATH`, and no cgroup
+    from below `user@<uid>.service` down to rigsem's own, nor `background.slice`, has
+    `memory.max`, `memory.high`, `memory.swap.max`, `cpu.max` or `io.max` set: moving the job
+    must neither take it out of a limit (`systemd-run -p MemoryMax=4G -- rigsem run ...`) nor put
+    it under one. `pids.max` does not count; every unit gets the manager's `DefaultTasksMax`.
+    Otherwise the job silently starts as without the setting. If the call fails or the move does
+    not show up in time, rigsem prints one warning line and the job starts with nice only.
+  - systemd-oomd watches the user slices per cgroup; in its own scope a job is judged on its own
+    instead of together with the agent's scope. rigsem sets nothing for oomd.
 - **Job::sample.** The tree is found by parent PID in `/proc` from the root. Processes seen once
   stay tracked after they are reparented, so a daemonized grandchild is measured while it lives.
   Memory is the summed PSS of the live members (`/proc/<pid>/smaps_rollup`, so pages shared
@@ -326,7 +357,10 @@ AMD Radeon 780M APU).
   every GPU entry, NVML (driver version and whether per-process memory is readable; not queried
   while the NVIDIA GPU is runtime-suspended), how a job's GPU load is measured, process
   measurement, the priority settings and the I/O scheduler of the disk holding the current
-  directory (the I/O priority needs BFQ; when the disk cannot be told, a note says so).
+  directory (the I/O priority needs BFQ; when the disk cannot be told, a note says so), and
+  whether a systemd scope can be used (asking the user manager for its version). On a systemd
+  desktop with `linux.systemd_scope` off it suggests turning it on, naming the CPU group nice
+  ranks jobs in now. Never a failure.
 
 ## Ledger
 

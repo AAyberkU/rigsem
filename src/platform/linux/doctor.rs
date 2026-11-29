@@ -4,6 +4,7 @@ use super::gpu::{self, Vendor};
 use super::job::{BACKGROUND_NICE, own_nice};
 use super::probe::{cgroup_limit, physical_memory_mb};
 use super::process::memory_bytes;
+use super::scope;
 use super::{logical_cpus, nvml, read};
 use crate::platform::Check;
 use anyhow::{Context, Result};
@@ -32,6 +33,7 @@ pub fn doctor() -> Vec<Check> {
     checks.push(gpu_load_check(adapters.iter().find(|a| selected.as_deref() == Some(a.slot.as_str()))));
     checks.push(process_check());
     checks.push(priority_check());
+    checks.push(scope_check());
     checks
 }
 
@@ -141,6 +143,45 @@ fn priority_check() -> Check {
     )
 }
 
+/// The optional systemd scope (`linux.systemd_scope`): whether it can be used here, and on a
+/// systemd desktop with it off, a hint to turn it on. Never a failure: without it jobs use nice.
+fn scope_check() -> Check {
+    let cfg = crate::config::Paths::resolve()
+        .ok()
+        .and_then(|p| crate::config::Config::load(&p.config_file).ok())
+        .unwrap_or_default()
+        .linux;
+    let on = cfg.systemd_scope;
+    let unused = |why: String| {
+        let prefix = if on { "linux.systemd_scope is on but not used here" } else { "not available" };
+        check("systemd-scope", Ok(format!("{prefix}: {why}; jobs use nice only")))
+    };
+    let placement = match scope::placement() {
+        Ok(p) => p,
+        Err(e) => return unused(e.reason),
+    };
+    let version = match scope::manager_version(&placement) {
+        Ok(v) => v,
+        Err(e) => return unused(format!("the systemd user manager does not answer ({e})")),
+    };
+    let weights = match cfg.scope_weights() {
+        Some(w) if w.io > 0 => format!("CPUWeight={}, IOWeight={}", w.cpu, w.io),
+        Some(w) => format!("CPUWeight={}", w.cpu),
+        None => String::new(),
+    };
+    let detail = if on {
+        format!("jobs run in their own scope in {} with {weights} (systemd {version})", scope::SLICE)
+    } else {
+        format!(
+            "systemd {version} user manager found; set [linux] systemd_scope = true so jobs run in {} with a low \
+             CPUWeight and yield to the whole desktop (nice alone only ranks them inside {})",
+            scope::SLICE,
+            cpu_group().unwrap_or(placement.own_unit)
+        )
+    };
+    check("systemd-scope", Ok(detail))
+}
+
 /// A best-effort I/O level only has an effect with the bfq scheduler; with none, mq-deadline or
 /// kyber (the NVMe defaults) the job's disk I/O is not lowered. Names the scheduler of the disk
 /// holding the current directory when sysfs tells.
@@ -188,6 +229,22 @@ fn dev_major_minor(dev: u64) -> (u64, u64) {
     (major, minor)
 }
 
+/// The cgroup whose processes nice ranks rigsem's jobs against: the deepest cgroup on rigsem's
+/// path that is its own CPU group (the cpu controller is enabled in its parent).
+fn cpu_group() -> Option<String> {
+    let path = read("/proc/self/cgroup")?.lines().find_map(|l| l.strip_prefix("0::").map(|p| p.trim().to_string()))?;
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let mut dir = root.join(path.trim_start_matches('/'));
+    while dir != root {
+        let parent = dir.parent()?;
+        if read(parent.join("cgroup.subtree_control")).is_some_and(|s| s.split_whitespace().any(|c| c == "cpu")) {
+            return Some(dir.file_name()?.to_string_lossy().into_owned());
+        }
+        dir = parent.to_path_buf();
+    }
+    None
+}
+
 /// Is the cpu controller enabled for some ancestor of `path` (then the scheduler groups tasks by
 /// cgroup and autogroup does not apply)?
 fn cpu_controller_on_path(path: &str) -> bool {
@@ -222,7 +279,7 @@ mod tests {
         for c in &checks {
             eprintln!("{} {}: {}", if c.ok { "ok  " } else { "FAIL" }, c.name, c.detail);
         }
-        for name in ["os", "cpu", "ram", "gpu-load", "process-info", "priority"] {
+        for name in ["os", "cpu", "ram", "gpu-load", "process-info", "priority", "systemd-scope"] {
             assert!(checks.iter().any(|c| c.name == name && c.ok), "{name}: {checks:?}");
         }
     }

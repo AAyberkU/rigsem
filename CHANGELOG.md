@@ -22,6 +22,16 @@ may change between minor versions; every such change is listed here.
   the Claude Code hook. `low_memory_priority` has no Linux equivalent and is ignored. CI runs fmt,
   clippy and tests on `ubuntu-latest`.
 
+- Linux: `[linux] systemd_scope` (off by default) starts each job in its own transient systemd user
+  scope in `background.slice` with `CPUWeight=10` and `IOWeight=10` (`linux.cpu_weight`,
+  `linux.io_weight`), so the job yields to the whole desktop and not only to the agent's own CPU
+  group. Only weights, no quota or memory limit; the job stays rigsem's child, so exit code,
+  Ctrl+C, measurement and the queue are unchanged, and it outlives rigsem like before. Without a
+  reachable systemd user manager (servers, containers, WSL, SSH) or when rigsem runs under a
+  memory, CPU or I/O limit the job would leave, jobs silently keep plain nice. `rigsem doctor`
+  reports it and suggests it on a systemd desktop. `docs/research/load_test.py` runs the Linux
+  load test.
+
 ### Fixed
 
 - macOS: a job's exit code is kept when rigsem was started with `SIGCHLD` ignored (the ignored

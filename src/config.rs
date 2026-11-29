@@ -25,6 +25,7 @@ pub struct Config {
     pub sampling: SamplingConfig,
     pub hook: HookConfig,
     pub output: OutputConfig,
+    pub linux: LinuxConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,6 +245,34 @@ impl Default for OutputConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinuxConfig {
+    /// Start each job in its own transient systemd user scope in `background.slice`, with a low
+    /// `CPUWeight` (and `IOWeight`), so it yields to the whole desktop and not only to the
+    /// processes in the agent's own CPU group. Falls back to plain nice where no systemd user
+    /// manager is reachable. Ignored on Windows and macOS.
+    pub systemd_scope: bool,
+    /// `CPUWeight` of the scope, 1 to 10000 (systemd's default is 100).
+    pub cpu_weight: u32,
+    /// `IOWeight` of the scope, 1 to 10000; 0 leaves it unset.
+    pub io_weight: u32,
+}
+
+impl Default for LinuxConfig {
+    fn default() -> Self {
+        Self { systemd_scope: false, cpu_weight: 10, io_weight: 10 }
+    }
+}
+
+impl LinuxConfig {
+    /// The scope weights when the scope is on, clamped to systemd's range.
+    pub fn scope_weights(&self) -> Option<crate::platform::ScopeWeights> {
+        let io = if self.io_weight == 0 { 0 } else { self.io_weight.clamp(1, 10_000) };
+        self.systemd_scope.then(|| crate::platform::ScopeWeights { cpu: self.cpu_weight.clamp(1, 10_000), io })
+    }
+}
+
 /// Resolved file locations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paths {
@@ -334,6 +363,22 @@ mod tests {
         assert_eq!(Config::default().queue.idle_admit_s, 600);
         assert!(Config::default_toml().contains("idle_admit_s = 600"));
         assert_eq!(Config::parse("[queue]\nidle_admit_s = 0\n").unwrap().queue.idle_admit_s, 0);
+    }
+
+    #[test]
+    fn systemd_scope_is_off_by_default() {
+        let c = Config::default();
+        assert!(!c.linux.systemd_scope);
+        assert_eq!(c.linux.scope_weights(), None);
+        let text = Config::default_toml();
+        assert!(text.contains("[linux]\nsystemd_scope = false\ncpu_weight = 10\nio_weight = 10\n"), "{text}");
+        let on = Config::parse("[linux]\nsystemd_scope = true\n").unwrap();
+        assert_eq!(on.linux.scope_weights(), Some(crate::platform::ScopeWeights { cpu: 10, io: 10 }));
+        let edge = Config::parse("[linux]\nsystemd_scope = true\ncpu_weight = 0\nio_weight = 0\n").unwrap();
+        assert_eq!(edge.linux.scope_weights(), Some(crate::platform::ScopeWeights { cpu: 1, io: 0 }));
+        let big = Config::parse("[linux]\nsystemd_scope = true\ncpu_weight = 99999\nio_weight = 99999\n").unwrap();
+        assert_eq!(big.linux.scope_weights(), Some(crate::platform::ScopeWeights { cpu: 10_000, io: 10_000 }));
+        assert!(Config::parse("[linux]\ncpu_quota = 10\n").is_err());
     }
 
     #[test]

@@ -9,12 +9,15 @@
 //!   under load (the idle class could starve).
 //! - Affinity: with `cpu.reserve_threads`, the highest-numbered allowed CPUs are left out
 //!   (`sched_setaffinity`), as on Windows. Programs may widen it again; that is fine.
+//! - systemd scope: with `linux.systemd_scope`, the child waits between `fork` and `exec` until
+//!   the user manager has moved it into a scope of its own with low weights (see `scope`).
 //!
 //! The child stays in rigsem's process group, so a Ctrl+C at the terminal reaches it directly.
 //! Nothing here kills, suspends or caps the job.
 
 use super::gpu::{self, Tracker};
 use super::process::{ProcessEntry, child_should_reset_sigint, entries, entry, memory_bytes};
+use super::scope::{self, Gate};
 use crate::platform::LaunchOptions;
 use crate::types::{JobSample, ProcId};
 use anyhow::{Context, Result};
@@ -59,6 +62,9 @@ pub struct Job {
     tracked: HashMap<ProcId, Seen>,
     peak_memory: u64,
     gpu: Option<Tracker>,
+    /// The systemd scope the job runs in, when it got one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    scope: Option<String>,
 }
 
 impl Job {
@@ -69,12 +75,21 @@ impl Job {
         let target_nice = own_nice().max(BACKGROUND_NICE);
         let target_io = background_ioprio(own_ioprio());
         let affinity = (opts.reserve_threads > 0).then(|| reserved_affinity(opts.reserve_threads)).flatten();
+        // No user manager (server, container, SSH, WSL) or a limit on the way: silently nice only.
+        let gate = opts.systemd_scope.and_then(|w| {
+            let placement = scope::placement().ok()?;
+            let name = program.file_name().unwrap_or(program.as_os_str()).to_string_lossy();
+            Gate::new(w, placement, format!("rigsem job: {name}"))
+                .map_err(|e| eprintln!("rigsem: warning: no systemd scope ({e}); the job runs with nice only"))
+                .ok()
+        });
+        let gate_fds = gate.as_ref().map(|g| g.child);
         let mut cmd = Command::new(program);
         cmd.args(args);
         // SAFETY: the closure runs between fork and exec and only makes plain syscalls (signal,
-        // setpriority, ioprio_set, sched_setaffinity) on data prepared before the fork; it
-        // allocates nothing. Failures are ignored on purpose: a job without a lowered priority
-        // still runs (fail open).
+        // setpriority, ioprio_set, sched_setaffinity, and the gate's write, read and close) on
+        // data prepared before the fork; it allocates nothing. Failures are ignored on purpose: a
+        // job without a lowered priority still runs (fail open).
         unsafe {
             cmd.pre_exec(move || {
                 if reset_sigint {
@@ -90,11 +105,23 @@ impl Job {
                 if let Some(set) = &affinity {
                     libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), set);
                 }
+                if let Some(fds) = &gate_fds {
+                    fds.child_side();
+                }
                 Ok(())
             });
         }
         reset_ignored_sigchld();
-        let child = cmd.spawn().with_context(|| format!("cannot start {}", program.display()))?;
+        let spawned = cmd.spawn();
+        let scope = match gate.map(Gate::finish) {
+            Some(Ok(name)) => Some(name),
+            Some(Err(why)) if spawned.is_ok() && !why.is_empty() => {
+                eprintln!("rigsem: warning: no systemd scope ({why}); the job runs with nice only");
+                None
+            }
+            _ => None,
+        };
+        let child = spawned.with_context(|| format!("cannot start {}", program.display()))?;
         // Dropping the handle neither waits nor kills; the exit status is read with `wait4`.
         let pid = child.id();
         if nice && !priority_applied(pid, target_nice) {
@@ -108,11 +135,18 @@ impl Job {
             tracked: HashMap::new(),
             peak_memory: 0,
             gpu: gpu::selected().map(Tracker::new),
+            scope,
         })
     }
 
     pub fn root(&self) -> ProcId {
         self.root
+    }
+
+    /// The systemd scope the job runs in, if any.
+    #[cfg(test)]
+    pub(super) fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
     }
 
     /// Wait up to `timeout` for the root process to exit; Some(exit code) when it has.
@@ -455,6 +489,44 @@ mod tests {
         assert!(!crate::platform::is_alive(&ProcId { start_time: job.root().start_time + 1, ..job.root() }));
         assert_eq!(wait_exit(&mut job), 0);
         assert!(!crate::platform::is_alive(&job.root()));
+    }
+
+    #[test]
+    fn systemd_scope_holds_the_tree_when_available() {
+        let opts = LaunchOptions {
+            systemd_scope: Some(crate::platform::ScopeWeights { cpu: 10, io: 10 }),
+            ..LaunchOptions::default()
+        };
+        let mut job = sh_with("sleep 1 & wait; exit 4", &opts);
+        match scope::placement() {
+            Err(why) => {
+                // CI, containers, SSH, or a test run inside a scope with a memory limit.
+                eprintln!("no systemd scope here ({}); the job ran with nice only", why.reason);
+                assert!(job.scope().is_none());
+            }
+            Ok(_) => {
+                let name = job.scope().expect("job should be in a scope").to_string();
+                let cgroup = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+                let own = cgroup(job.root().pid);
+                let path = own.lines().find_map(|l| l.strip_prefix("0::")).unwrap().trim().to_string();
+                assert!(path.ends_with(&format!("/{}/{name}", scope::SLICE)), "{path}");
+                let weight = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/cpu.weight")).unwrap();
+                assert_eq!(weight.trim(), "10");
+                assert_eq!(nice_of(job.root().pid), Some(own_nice().max(BACKGROUND_NICE)));
+                // The child the shell starts after exec lands in the same scope.
+                let mut child = None;
+                for _ in 0..50 {
+                    child = job.sample(false).unwrap().procs.into_iter().find(|p| *p != job.root());
+                    if child.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let child = child.expect("the shell's child was not sampled");
+                assert!(cgroup(child.pid).contains(&name));
+            }
+        }
+        assert_eq!(wait_exit(&mut job), 4);
     }
 
     #[test]
