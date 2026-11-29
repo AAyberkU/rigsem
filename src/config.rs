@@ -268,7 +268,8 @@ impl Default for LinuxConfig {
 impl LinuxConfig {
     /// The scope weights when the scope is on, clamped to systemd's range.
     pub fn scope_weights(&self) -> Option<crate::platform::ScopeWeights> {
-        let io = if self.io_weight == 0 { 0 } else { self.io_weight.clamp(1, 10_000) };
+        // io_weight 0 stays 0 (unset); any other value is at least 1 already.
+        let io = self.io_weight.min(10_000);
         self.systemd_scope.then(|| crate::platform::ScopeWeights { cpu: self.cpu_weight.clamp(1, 10_000), io })
     }
 }

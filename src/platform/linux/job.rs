@@ -113,9 +113,11 @@ impl Job {
         }
         reset_ignored_sigchld();
         let spawned = cmd.spawn();
+        // A child that already exited (Ctrl+C at the gate, or a very short job) needs no warning.
+        let running = spawned.as_ref().is_ok_and(|c| entry(c.id()).is_some_and(|e| !e.zombie));
         let scope = match gate.map(Gate::finish) {
             Some(Ok(name)) => Some(name),
-            Some(Err(why)) if spawned.is_ok() && !why.is_empty() => {
+            Some(Err(why)) if running && !why.is_empty() => {
                 eprintln!("rigsem: warning: no systemd scope ({why}); the job runs with nice only");
                 None
             }

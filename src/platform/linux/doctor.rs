@@ -172,11 +172,19 @@ fn scope_check() -> Check {
     let detail = if on {
         format!("jobs run in their own scope in {} with {weights} (systemd {version})", scope::SLICE)
     } else {
+        // Without a cpu controller on the path there is no CPU group: autogroup or plain nice decides.
+        let now = match cpu_group() {
+            Some(group) => format!("nice alone only ranks them inside {group}"),
+            None if read("/proc/sys/kernel/sched_autogroup_enabled").is_some_and(|s| s.trim() == "1") => format!(
+                "no cpu controller above {}, so nice alone only ranks them within their session (autogroup)",
+                placement.own_unit
+            ),
+            None => format!("no cpu controller above {}, so nice ranks them against every process", placement.own_unit),
+        };
         format!(
             "systemd {version} user manager found; set [linux] systemd_scope = true so jobs run in {} with a low \
-             CPUWeight and yield to the whole desktop (nice alone only ranks them inside {})",
-            scope::SLICE,
-            cpu_group().unwrap_or(placement.own_unit)
+             CPUWeight and yield to the whole desktop ({now})",
+            scope::SLICE
         )
     };
     check("systemd-scope", Ok(detail))

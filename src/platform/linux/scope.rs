@@ -10,7 +10,8 @@
 //! contains the child's PID, waits until `/proc/<pid>/cgroup` shows the move and then opens the
 //! gate. So the job's first instruction already runs in the scope and every process it starts
 //! inherits it, while the job stays rigsem's own child in rigsem's process group: exit code,
-//! Ctrl+C, tree sampling and `ProcId` work as without a scope.
+//! Ctrl+C, tree sampling and `ProcId` work as without a scope. The child waits at most
+//! `GATE_TIMEOUT` for the gate, then runs anyway.
 //!
 //! Only weights are set: no quota, no memory limit. The scope is not tied to rigsem (no
 //! `AddRef`, no controller), so it lives as long as a process of the job does, then systemd
@@ -36,10 +37,22 @@ pub(super) const SLICE: &str = "background.slice";
 /// How long the user manager may take to move the child before the job starts without it.
 const MOVE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Hard cap on the child's wait at the gate, whatever busctl and D-Bus do. Covers busctl's own
+/// 2 s call timeout plus `MOVE_TIMEOUT`, with room to start busctl.
+const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Per-cgroup files that cap a process. A job must not leave a cgroup that has one of these set
-/// (the scope would take it out of the cap) nor enter a slice that has one. `pids.max` is not
-/// among them: systemd gives every unit the manager's `DefaultTasksMax`, the job's scope included.
-const LIMIT_FILES: [&str; 5] = ["memory.max", "memory.high", "memory.swap.max", "cpu.max", "io.max"];
+/// (the scope would take it out of the cap) nor enter a slice that has one. A non-empty
+/// `cpuset.cpus` or `cpuset.mems` restricts the CPUs or memory nodes at that level and counts too.
+/// `pids.max` is not among them: systemd gives every unit the manager's `DefaultTasksMax`, the
+/// job's scope included.
+const LIMIT_FILES: [&str; 7] =
+    ["memory.max", "memory.high", "memory.swap.max", "cpu.max", "io.max", "cpuset.cpus", "cpuset.mems"];
+
+/// `/proc/1/cgroup` of the host's systemd. The PID the child sends is the one in rigsem's PID
+/// namespace, but the user manager reads it in the host's: in a private PID namespace that sees
+/// the host's cgroups and session bus, the manager would move an unrelated process.
+const HOST_INIT_CGROUP: &str = "0::/init.scope";
 
 /// Why a scope cannot be used here; the job then gets nice only. These are facts about the
 /// environment (no user manager, a limit on the way), so `rigsem run` falls back silently and
@@ -57,22 +70,30 @@ pub(super) struct Placement {
     pub own_unit: String,
 }
 
-/// Can a job be put into a scope from here? Checks rigsem's cgroup (it must run under
-/// `user@<uid>.service`, the user manager's tree; a login session's `session-N.scope` (SSH, a
-/// text console) is not), the absence of limits on the way out and on `background.slice`, a
-/// session bus address and `busctl`. Cheap: no D-Bus call.
+/// Can a job be put into a scope from here? Checks that PID 1 is the host's systemd (no private
+/// PID namespace), rigsem's cgroup (it must run under `user@<uid>.service`, the user manager's
+/// tree; a login session's `session-N.scope` (SSH, a text console) is not), the absence of limits
+/// on the way out and on `background.slice`, a session bus address and `busctl`. Cheap: no D-Bus
+/// call.
 pub(super) fn placement() -> Result<Placement, Unavailable> {
+    let init = read("/proc/1/cgroup").unwrap_or_default();
     let cgroup = read("/proc/self/cgroup").unwrap_or_default();
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    placement_with(&cgroup, uid, Path::new("/sys/fs/cgroup"), &|k| std::env::var_os(k), &|| {
+    placement_with(&init, &cgroup, uid, Path::new("/sys/fs/cgroup"), &|k| std::env::var_os(k), &|| {
         super::process::resolve_program("busctl")
     })
 }
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
+/// Is `init_cgroup` (the text of `/proc/1/cgroup`) the host's systemd?
+fn is_host_init(init_cgroup: &str) -> bool {
+    init_cgroup.trim_end() == HOST_INIT_CGROUP
+}
+
 fn placement_with(
+    init_cgroup: &str,
     cgroup: &str,
     uid: u32,
     root: &Path,
@@ -80,6 +101,11 @@ fn placement_with(
     busctl: &dyn Fn() -> Option<PathBuf>,
 ) -> Result<Placement, Unavailable> {
     let no = |reason: String| Err(Unavailable { reason });
+    if !is_host_init(init_cgroup) {
+        return no(format!(
+            "PID 1 is not the host's systemd ({HOST_INIT_CGROUP}); rigsem may run in a PID namespace of its own"
+        ));
+    }
     let Some(path) = cgroup.lines().find_map(|l| l.strip_prefix("0::")).map(str::trim) else {
         return no("no cgroup v2".into());
     };
@@ -110,7 +136,7 @@ fn placement_with(
     Ok(Placement { busctl, own_unit })
 }
 
-/// The first limit file in `dir` that is set (a missing file or `max` is no limit).
+/// The first limit file in `dir` that is set (a missing or empty file or `max` is no limit).
 fn limit_in(dir: &Path) -> Option<&'static str> {
     LIMIT_FILES.into_iter().find(|f| {
         read(dir.join(f)).is_some_and(|text| {
@@ -120,6 +146,8 @@ fn limit_in(dir: &Path) -> Option<&'static str> {
                 "cpu.max" => t.split_whitespace().next().is_some_and(|q| q != "max"),
                 // One line per device with a limit; empty when there is none.
                 "io.max" => !t.is_empty(),
+                // A CPU or memory node list; empty when this level restricts nothing.
+                "cpuset.cpus" | "cpuset.mems" => !t.is_empty(),
                 _ => !t.is_empty() && t != "max",
             }
         })
@@ -205,6 +233,8 @@ pub(super) struct Gate {
     parent_pid_w: OwnedFd,
     parent_go_r: OwnedFd,
     helper: JoinHandle<Result<String, String>>,
+    /// The child stops waiting by then at the latest (the gate is made before the fork).
+    deadline: Instant,
 }
 
 /// File descriptors the child uses between fork and exec. All are close-on-exec.
@@ -229,6 +259,7 @@ fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 impl Gate {
     pub fn new(w: ScopeWeights, p: Placement, description: String) -> std::io::Result<Gate> {
+        let deadline = Instant::now() + GATE_TIMEOUT;
         let (pid_r, pid_w) = pipe()?;
         let (go_r, go_w) = pipe()?;
         let child =
@@ -244,20 +275,38 @@ impl Gate {
             let _ = go_w.write_all(&[1]);
             result
         })?;
-        Ok(Gate { child, parent_pid_w: pid_w, parent_go_r: go_r, helper })
+        Ok(Gate { child, parent_pid_w: pid_w, parent_go_r: go_r, helper, deadline })
     }
 
     /// The scope's unit name, or why the job runs without one (empty when no child started).
+    /// Never waits past the gate's deadline: a helper still in busctl then is left to end on its
+    /// own (detached), and the job counts as running without a scope.
     pub fn finish(self) -> Result<String, String> {
         drop(self.parent_pid_w);
         drop(self.parent_go_r);
+        // The helper opens the gate just before it returns; give it until the deadline.
+        while !self.helper.is_finished() && Instant::now() < self.deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if !self.helper.is_finished() {
+            return Err(format!("the systemd user manager did not answer within {} s", GATE_TIMEOUT.as_secs()));
+        }
         self.helper.join().unwrap_or_else(|_| Err("scope helper failed".into()))
     }
 }
 
+/// `CLOCK_MONOTONIC` in milliseconds; async-signal-safe (0 if the clock cannot be read).
+fn monotonic_ms() -> u64 {
+    // SAFETY: a zeroed timespec is a valid out-value for clock_gettime.
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` is valid for the call.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec.max(0) as u64 * 1000 + t.tv_nsec.max(0) as u64 / 1_000_000
+}
+
 impl ChildFds {
     /// Between fork and exec: report our PID, then wait until the helper opens the gate (one
-    /// byte or EOF). Only async-signal-safe calls, no allocation.
+    /// byte or EOF), at most `GATE_TIMEOUT`. Only async-signal-safe calls, no allocation.
     pub fn child_side(&self) {
         // SAFETY: plain syscalls on descriptors inherited from the parent; buffers are on the stack.
         unsafe {
@@ -265,8 +314,19 @@ impl ChildFds {
             libc::close(self.go_w);
             let pid = (libc::getpid() as u32).to_ne_bytes();
             if libc::write(self.pid_w, pid.as_ptr().cast(), pid.len()) == pid.len() as isize {
-                let mut b = [0u8; 1];
-                while libc::read(self.go_r, b.as_mut_ptr().cast(), 1) < 0 && *libc::__errno_location() == libc::EINTR {}
+                let deadline = monotonic_ms() + GATE_TIMEOUT.as_millis() as u64;
+                loop {
+                    let left = deadline.saturating_sub(monotonic_ms()).min(libc::c_int::MAX as u64) as libc::c_int;
+                    let mut fd = libc::pollfd { fd: self.go_r, events: libc::POLLIN, revents: 0 };
+                    // Readable (the byte or EOF): the gate is open. 0: the deadline passed. Either
+                    // way go on; only a signal (EINTR) waits again for the time that is left.
+                    // last_os_error only reads errno, as std's own code between fork and exec does.
+                    if libc::poll(&mut fd, 1, left) >= 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
+                    }
+                }
             }
             libc::close(self.pid_w);
             libc::close(self.go_r);
@@ -335,8 +395,10 @@ mod tests {
         Some("/usr/bin/busctl".into())
     }
 
+    const INIT: &str = "0::/init.scope\n";
+
     fn check(t: &Tree, cgroup: &str, env: Env) -> Result<Placement, Unavailable> {
-        placement_with(cgroup, 1000, &t.0, env, &found)
+        placement_with(INIT, cgroup, 1000, &t.0, env, &found)
     }
 
     #[test]
@@ -345,7 +407,11 @@ mod tests {
         t.file(&format!("{APP}/memory.max"), "max\n");
         t.file(&format!("{APP}/cpu.max"), "max 100000\n");
         t.file(&format!("{APP}/io.max"), "");
+        t.file(&format!("{APP}/cpuset.cpus"), "\n");
+        t.file(&format!("{APP}/cpuset.mems"), "");
         t.file("user.slice/user-1000.slice/user@1000.service/background.slice/memory.high", "max\n");
+        // A cpuset on the user manager itself stays in force for background.slice below it.
+        t.file("user.slice/user-1000.slice/user@1000.service/cpuset.cpus", "0-3\n");
         let p = check(&t, &format!("0::/{APP}\n"), &bus).unwrap();
         assert_eq!(p.own_unit, "app-term.scope");
     }
@@ -364,6 +430,17 @@ mod tests {
         t.file("user.slice/user-1000.slice/user@1000.service/background.slice/memory.high", "8589934592\n");
         assert!(check(&t, &cg, &bus).unwrap_err().reason.contains("background.slice has memory.high"));
         t.file("user.slice/user-1000.slice/user@1000.service/background.slice/memory.high", "max\n");
+        // A cpuset on the way out or on background.slice: the job must keep its CPUs and nodes.
+        t.file(&format!("{APP}/cpuset.cpus"), "0-3\n");
+        assert!(check(&t, &cg, &bus).unwrap_err().reason.contains("app-term.scope has cpuset.cpus"));
+        t.file(&format!("{APP}/cpuset.cpus"), "");
+        t.file("user.slice/user-1000.slice/user@1000.service/app.slice/cpuset.mems", "0\n");
+        assert!(check(&t, &cg, &bus).unwrap_err().reason.contains("app.slice has cpuset.mems"));
+        t.file("user.slice/user-1000.slice/user@1000.service/app.slice/cpuset.mems", "\n");
+        t.file("user.slice/user-1000.slice/user@1000.service/background.slice/cpuset.cpus", "4-7\n");
+        assert!(check(&t, &cg, &bus).unwrap_err().reason.contains("background.slice has cpuset.cpus"));
+        t.file("user.slice/user-1000.slice/user@1000.service/background.slice/cpuset.cpus", "");
+        assert!(check(&t, &cg, &bus).is_ok());
         // Every unit gets the manager's DefaultTasksMax; that is no reason to stay.
         t.file(&format!("{APP}/pids.max"), "18015\n");
         assert!(check(&t, &cg, &bus).is_ok());
@@ -373,7 +450,7 @@ mod tests {
         // A container with its own cgroup namespace, cgroup v1 only, another user's manager.
         assert!(check(&t, "0::/\n", &bus).is_err());
         assert!(check(&t, "1:name=systemd:/\n", &bus).unwrap_err().reason.contains("cgroup v2"));
-        assert!(placement_with(&cg, 1001, &t.0, &bus, &found).is_err());
+        assert!(placement_with(INIT, &cg, 1001, &t.0, &bus, &found).is_err());
         // No session bus, or no busctl.
         let none = |_: &str| None;
         assert!(check(&t, &cg, &none).unwrap_err().reason.contains("no session bus"));
@@ -381,7 +458,30 @@ mod tests {
         assert!(check(&t, &cg, &runtime_only).is_err());
         t.file("bus", "");
         assert!(check(&t, &cg, &runtime_only).is_ok());
-        assert!(placement_with(&cg, 1000, &t.0, &bus, &|| None).unwrap_err().reason.contains("busctl"));
+        assert!(placement_with(INIT, &cg, 1000, &t.0, &bus, &|| None).unwrap_err().reason.contains("busctl"));
+    }
+
+    #[test]
+    fn only_the_hosts_pid_1_allows_a_scope() {
+        assert!(is_host_init("0::/init.scope\n"));
+        assert!(is_host_init("0::/init.scope"));
+        // The init of a container or sandbox (own PID namespace, host cgroup namespace), a cgroup
+        // namespace root or another init, a hybrid v1/v2 host, a subgroup, an unreadable file (hidepid).
+        for init in [
+            "0::/system.slice/docker-0123abcd.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-box.scope\n",
+            "0::/\n",
+            "12:cpuset:/\n1:name=systemd:/init.scope\n0::/init.scope\n",
+            "0::/init.scope/sub\n",
+            "",
+        ] {
+            assert!(!is_host_init(init), "{init:?}");
+        }
+        let t = Tree::new("pidns");
+        let cg = format!("0::/{APP}\n");
+        let e = placement_with("0::/system.slice/docker-0123abcd.scope\n", &cg, 1000, &t.0, &bus, &found).unwrap_err();
+        assert!(e.reason.contains("PID namespace"), "{e:?}");
+        assert!(placement_with(INIT, &cg, 1000, &t.0, &bus, &found).is_ok());
     }
 
     #[test]

@@ -30,11 +30,12 @@ may change between minor versions; every such change is listed here.
   scope in `background.slice` with `CPUWeight=10` and `IOWeight=10` (`linux.cpu_weight`,
   `linux.io_weight`), so the job yields to the whole desktop and not only to the agent's own CPU
   group. Only weights, no quota or memory limit; the job stays rigsem's child, so exit code,
-  Ctrl+C, measurement and the queue are unchanged, and it outlives rigsem like before. Without a
-  reachable systemd user manager (servers, containers, WSL, SSH) or when rigsem runs under a
-  memory, CPU or I/O limit the job would leave, jobs silently keep plain nice. `rigsem doctor`
-  reports it and suggests it on a systemd desktop. `docs/research/load_test.py` runs the Linux
-  load test.
+  Ctrl+C, measurement and the queue are unchanged, and it outlives rigsem like before. The job
+  waits at most 5 s for the user manager, then starts anyway. Without a reachable systemd user
+  manager (servers, containers, WSL, SSH), in a PID namespace of its own, or when rigsem runs
+  under a memory, CPU, I/O or cpuset limit the job would leave, jobs silently keep plain nice.
+  `rigsem doctor` reports it and suggests it on a systemd desktop. `docs/research/load_test.py`
+  runs the Linux load test.
 
 ### Fixed
 

@@ -315,7 +315,10 @@ AMD Radeon 780M APU).
     `StartTransientUnit` with `PIDs=[pid]`, `Slice`, the weights, `Description` and
     `CollectMode=inactive-or-failed` through `busctl --user` (part of systemd; no D-Bus library
     needed), waits until `/proc/<pid>/cgroup` shows the scope (at most 2 s) and opens the gate. The
-    job's first instruction already runs in the scope and everything it starts inherits it.
+    job's first instruction already runs in the scope and everything it starts inherits it. The
+    child waits at the gate with `poll` against a `CLOCK_MONOTONIC` deadline: after 5 s it runs
+    anyway, whatever busctl or D-Bus do, and rigsem does not wait for a helper that is still busy
+    (the job counts as running without a scope; a late answer may still move it).
     `systemd-run --scope` was not used: it would sit between rigsem and the job until its `exec`,
     and when it cannot reach the bus it exits without running the job, with an exit code rigsem
     could not tell from the job's own.
@@ -323,18 +326,28 @@ AMD Radeon 780M APU).
     sampling, `ProcId` and the queue work as without a scope. nice +10 and the I/O level still
     apply inside the scope.
   - The scope is not tied to rigsem (no `AddRef`, no controller): it stays while any process of the
-    job lives, also after rigsem exits or is killed, and systemd removes it once it is empty.
-  - Used only when rigsem runs under `user@<uid>.service` (its own cgroup path says so; a login
-    session's `session-N.scope` from SSH or a text console does not count), a session bus is set
+    job lives, also after rigsem exits or is killed, and systemd removes it once it is empty. It is
+    not tied to the agent's unit either: stopping that unit (`systemctl --user stop`, or systemd
+    stopping an app's scope) kills the processes in its cgroup, and without the scope the job is
+    one of them; with the scope the job survives.
+  - Used only when PID 1 is the host's systemd (`/proc/1/cgroup` is exactly `0::/init.scope`; the
+    PID the child sends is the one in rigsem's PID namespace, so in a private PID namespace that
+    sees the host's cgroups and bus the user manager would move an unrelated process), rigsem runs
+    under `user@<uid>.service` (its own cgroup path says so; a login session's `session-N.scope`
+    from SSH or a text console does not count), a session bus is set
     (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`), `busctl` is on `PATH`, and no cgroup
     from below `user@<uid>.service` down to rigsem's own, nor `background.slice`, has
-    `memory.max`, `memory.high`, `memory.swap.max`, `cpu.max` or `io.max` set: moving the job
-    must neither take it out of a limit (`systemd-run -p MemoryMax=4G -- rigsem run ...`) nor put
-    it under one. `pids.max` does not count; every unit gets the manager's `DefaultTasksMax`.
+    `memory.max`, `memory.high`, `memory.swap.max`, `cpu.max` or `io.max` set, or a non-empty
+    `cpuset.cpus` or `cpuset.mems`: moving the job must neither take it out of a limit or cpuset
+    (`systemd-run -p MemoryMax=4G -- rigsem run ...`) nor put it under one. `pids.max` does not
+    count; every unit gets the manager's `DefaultTasksMax`.
     Otherwise the job silently starts as without the setting. If the call fails or the move does
     not show up in time, rigsem prints one warning line and the job starts with nice only.
   - systemd-oomd watches the user slices per cgroup; in its own scope a job is judged on its own
     instead of together with the agent's scope. rigsem sets nothing for oomd.
+  - A weight needs its controller: when the cpu or io controller is not yet on under
+    `user@<uid>.service`, the first scope makes systemd enable it on the way down to
+    `background.slice`, and from then on the desktop's other groups are scheduled by weight too.
 - **Job::sample.** The tree is found by parent PID in `/proc` from the root. Processes seen once
   stay tracked after they are reparented, so a daemonized grandchild is measured while it lives.
   Memory is the summed PSS of the live members (`/proc/<pid>/smaps_rollup`, so pages shared
@@ -361,7 +374,8 @@ AMD Radeon 780M APU).
   directory (the I/O priority needs BFQ; when the disk cannot be told, a note says so), and
   whether a systemd scope can be used (asking the user manager for its version). On a systemd
   desktop with `linux.systemd_scope` off it suggests turning it on, naming the CPU group nice
-  ranks jobs in now. Never a failure.
+  ranks jobs in now (or, with no cpu controller on rigsem's path, that autogroup or plain nice
+  decides). Never a failure.
 
 ## Ledger
 
