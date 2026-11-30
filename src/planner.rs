@@ -15,6 +15,16 @@ const MAX_DEPTH: u8 = 3;
 const ROUND_MB: u64 = 64;
 /// Upper bound for a planned CPU reservation; admission clamps it further.
 const MAX_CPU: u32 = 1024;
+/// Mean GPU utilisation (%) from which a run counts as using the GPU.
+const GPU_USE_PERCENT: f32 = 5.0;
+
+/// Runs shorter than this (ms) are always learned (see `measured_almost_nothing`).
+const UNMEASURED_MIN_WALL_MS: u64 = 60_000;
+/// Peak RAM (MiB) below which a longer run measured almost nothing. A Git Bash or cmd.exe
+/// root on its own is about 5-12 MiB.
+const UNMEASURED_MAX_RAM_MB: u64 = 32;
+/// Mean cores below which a longer run measured almost nothing.
+const UNMEASURED_MAX_CORES: f32 = 0.05;
 
 /// Tools whose subcommand words name the job (`cargo build`, `npm run build`).
 const SUBCOMMAND_TOOLS: &[&str] = &[
@@ -358,11 +368,27 @@ fn file_name(p: &str) -> String {
     p.rsplit(['/', '\\']).next().unwrap_or(p).to_lowercase()
 }
 
+/// A run of a minute or more that measured almost nothing: under 32 MiB of RAM, under 0.05
+/// cores on average and no GPU use. Its work most likely ran outside the job (on Windows, a
+/// program that left the job object), so the planner does not learn from it: a plan built from
+/// it would reserve almost nothing for a job that may need gigabytes. A job that really is
+/// that small for that long only loses its learned plan and keeps the declared or default one.
+/// Checked on the stored fields, so runs recorded by older versions are covered too.
+pub fn measured_almost_nothing(r: &RunRecord) -> bool {
+    r.wall_ms >= UNMEASURED_MIN_WALL_MS
+        && r.peak_ram_mb < UNMEASURED_MAX_RAM_MB
+        && r.avg_cores < UNMEASURED_MAX_CORES
+        && r.peak_vram_mb < ROUND_MB
+        && !(r.gpu_measured && r.avg_gpu_util >= GPU_USE_PERCENT)
+}
+
 /// Build the plan from the declaration, the kind's recent runs (newest first) and the config.
+/// Runs that measured almost nothing (`measured_almost_nothing`) are left out; when no other run
+/// is in the window, the plan comes from the declaration or the defaults.
 pub fn plan(kind: &str, declared: &Declared, history: &[RunRecord], cfg: &Config) -> Plan {
     let window = (cfg.history.window.max(1) as usize).min(history.len());
-    let history = &history[..window];
-    let measured = (!history.is_empty()).then(|| from_history(history, cfg.history.headroom));
+    let history: Vec<&RunRecord> = history[..window].iter().filter(|r| !measured_almost_nothing(r)).collect();
+    let measured = (!history.is_empty()).then(|| from_history(&history, cfg.history.headroom));
     let n = history.len() as u32;
     let anything_declared =
         declared.ram_mb.is_some() || declared.vram_mb.is_some() || declared.cpu_threads.is_some() || declared.gpu.is_some();
@@ -412,7 +438,7 @@ fn gpu_for_vram(vram_mb: u64) -> GpuClass {
     if vram_mb > 0 { GpuClass::Heavy } else { GpuClass::None }
 }
 
-fn from_history(h: &[RunRecord], headroom: f64) -> Resources {
+fn from_history(h: &[&RunRecord], headroom: f64) -> Resources {
     let headroom = headroom.max(0.0);
     let ram_p90 = p90(h.iter().map(|r| r.peak_ram_mb).collect(), u64::cmp);
     let vram_p90 = p90(h.iter().map(|r| r.peak_vram_mb).collect(), u64::cmp);
@@ -420,7 +446,8 @@ fn from_history(h: &[RunRecord], headroom: f64) -> Resources {
     // A run whose GPU load was not measured votes with the class it was planned with.
     let heavy_runs =
         h.iter().filter(|r| if r.gpu_measured { r.gpu_heavy } else { r.planned.gpu == GpuClass::Heavy }).count();
-    let gpu_used = h.iter().any(|r| if r.gpu_measured { r.avg_gpu_util >= 5.0 } else { r.planned.gpu != GpuClass::None });
+    let gpu_used =
+        h.iter().any(|r| if r.gpu_measured { r.avg_gpu_util >= GPU_USE_PERCENT } else { r.planned.gpu != GpuClass::None });
     let gpu = if heavy_runs * 2 > h.len() {
         GpuClass::Heavy
     } else if vram_p90 > 0 || gpu_used {
@@ -724,6 +751,56 @@ mod tests {
         // The same numbers measured as 0 % teach None, as before.
         let measured_zero = RunRecord { gpu_measured: true, ..unmeasured(GpuClass::Heavy) };
         assert_eq!(class(&[measured_zero]), GpuClass::None);
+    }
+
+    /// What rigsem 0.3.0 recorded for `"$BASH" -c "pnpm exec ... > log 2>&1"` on Windows: only the
+    /// idle root bash was measured.
+    fn empty(wall_ms: u64) -> RunRecord {
+        RunRecord { wall_ms, peak_commit_mb: 11, ..run(10, 0, 0.0001, 0.0, false) }
+    }
+
+    #[test]
+    fn long_runs_that_measured_almost_nothing_are_not_learned() {
+        assert!(measured_almost_nothing(&empty(60_000)));
+        assert!(measured_almost_nothing(&empty(473_000)));
+        // Short runs are learned as they are: a quick tool really is that small.
+        assert!(!measured_almost_nothing(&empty(59_999)));
+        let wall = |r: RunRecord| RunRecord { wall_ms: 120_000, ..r };
+        assert!(measured_almost_nothing(&wall(run(31, 0, 0.049, 4.9, false))));
+        // Any real use keeps the run: RAM, CPU, VRAM or a measured GPU load.
+        assert!(!measured_almost_nothing(&wall(run(32, 0, 0.0, 0.0, false))));
+        assert!(!measured_almost_nothing(&wall(run(10, 0, 0.05, 0.0, false))));
+        assert!(!measured_almost_nothing(&wall(run(10, 64, 0.0, 0.0, false))));
+        assert!(!measured_almost_nothing(&wall(run(10, 0, 0.0, 5.0, false))));
+        // An unmeasured GPU load is no evidence of use.
+        assert!(measured_almost_nothing(&RunRecord { gpu_measured: false, ..wall(run(10, 0, 0.0, 50.0, true)) }));
+
+        // Only such runs in the window: the declaration or the defaults, never a zero plan.
+        let h = vec![empty(473_000); 5];
+        let p = plan("k", &Declared::default(), &h, &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::Default, 0));
+        assert_eq!(p.resources, Resources { ram_mb: 1024, vram_mb: 0, cpu_threads: 1, gpu: GpuClass::None });
+        let d = Declared { ram_mb: Some(6144), cpu_threads: Some(4), gpu: Some(GpuClass::Light), ..Default::default() };
+        let p = plan("k", &d, &h, &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::Declared, 0));
+        assert_eq!(p.resources, Resources { ram_mb: 6144, vram_mb: 0, cpu_threads: 4, gpu: GpuClass::Light });
+        let o = Declared { ram_mb: Some(2048), override_history: true, ..Default::default() };
+        let p = plan("k", &o, &h, &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::Override, 0));
+        assert_eq!(p.resources, Resources { ram_mb: 2048, vram_mb: 0, cpu_threads: 1, gpu: GpuClass::None });
+
+        // Mixed with real runs: only the real ones count.
+        let mut h = vec![empty(300_000); 8];
+        h.extend([run(800, 0, 1.1, 0.0, false), run(1000, 0, 1.0, 0.0, false)]);
+        let p = plan("k", &d, &h, &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::History, 2));
+        // p90 = 1000 MiB * 1.2 = 1200 -> 1216; cores 1.1 * 1.2 = 1.32 -> 2.
+        assert_eq!(p.resources, Resources { ram_mb: 1216, vram_mb: 0, cpu_threads: 2, gpu: GpuClass::None });
+
+        // A GPU job whose own process holds the VRAM is learned as before.
+        let gpu = RunRecord { wall_ms: 600_000, ..run(20, 4000, 0.01, 90.0, true) };
+        let p = plan("k", &Declared::default(), &[gpu], &cfg());
+        assert_eq!(p.resources, Resources { ram_mb: 64, vram_mb: 4800, cpu_threads: 1, gpu: GpuClass::Heavy });
     }
 
     #[test]

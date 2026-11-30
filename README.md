@@ -175,7 +175,7 @@ waiting  #13 python:train.py   1m02s  VRAM: needs 8.0 GB, 5.1 GB free
 
 | Command | Purpose |
 | --- | --- |
-| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. |
+| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. `--allow-breakaway` (Windows): only for a program that fails with "access denied" because it starts children outside the job; those children may go unmeasured. |
 | `rigsem status [--json]` | Capacity, running jobs, waiting jobs, last 5 warnings. |
 | `rigsem plan [run flags] -- <program> [args...]` | Show the kind, the reservation, its source, and whether it would start now. Runs nothing. |
 | `rigsem history [KIND] [--json]` | Kinds with run counts; with `KIND`, its recent runs and current plan. |
@@ -189,7 +189,10 @@ Sizes are written like `512M` or `8G`. Read commands accept `--json`.
 
 How a reservation is chosen, in order: measured history (90th-percentile peak of the last 10 runs
 times 1.2), then your `--ram` / `--vram` / `--cpu` / `--gpu` estimate, then the configured
-defaults (1 GB RAM, 1 thread). `--override` uses your numbers even when history exists.
+defaults (1 GB RAM, 1 thread). `--override` uses your numbers even when history exists. A run of
+a minute or more that measured almost nothing (under 32 MB RAM, under 0.05 cores, no GPU use) is
+not learned: its work most likely ran outside the job. rigsem prints a warning, and `rigsem
+history` marks the run `unmeasured`.
 
 How a job is admitted: it must fit both the ledger (the sum of reservations) and the real free
 memory, and a heavy GPU job needs a free heavy slot (default 1). The queue is FIFO with backfill:

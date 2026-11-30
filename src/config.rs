@@ -26,6 +26,7 @@ pub struct Config {
     pub hook: HookConfig,
     pub output: OutputConfig,
     pub linux: LinuxConfig,
+    pub windows: WindowsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,6 +275,17 @@ impl LinuxConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowsConfig {
+    /// Let programs in a job start children outside its job object with
+    /// `CREATE_BREAKAWAY_FROM_JOB`. Off: such a program fails with "access denied", but every
+    /// descendant stays in the job and is measured. On: Git Bash (MSYS) starts every program it
+    /// runs outside the job, so those jobs measure almost nothing. `rigsem run --allow-breakaway`
+    /// turns it on for one job. Ignored on macOS and Linux.
+    pub allow_breakaway: bool,
+}
+
 /// Resolved file locations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paths {
@@ -380,6 +392,16 @@ mod tests {
         let big = Config::parse("[linux]\nsystemd_scope = true\ncpu_weight = 99999\nio_weight = 99999\n").unwrap();
         assert_eq!(big.linux.scope_weights(), Some(crate::platform::ScopeWeights { cpu: 10_000, io: 10_000 }));
         assert!(Config::parse("[linux]\ncpu_quota = 10\n").is_err());
+    }
+
+    #[test]
+    fn breakaway_is_off_by_default() {
+        let c = Config::default();
+        assert!(!c.windows.allow_breakaway);
+        let text = Config::default_toml();
+        assert!(text.contains("[windows]\nallow_breakaway = false\n"), "{text}");
+        assert!(Config::parse("[windows]\nallow_breakaway = true\n").unwrap().windows.allow_breakaway);
+        assert!(Config::parse("[windows]\nbreakaway = true\n").is_err());
     }
 
     #[test]

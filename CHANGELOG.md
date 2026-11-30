@@ -7,6 +7,29 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: jobs run through Git Bash measured almost nothing. The job object allowed breakaway,
+  so Git Bash (MSYS) started every program it ran outside the job. With
+  `"$BASH" -c "pnpm ... > log 2>&1"` (also `&`, `|`, `;`, `cd x && ...`, and the hook's own Bash
+  rewrite) bash forks and the forked child's `sh` shim and everything below it ran unseen:
+  about 10 MB and 0.00 cores for runs of minutes, learned as plans of 0.1 GB and 1 CPU that
+  replaced the agent's estimate. Job objects no longer allow breakaway, so the whole tree stays
+  in the job and is measured.
+- A run of a minute or more that measured almost nothing (under 32 MiB RAM, under 0.05 cores on
+  average, no VRAM or GPU use) no longer shapes its kind's plan; the plan falls back to the
+  declared values or the defaults. This also covers such runs already in the history. rigsem
+  prints `rigsem: warning: <kind> measured almost nothing in <time>; not learned (its work may
+  run outside the job)` at the end of such a run (also with `--quiet`), and `rigsem history`
+  marks it `unmeasured` (`"unmeasured": true` in JSON).
+
+### Added
+
+- Windows: `[windows] allow_breakaway` (default `false`) and `rigsem run --allow-breakaway` (one
+  job) bring back breakaway for a program that always starts children with
+  `CREATE_BREAKAWAY_FROM_JOB` and now fails with "access denied". Those children are followed by
+  the descendant tracking, and Git Bash again runs everything outside the job.
+
 ## [0.3.0] - 2026-11-29
 
 Linux support by @KkelebekK (#6, #8, #9), with testing and Windows test fixes by @Bilaxten (#7).
