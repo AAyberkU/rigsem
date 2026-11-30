@@ -7,6 +7,10 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-30
+
+Windows measurement fix: Git Bash jobs stay in the job object (#10).
+
 ### Fixed
 
 - Windows: jobs run through Git Bash measured almost nothing. The job object allowed breakaway,
