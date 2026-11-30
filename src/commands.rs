@@ -344,6 +344,17 @@ pub fn history(kind: Option<&str>, json: bool) -> Result<i32> {
     let runs = ledger.runs_for_kind(&kind, cfg.history.window)?;
     let plan = planner::plan(&kind, &Declared::default(), &runs, &cfg);
     if json {
+        // `unmeasured`: the planner ignores the run (it measured almost nothing).
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|r| {
+                let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("unmeasured".into(), Value::Bool(planner::measured_almost_nothing(r)));
+                }
+                v
+            })
+            .collect();
         print_json(&json!({ "kind": kind, "runs": runs, "plan": plan }))?;
     } else if runs.is_empty() {
         println!("rigsem: no history for {kind}");
@@ -376,6 +387,9 @@ fn run_line(r: &RunRecord, now: i64) -> String {
     }
     if r.overuse {
         l.push_str("  overuse");
+    }
+    if planner::measured_almost_nothing(r) {
+        l.push_str("  unmeasured");
     }
     l
 }
@@ -652,6 +666,8 @@ mod tests {
         );
         let quiet = RunRecord { peak_vram_mb: 0, avg_gpu_util: 0.0, waited_ms: 0, overuse: false, ..r };
         assert_eq!(run_line(&quiet, 30_000), " 30s ago     42s  exit 0  RAM 2.3 GB  CPU 5.1");
+        let unmeasured = RunRecord { wall_ms: 473_000, peak_ram_mb: 10, avg_cores: 0.0, ..quiet };
+        assert_eq!(run_line(&unmeasured, 30_000), " 30s ago   7m53s  exit 0  RAM 0.0 GB  CPU 0.0  unmeasured");
     }
 
     #[test]

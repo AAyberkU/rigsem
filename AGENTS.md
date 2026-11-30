@@ -21,7 +21,11 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Set `RIGSEM_HOME` to a temporary directory when you run the binary or tests, so your real config
-and database stay untouched. Run heavy cargo commands through `rigsem run` when it is installed.
+and database stay untouched. Run heavy cargo commands through `rigsem run` when it is installed,
+with the program directly after `--` (`rigsem run --kind k -- cargo test`), never wrapped in a shell.
+
+After `cargo publish`, run `cargo clean -p rigsem` once: otherwise cargo may keep building the
+packaged copy of the published source instead of `src` and silently run a stale binary.
 
 ## Layout and ownership
 

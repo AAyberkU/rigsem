@@ -33,16 +33,21 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-           [--override] [--session S] [--quiet] -- <program> [args...]
+           [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]
 ```
 
-- Everything after `--` is the command, started directly (no shell). For shell syntax, from Git
+- Everything after `--` is the command, started directly (no shell). Put the heavy program
+  directly after `--` when you can and keep redirects in your own shell:
+  `rigsem run --kind k -- pnpm exec tsx a.mts > log 2>&1`. For shell syntax, from Git
   Bash use `rigsem run -- "$BASH" -c " a && b"` (plain `bash` may resolve to WSL's bash.exe; the
   leading space keeps Git Bash from rewriting a script that starts with `/`), from PowerShell
   `rigsem run -- pwsh -NoProfile -Command "a; b"`; on macOS use `rigsem run -- zsh -c "a && b"`
   (or `sh -c`), on Linux `rigsem run -- bash -c "a && b"` (or `sh -c`).
 - rigsem exits with the job's exit code. The job's stdout and stderr pass through unchanged;
   rigsem's own lines start with `rigsem:` and go to stderr.
+- `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
+  a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
+  almost nothing, so put that program directly after `--`.
 
 Examples:
 
@@ -87,6 +92,9 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
   rigsem ran and the job had waited 10 minutes, so it started anyway. Expect it to be slower if
   the PC swaps.
 - `warning`: the job used more than it reserved. Nothing was stopped. The next run reserves more.
+- `warning: <kind> measured almost nothing in 7m53s; not learned`: the work ran where rigsem
+  could not measure it, or the job really is tiny. The next run reserves your estimate or the
+  default. Give `--ram`/`--cpu` and put the heavy program directly after `--`.
 - `spilled ... of VRAM into system RAM`: the job ran out of VRAM and is slower.
 - `warning: no systemd scope (...)` (Linux, with `linux.systemd_scope` on): the job runs with
   nice only. Nothing to do.

@@ -90,9 +90,18 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
 - **Job::spawn.** Create a job object (unnamed). Limits: `JOB_OBJECT_LIMIT_PRIORITY_CLASS` with
   `BELOW_NORMAL_PRIORITY_CLASS` when `below_normal`; `JOB_OBJECT_LIMIT_AFFINITY` when
   `reserve_threads > 0` (all logical threads minus the highest `reserve_threads`, never fewer than
-  one). Also `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so a program that asks for
-  `CREATE_BREAKAWAY_FROM_JOB` can still start its child (otherwise CreateProcess fails); such a
-  child is followed by the descendant tracking below. These limits need
+  one). Breakaway is not allowed by default, so every descendant stays in the job and job
+  accounting covers the whole tree. Reason: Git Bash (MSYS, `msys-2.0.dll`) checks the job and,
+  when it allows breakaway, starts every program it runs with `CREATE_BREAKAWAY_FROM_JOB`. With
+  `"$BASH" -c "pnpm ... > log 2>&1"` (also `&`, `|`, `;` or `cd x && ...`), bash forks, the forked
+  child starts the `sh` shim of pnpm, npm or npx outside the job and exits within milliseconds,
+  so the descendant tracking below cannot link the work to a tracked parent. rigsem 0.3.0, which
+  allowed breakaway, measured only the idle root bash for such jobs (about 10 MB and 0.00 cores
+  for minutes) and learned plans of 0.1 GB and 1 CPU from it. Trade-off: a program that always
+  asks for `CREATE_BREAKAWAY_FROM_JOB` now fails to start its child with access denied. The
+  opt-in `windows.allow_breakaway` (config) or `rigsem run --allow-breakaway` (one job) adds
+  `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; such children are then followed by the descendant tracking
+  below, and Git Bash runs everything outside the job again. These limits are set through
   `JobObjectExtendedLimitInformation` (the basic class rejects the breakaway flag). Never set
   kill-on-close, silent breakaway, memory, process-count or CPU-rate limits. Start the
   child with `std::process::Command` (inherited stdio, cwd, env) and creation flags
@@ -113,10 +122,11 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   highest per-engine `\GPU Engine(pid_<pid>_*<adapter>*)\Utilization Percentage` summed over
   members (cap 100). Use wildcard counters and filter instance names by prefix `pid_<pid>_`.
 - **Descendants outside the job.** Some launchers start the real program outside the job (for
-  example the Microsoft Store Python launcher, whose interpreter lands in the package's own job).
-  `sample()` therefore also follows descendants of tracked processes by parent PID (Toolhelp
-  snapshot at most every 2 s), samples them like members, and sets Below Normal, memory and I/O
-  priority on them directly.
+  example the Microsoft Store Python launcher, whose interpreter lands in the package's own job),
+  and with breakaway allowed a program's children can leave it too. `sample()` therefore also
+  follows descendants of tracked processes by parent PID (Toolhelp snapshot at most every 2 s),
+  samples them like members, and sets Below Normal, memory and I/O priority on them directly. A
+  descendant whose parent already exited is not found this way.
 - **Job::wait_timeout.** `WaitForSingleObject` on the root process handle; exit code via
   `GetExitCodeProcess`. rigsem tracks the root only: when the root exits the job is done
   (orphaned grandchildren keep running and are not tracked further).
@@ -473,7 +483,16 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
 
 ## Planning
 
-`plan(kind, declared, history, cfg)` with history newest first, limited to `history.window`:
+`plan(kind, declared, history, cfg)` with history newest first, limited to `history.window`.
+
+Unmeasured runs are left out first (`measured_almost_nothing`): a run of at least 60 s with a
+peak RAM under 32 MiB, under 0.05 cores on average, a peak VRAM under 64 MiB and no measured GPU
+use (mean utilisation under 5 %, or not measured). Such a run most likely did its work outside
+the job: a program that left the job object, or a client whose server does the work. A Git Bash
+or cmd.exe root alone is about 5-12 MiB. The rule reads only stored fields, so runs recorded
+before it existed are covered without a migration. A job that really is that small for that
+long loses only its learned plan: it keeps the declared values or the defaults, never a plan of
+almost zero. The rest of this section talks about the remaining runs.
 
 - `--override`: use declared values; missing ones fall back to history, then defaults.
   Source `override`.
@@ -502,7 +521,8 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
    job anyway with a warning (fail open: rigsem must not make work impossible).
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
-   `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, .. }`.
+   `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
+   --allow-breakaway || cfg.windows.allow_breakaway, .. }`.
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
@@ -518,7 +538,10 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
    sample, overuse flag), and unless `--quiet` or
    `output.summary = false` print one line:
    `rigsem: done <kind> in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB, GPU 71% heavy;
-   reserved RAM 2.0 GB, CPU 4, VRAM 2.0 GB (from history)`. Omit GPU parts when unused.
+   reserved RAM 2.0 GB, CPU 4, VRAM 2.0 GB (from history)`. Omit GPU parts when unused. When the
+   planner will not learn from the run (see Planning), print one more line, also with `--quiet`,
+   and add it as an event: `rigsem: warning: <kind> measured almost nothing in 7m53s; not learned
+   (its work may run outside the job)`.
 7. Exit with the child's exit code. Errors before the child starts: exit 1 with
    `rigsem: error: ...` (except program not found: 127).
 
@@ -530,7 +553,9 @@ transaction while sleeping.
 All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-  [--override] [--session S] [--quiet] -- <program> [args...]`
+  [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]`.
+  `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
+  Job::spawn).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```
@@ -542,7 +567,7 @@ All read commands accept `--json`. Text output is compact (agents read it).
 - `rigsem plan [run flags] -- <program> [args]`: kind, plan, source, and whether it would start
   now (with reasons), without running anything.
 - `rigsem history [KIND] [--json]`: kinds with run counts; with KIND, its recent runs and the
-  current plan.
+  current plan. Runs the planner leaves out are marked `unmeasured` (JSON: `"unmeasured": true`).
 - `rigsem forget KIND`: delete a kind's history.
 - `rigsem doctor [--json]`: platform checks plus config path, db path writable, config valid,
   `rigsem` on PATH.
@@ -577,7 +602,9 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 - Bash rewrite: `rigsem run --kind '<kind>' [--session '<session_id>'] -- "$BASH" -c ' <command>'`
   with single quotes escaped as `'\''`. The leading space stops Git Bash (MSYS) from converting a
   script that starts with `/` or `name=/path` into a Windows path. (`$BASH` is Git Bash's own path; the MSYS layer converts
-  it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.)
+  it to a Windows path for rigsem. Plain `bash` could resolve to WSL's bash.exe.) The job object
+  allows no breakaway by default, so everything the script runs, `sh` shims such as pnpm's
+  included, stays in the job and is measured (see Job::spawn).
 - On macOS and Linux the Bash tool may run zsh, where `$BASH` is unset, so the shell word is
   `"${BASH:-$([ -n "${ZSH_VERSION-}" ] && echo zsh || echo sh)}"`: bash when the tool runs bash, zsh
   when it runs zsh, `sh` otherwise. The script is the same single-quoted `' <command>'`. Shell

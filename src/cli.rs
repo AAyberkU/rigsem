@@ -111,9 +111,19 @@ struct RunCmd {
     /// No summary line at the end.
     #[arg(long, short)]
     quiet: bool,
+    /// Windows: let programs that need CREATE_BREAKAWAY_FROM_JOB start children outside the job.
+    /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
+    #[arg(long)]
+    allow_breakaway: bool,
     /// The program and its arguments, passed through untouched.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<OsString>,
+}
+
+impl RunCmd {
+    fn into_run_args(self) -> RunArgs {
+        RunArgs { allow_breakaway: self.allow_breakaway, ..self.job.into_run_args(self.command, self.quiet) }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -140,6 +150,7 @@ impl JobFlags {
             },
             session: self.session,
             quiet,
+            allow_breakaway: false,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
         }
@@ -165,7 +176,7 @@ fn is_hook_call(args: &[OsString]) -> bool {
 
 fn dispatch(cli: Cli) -> Result<i32> {
     match cli.command {
-        Command::Run(c) => runner::run(c.job.into_run_args(c.command, c.quiet)),
+        Command::Run(c) => runner::run(c.into_run_args()),
         Command::Status { json } => commands::status(json),
         Command::Plan(c) => commands::plan(&c.job.into_run_args(c.command, false), c.json),
         Command::History { kind, json } => commands::history(kind.as_deref(), json),
@@ -207,7 +218,7 @@ mod tests {
 
     fn run_args(args: &[&str]) -> RunArgs {
         match parse(args).unwrap().command {
-            Command::Run(c) => c.job.into_run_args(c.command, c.quiet),
+            Command::Run(c) => c.into_run_args(),
             other => panic!("not run: {other:?}"),
         }
     }
@@ -224,6 +235,15 @@ mod tests {
         assert_eq!(a.program, "cargo");
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
+        assert!(!a.allow_breakaway);
+    }
+
+    #[test]
+    fn run_allow_breakaway() {
+        let a = run_args(&["run", "--allow-breakaway", "--", "setup.exe", "--allow-breakaway"]);
+        assert!(a.allow_breakaway);
+        assert_eq!(a.program, "setup.exe");
+        assert_eq!(strs(&a.args), ["--allow-breakaway"]);
     }
 
     #[test]

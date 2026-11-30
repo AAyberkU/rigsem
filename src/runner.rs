@@ -30,6 +30,9 @@ pub struct RunArgs {
     pub session: Option<String>,
     /// No summary line at the end.
     pub quiet: bool,
+    /// Windows: let the job's programs start children outside its job object (also on with
+    /// `windows.allow_breakaway`).
+    pub allow_breakaway: bool,
     pub program: OsString,
     pub args: Vec<OsString>,
 }
@@ -89,6 +92,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let opts = LaunchOptions {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
+        allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
         ..LaunchOptions::default()
     };
     let mut job = match Job::spawn(&program, &a.args, &opts) {
@@ -120,7 +124,19 @@ pub fn run(a: RunArgs) -> Result<i32> {
     if !a.quiet && cfg.output.summary {
         eprintln!("{}", summary(&record, &plan, managed));
     }
+    // A warning, so `--quiet` does not hide it.
+    if let Some(message) = unmeasured_warning(&record) {
+        eprintln!("rigsem: warning: {message}");
+        lease.event(&kind, &message);
+    }
     Ok(code)
+}
+
+/// The warning for a run the planner will not learn from (`planner::measured_almost_nothing`).
+fn unmeasured_warning(r: &RunRecord) -> Option<String> {
+    planner::measured_almost_nothing(r).then(|| {
+        format!("{} measured almost nothing in {}; not learned (its work may run outside the job)", r.kind, dur(r.wall_ms))
+    })
 }
 
 fn load_config(paths: &Paths) -> Config {
@@ -627,6 +643,23 @@ mod tests {
             summary(&rec, &p, false),
             "rigsem: done k in 1.0s (exit 3): RAM 0.5 GB, CPU 0.5 cores; ran without a reservation"
         );
+    }
+
+    #[test]
+    fn unmeasured_runs_warn() {
+        let p = plan(Resources { ram_mb: 64, cpu_threads: 1, ..Resources::default() });
+        // 7m53s with only an idle Git Bash root measured.
+        let idle = Meter { peak_ram_mb: 10, peak_commit_mb: 11, cpu_time_ms: 40, ..Meter::default() };
+        let rec = run_record(&p, &idle, &Warner::default(), &Config::default(), 473_000, 0, 0);
+        assert_eq!(
+            unmeasured_warning(&rec).as_deref(),
+            Some("k measured almost nothing in 7m53s; not learned (its work may run outside the job)")
+        );
+        let short = run_record(&p, &idle, &Warner::default(), &Config::default(), 59_000, 0, 0);
+        assert_eq!(unmeasured_warning(&short), None);
+        let busy = Meter { cpu_time_ms: 400_000, ..idle };
+        let rec = run_record(&p, &busy, &Warner::default(), &Config::default(), 473_000, 0, 0);
+        assert_eq!(unmeasured_warning(&rec), None);
     }
 
     #[test]

@@ -127,6 +127,14 @@ Ignored on Windows and macOS.
 | `cpu_weight` | `10` | `CPUWeight` of the scope, 1 to 10000 (systemd's default is 100, `background.slice` itself has 30). Out-of-range values are clamped when a job starts; `rigsem config show` prints the value as written. |
 | `io_weight` | `10` | `IOWeight` of the scope, 1 to 10000. `0` leaves it unset. Values above 10000 are clamped like `cpu_weight`. Like the I/O priority, it only has an effect with an I/O scheduler that honours weights (BFQ). |
 
+## `[windows]`
+
+Ignored on macOS and Linux.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
+
 ## Example
 
 A gaming PC that shares its GPU with games, where agents may use more threads than cores:

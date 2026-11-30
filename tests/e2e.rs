@@ -264,6 +264,46 @@ fn hook_rewrite_runs_in_git_bash() {
     assert!(text(&run.stderr).contains("rigsem: done printf in "), "{}", text(&run.stderr));
 }
 
+/// The shape agents and the hook use: Git Bash forks for the redirect, and the forked child runs
+/// an sh script (like the pnpm, npm and npx shims) that runs a CPU-heavy native program. rigsem
+/// 0.3.0 let Git Bash start the script outside the job (breakaway was allowed) and measured
+/// only the idle root bash: about 10 MB and 0.0 cores. The work must now be measured, and
+/// `--allow-breakaway` must still run the job. Skipped without Git Bash.
+#[test]
+fn git_bash_shim_with_redirect_is_measured() {
+    let Some(bash) = git_bash() else {
+        eprintln!("skipped: Git Bash not found");
+        return;
+    };
+    let home = Home::new("gitbash-shim", "");
+    let shim = home.dir.join("shim.sh");
+    // powershell.exe is a native program on every Windows. A fixed amount of work (about 2 s of
+    // CPU on a Ryzen 5 7500F), so a busy machine makes it slower, not lighter.
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nexec powershell.exe -NoProfile -NonInteractive -Command \
+         '$x = 0; for ($i = 0; $i -lt 1500000; $i++) { $x += $i }'\n",
+    )
+    .unwrap();
+    let fwd = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
+    let script = format!(" {} > {} 2>&1", fwd(&shim), fwd(&home.dir.join("shim.log")));
+    let bash = bash.to_string_lossy().into_owned();
+
+    let out = home.output(&["run", "--kind", "e2e:shim", "--", &bash, "-c", &script]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let h = home.json(&["history", "e2e:shim", "--json"]);
+    let r = &h["runs"][0];
+    let cpu_ms = r["avg_cores"].as_f64().unwrap() * r["wall_ms"].as_f64().unwrap();
+    // Escaped, rigsem measured only the idle bash: about 15-40 ms.
+    assert!(cpu_ms >= 500.0, "{cpu_ms:.0} ms of CPU measured: {h}");
+    assert!(r["peak_ram_mb"].as_u64().unwrap() >= 32, "{h}");
+    assert_eq!(r["unmeasured"], false, "{h}");
+
+    let out = home.output(&["run", "--kind", "e2e:shim-breakaway", "--allow-breakaway", "--", &bash, "-c", &script]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("rigsem: done e2e:shim-breakaway in "), "{}", text(&out.stderr));
+}
+
 /// PATH with the built rigsem.exe first, so a rewritten command finds `rigsem`.
 fn path_with_rigsem() -> std::ffi::OsString {
     let exe_dir = PathBuf::from(env!("CARGO_BIN_EXE_rigsem")).parent().unwrap().to_path_buf();

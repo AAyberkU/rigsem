@@ -1,14 +1,21 @@
 //! A job: one child process tree inside a job object, with soft background priorities.
 //!
 //! The job object only carries a Below Normal priority-class limit and, optionally, an
-//! affinity limit. It never sets kill-on-close, breakaway, memory, CPU-rate or process-count
-//! limits: closing rigsem (or this handle) leaves the job running.
+//! affinity limit. It never sets kill-on-close, silent breakaway, memory, CPU-rate or
+//! process-count limits: closing rigsem (or this handle) leaves the job running.
 //!
-//! Some descendants leave the job object without asking: packaged (Microsoft Store / MSIX)
-//! programs started through an app execution alias, such as the Store Python behind a venv's
-//! python.exe, are created by the system in their own job. Sampling therefore also adopts
-//! descendants of tracked processes (by parent PID, from a Toolhelp snapshot at most every
-//! `ESCAPE_SCAN_INTERVAL`) and measures them alongside the job.
+//! Breakaway is not allowed by default, so every descendant stays in the job and job
+//! accounting covers the whole tree. When a job allows it, Git Bash (MSYS) starts every program
+//! it runs with `CREATE_BREAKAWAY_FROM_JOB`, and a forked bash child that runs another MSYS
+//! program leaves that program with a dead parent, out of reach of the tracking below.
+//! `LaunchOptions::allow_breakaway` turns breakaway on for programs that insist on it.
+//!
+//! Some descendants leave the job object anyway: packaged (Microsoft Store / MSIX) programs
+//! started through an app execution alias, such as the Store Python behind a venv's
+//! python.exe, are created by the system in their own job, and with breakaway allowed a
+//! program's children can leave too. Sampling therefore also adopts descendants of tracked
+//! processes (by parent PID, from a Toolhelp snapshot at most every `ESCAPE_SCAN_INTERVAL`) and
+//! measures them alongside the job.
 
 use super::super::LaunchOptions;
 use super::gpu::{self, ProcessGpuCounters};
@@ -336,16 +343,20 @@ fn job_totals(job: HANDLE) -> Result<Totals> {
     Ok(Totals { cpu_ms: ticks / 10_000, peak_commit_bytes: extended.PeakJobMemoryUsed as u64 })
 }
 
-/// A new unnamed job object with the priority and affinity limits from `opts`.
+/// A new unnamed job object with the priority, affinity and breakaway limits from `opts`.
 ///
-/// `JOB_OBJECT_LIMIT_BREAKAWAY_OK` lets a program that asks for `CREATE_BREAKAWAY_FROM_JOB`
-/// start its child at all (otherwise CreateProcess fails with access denied); such children
-/// are then followed by the descendant tracking in `sample`. Silent breakaway is not set, so
-/// every other child stays in the job.
+/// Breakaway is off unless `opts.allow_breakaway`: Git Bash (MSYS) checks the job and, when
+/// breakaway is allowed, starts every program it runs outside the job, so the job would
+/// measure almost nothing. Without it, a program that asks for `CREATE_BREAKAWAY_FROM_JOB`
+/// fails to start its child with access denied. With it, such children are followed by the
+/// descendant tracking in `sample`. Silent breakaway is never set.
 pub(super) fn create_job(opts: &LaunchOptions) -> Result<OwnedHandle> {
     // SAFETY: default security, no name; the returned handle is owned by `job`.
     let job = own(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.context("CreateJobObjectW")?);
-    let mut limits = JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags: JOB_OBJECT_LIMIT_BREAKAWAY_OK, ..Default::default() };
+    let mut limits = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    if opts.allow_breakaway {
+        limits.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    }
     if opts.below_normal {
         limits.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
         limits.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS.0;
@@ -590,18 +601,66 @@ mod tests {
         assert_eq!(wait_exit(&mut job), 0);
     }
 
+    /// Breakaway only on request, never silent, never kill-on-close.
     #[test]
-    fn job_allows_breakaway_but_not_silently() {
-        for opts in [LaunchOptions::default(), LaunchOptions { below_normal: false, ..LaunchOptions::default() }] {
+    fn job_allows_breakaway_only_when_asked() {
+        let quiet = LaunchOptions { below_normal: false, ..LaunchOptions::default() };
+        for (opts, breakaway) in [
+            (LaunchOptions::default(), false),
+            (quiet.clone(), false),
+            (LaunchOptions { allow_breakaway: true, ..LaunchOptions::default() }, true),
+            (LaunchOptions { allow_breakaway: true, ..quiet }, true),
+        ] {
             let job = create_job(&opts).unwrap();
             // SAFETY: the class is paired with its own information struct.
             let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
                 unsafe { query_job(raw(&job), JobObjectExtendedLimitInformation) }.unwrap();
             let flags = info.BasicLimitInformation.LimitFlags.0;
-            assert_ne!(flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK.0, 0, "{flags:#x}");
+            assert_eq!(flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK.0 != 0, breakaway, "{opts:?}: {flags:#x}");
+            assert_eq!(flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS.0 != 0, opts.below_normal, "{opts:?}: {flags:#x}");
             assert_eq!(flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK.0, 0, "{flags:#x}");
             assert_eq!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0, 0, "{flags:#x}");
         }
+    }
+
+    /// Git Bash forks for a redirect and the forked child runs an sh script (like the pnpm and
+    /// npm shims): the script and the program it runs must stay in the job and be measured.
+    /// With breakaway allowed, MSYS starts them outside the job and their parent dies at once,
+    /// so the job saw about 0 ms of CPU. Skipped without Git Bash.
+    #[test]
+    fn git_bash_fork_and_shim_stay_in_the_job() {
+        let Some(bash) = [r"C:\Program Files\Git\usr\bin\bash.exe", r"C:\Program Files\Git\bin\bash.exe"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+        else {
+            eprintln!("Git Bash not found; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rigsem-job-shim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("shim.sh");
+        // powershell.exe is a native program on every Windows. A fixed amount of work (about 2 s
+        // of CPU on a Ryzen 5 7500F), so a busy machine makes it slower, not lighter.
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\nexec powershell.exe -NoProfile -NonInteractive -Command \
+             '$x = 0; for ($i = 0; $i -lt 1500000; $i++) { $x += $i }'\n",
+        )
+        .unwrap();
+        let fwd = |p: &Path| p.display().to_string().replace('\\', "/");
+        let script = format!(" {} > {} 2>&1", fwd(&shim), fwd(&dir.join("log.txt")));
+        let args = [OsString::from("-c"), OsString::from(script)];
+        let mut job = Job::spawn(bash, &args, &LaunchOptions::default()).unwrap();
+        let mut max_procs = 0;
+        while job.wait_timeout(Duration::from_millis(250)).unwrap().is_none() {
+            max_procs = max_procs.max(job.sample(false).unwrap().procs.len());
+        }
+        let cpu_ms = job.sample(false).unwrap().cpu_time_ms;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(job.wait_timeout(Duration::ZERO).unwrap(), Some(0));
+        // Escaped, the job measured only the idle bash: about 15-40 ms.
+        assert!(cpu_ms >= 500, "job CPU {cpu_ms} ms, up to {max_procs} processes");
     }
 
     #[test]

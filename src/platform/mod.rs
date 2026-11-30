@@ -46,6 +46,11 @@ pub struct LaunchOptions {
     /// (`linux.systemd_scope`). Weights only, never a quota or limit; where no user manager is
     /// reachable the job starts as without it. Ignored elsewhere.
     pub systemd_scope: Option<ScopeWeights>,
+    /// Windows only: the job object allows breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`), so a
+    /// program that asks for `CREATE_BREAKAWAY_FROM_JOB` can start its children outside the job
+    /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
+    /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
+    pub allow_breakaway: bool,
 }
 
 impl Default for LaunchOptions {
@@ -56,6 +61,7 @@ impl Default for LaunchOptions {
             low_io_priority: true,
             reserve_threads: 0,
             systemd_scope: None,
+            allow_breakaway: false,
         }
     }
 }
