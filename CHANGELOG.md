@@ -7,6 +7,14 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- macOS: `[macos] qos = "background"` (default `"default"`) and `rigsem run --qos background|default`
+  put a job and everything it starts in the system background band (`setpriority(PRIO_DARWIN_PROCESS,
+  0, PRIO_DARWIN_BG)`), the closest macOS has to `cpu.reserve_threads`. The job then only gets CPU
+  that nothing else wants and its I/O is throttled hard, so it runs much slower on a busy Mac.
+  `rigsem doctor` shows the setting.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

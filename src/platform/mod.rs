@@ -51,6 +51,9 @@ pub struct LaunchOptions {
     /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
     /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
     pub allow_breakaway: bool,
+    /// macOS only: also put the job in the system background band (`macos.qos = "background"`,
+    /// `rigsem run --qos background`). Ignored elsewhere.
+    pub background_qos: bool,
 }
 
 impl Default for LaunchOptions {
@@ -62,6 +65,7 @@ impl Default for LaunchOptions {
             reserve_threads: 0,
             systemd_scope: None,
             allow_breakaway: false,
+            background_qos: false,
         }
     }
 }

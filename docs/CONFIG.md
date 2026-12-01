@@ -135,6 +135,14 @@ Ignored on macOS and Linux.
 | --- | --- | --- |
 | `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
 
+## `[macos]`
+
+Ignored on Windows and Linux.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `qos` | `"default"` | `"default"`: jobs run at nice +10 with the utility I/O policy. `"background"`: jobs also join the system background band (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`, as `taskpolicy -b`), so a long build leaves the CPU to the apps you work in. Warning: the job then only gets CPU nobody else wants, so it runs many times slower on a busy Mac (measured: a 15-thread CPU job ran at 5 to 9 % of its normal speed on a Mac that was 70 to 85 % idle, and 15 parallel compiles took 23 times longer), and its disk I/O is throttled. Admission still reserves the job's threads. `rigsem run --qos background` (or `--qos default`) sets it for one job. There is no `utility` level: macOS has no way to set a QoS clamp between `fork` and `exec`. |
+
 ## Example
 
 A gaming PC that shares its GPU with games, where agents may use more threads than cores:

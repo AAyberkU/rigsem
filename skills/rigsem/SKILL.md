@@ -33,7 +33,8 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-           [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]
+           [--override] [--session S] [--quiet] [--allow-breakaway] [--qos default|background]
+           -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -48,6 +49,10 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- `--qos background` (macOS): runs the job in the system background band so it leaves the CPU to
+  the user's apps; it then runs many times slower on a busy Mac and its disk I/O is throttled.
+  Use it only when the user asked for it or the job is not time-critical (`macos.qos` sets it for
+  all jobs).
 
 Examples:
 

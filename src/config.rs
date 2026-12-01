@@ -27,6 +27,7 @@ pub struct Config {
     pub output: OutputConfig,
     pub linux: LinuxConfig,
     pub windows: WindowsConfig,
+    pub macos: MacosConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,6 +287,38 @@ pub struct WindowsConfig {
     pub allow_breakaway: bool,
 }
 
+/// How a macOS job is scheduled beyond nice +10 (`macos.qos`, `rigsem run --qos`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MacosQos {
+    /// nice +10 and the utility I/O policy only.
+    #[default]
+    Default,
+    /// Also put the job in the system's background band (`setpriority(PRIO_DARWIN_PROCESS, 0,
+    /// PRIO_DARWIN_BG)`, what `taskpolicy -b` does): the job leaves the CPU to everything else
+    /// and its disk and network I/O is throttled hard.
+    Background,
+}
+
+impl MacosQos {
+    pub fn parse(s: &str) -> Result<MacosQos, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "default" => Ok(MacosQos::Default),
+            "background" => Ok(MacosQos::Background),
+            _ => Err(format!("unknown QoS `{s}`: use default or background")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct MacosConfig {
+    /// `default` (nice +10, utility I/O) or `background` (also the system background band: the
+    /// job runs far slower when the machine is busy, and its I/O is throttled). `rigsem run --qos`
+    /// sets it for one job. Ignored on Windows and Linux.
+    pub qos: MacosQos,
+}
+
 /// Resolved file locations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paths {
@@ -402,6 +435,20 @@ mod tests {
         assert!(text.contains("[windows]\nallow_breakaway = false\n"), "{text}");
         assert!(Config::parse("[windows]\nallow_breakaway = true\n").unwrap().windows.allow_breakaway);
         assert!(Config::parse("[windows]\nbreakaway = true\n").is_err());
+    }
+
+    #[test]
+    fn macos_qos_is_default_and_parses() {
+        let c = Config::default();
+        assert_eq!(c.macos.qos, MacosQos::Default);
+        let text = Config::default_toml();
+        assert!(text.contains("[macos]\nqos = \"default\"\n"), "{text}");
+        assert_eq!(Config::parse("[macos]\nqos = \"background\"\n").unwrap().macos.qos, MacosQos::Background);
+        assert!(Config::parse("[macos]\nqos = \"utility\"\n").is_err());
+        assert!(Config::parse("[macos]\nbackground = true\n").is_err());
+        assert_eq!(MacosQos::parse("Background"), Ok(MacosQos::Background));
+        assert_eq!(MacosQos::parse("default"), Ok(MacosQos::Default));
+        assert!(MacosQos::parse("fast").is_err());
     }
 
     #[test]

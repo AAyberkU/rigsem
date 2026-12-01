@@ -1,7 +1,7 @@
 //! `rigsem run`: plan, queue, start, measure, release, record.
 //! See docs/DESIGN.md "Run lifecycle".
 
-use crate::config::{Config, Paths, SamplingConfig};
+use crate::config::{Config, MacosQos, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, Event, Ledger, NewTicket, TicketId, TicketState};
 use crate::platform::{self, Job, LaunchOptions, Probe};
@@ -33,6 +33,8 @@ pub struct RunArgs {
     /// Windows: let the job's programs start children outside its job object (also on with
     /// `windows.allow_breakaway`).
     pub allow_breakaway: bool,
+    /// macOS: scheduling of the job; overrides `macos.qos` for this job when set.
+    pub qos: Option<MacosQos>,
     pub program: OsString,
     pub args: Vec<OsString>,
 }
@@ -93,6 +95,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        background_qos: a.qos.unwrap_or(cfg.macos.qos) == MacosQos::Background,
         ..LaunchOptions::default()
     };
     let mut job = match Job::spawn(&program, &a.args, &opts) {
