@@ -7,6 +7,13 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+- Linux: `systemd_scope` works on a unified-cgroup host whose `/proc/1/cgroup` also lists a v1
+  hierarchy with only network or perf controllers (for example `1:net_cls:/`, mounted by a VPN or
+  container tool). Before, any extra line read as "PID 1 is not the host's systemd" and jobs got
+  nice only. A real hybrid host (`name=systemd`, or cpu, memory, io, cpuset or pids on v1) still
+  falls back to nice.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).
