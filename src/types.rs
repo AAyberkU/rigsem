@@ -110,6 +110,12 @@ pub struct JobSample {
     /// Highest per-engine GPU utilisation summed over the members, 0-100. NaN: the platform cannot
     /// measure the job's own GPU load (the runner then leaves the GPU class unmeasured).
     pub gpu_util_percent: f32,
+    /// The job's GPU use is not measured yet: the GPU has slept since the job started (Linux: a
+    /// runtime-suspended laptop dGPU, which rigsem does not wake). `gpu_util_percent` is then NaN,
+    /// and the next measurement covers only the time since this sample. Always false on Windows
+    /// and macOS.
+    #[serde(default)]
+    pub gpu_asleep: bool,
 }
 
 fn measured_by_default() -> bool {

@@ -7,6 +7,16 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: a GPU job started while the laptop's NVIDIA dGPU was runtime-suspended woke the GPU, but
+  rigsem never measured its VRAM or GPU use. The queue snapshot leaves a sleeping NVIDIA GPU out
+  (its memory size is unknown), so the runner did not sample the GPU at all; and while the GPU
+  slept, a sample read as a measured 0 %. Now the job's GPU use counts as not measured until the
+  GPU is first seen awake during the job, and is measured from then on: the GPU mean is weighted
+  only by the time after the GPU woke, not by the time it slept. A job during which the GPU never
+  wakes is recorded as `gpu_measured: false`. rigsem still never wakes a sleeping GPU itself.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

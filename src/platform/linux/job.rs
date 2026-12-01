@@ -205,7 +205,8 @@ impl Job {
     /// Measure the tree. Memory is the summed PSS of the live members. CPU time counts every
     /// member that ever lived, without counting a child twice once its parent has reaped it
     /// (the parent's children time then holds it). With `with_gpu`, VRAM and GPU busy % of the
-    /// members on the selected GPU (NVML or DRM fdinfo); NaN busy % when it cannot be measured.
+    /// members on the selected GPU (NVML or DRM fdinfo); NaN busy % when it cannot be measured, or
+    /// while a sleeping NVIDIA GPU has not been awake since the job started (`gpu_asleep`).
     pub fn sample(&mut self, with_gpu: bool) -> Result<JobSample> {
         let all = entries();
         let by_pid: HashMap<u32, &ProcessEntry> = all.iter().map(|e| (e.pid, e)).collect();
@@ -261,12 +262,12 @@ impl Job {
         }
         procs.sort_by_key(|p| p.pid);
         self.peak_memory = self.peak_memory.max(memory);
-        let (vram_dedicated_mb, gpu_util_percent) = match (&mut self.gpu, with_gpu) {
+        let (vram_dedicated_mb, gpu_util_percent, gpu_asleep) = match (&mut self.gpu, with_gpu) {
             (Some(t), true) => {
                 let u = t.measure(&procs.iter().map(|p| p.pid).collect());
-                (u.vram_mb, u.busy_percent)
+                (u.vram_mb, u.busy_percent, u.asleep)
             }
-            _ => (0, 0.0),
+            _ => (0, 0.0, false),
         };
         Ok(JobSample {
             procs,
@@ -275,6 +276,7 @@ impl Job {
             peak_commit_mb: self.peak_memory >> 20,
             vram_dedicated_mb,
             gpu_util_percent,
+            gpu_asleep,
             ..JobSample::default()
         })
     }

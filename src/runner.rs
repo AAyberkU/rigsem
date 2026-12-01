@@ -221,7 +221,9 @@ impl Drop for Lease {
 struct Admission {
     /// The job had to wait at least once.
     waited: bool,
-    /// Whether the machine has a GPU (from the last snapshot), when known.
+    /// Some(true) when the last snapshot showed a GPU. None otherwise: a GPU can exist without
+    /// being in the snapshot (on Linux a sleeping NVIDIA dGPU, left out until its memory size is
+    /// known), so the runner then asks `list_gpus`.
     gpu_present: Option<bool>,
     /// Started by the idle rule although real free memory was short, e.g.
     /// "only 3.1 GB RAM is free".
@@ -248,11 +250,11 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         let game = if defer_for_games { probe.detect_game(&rigsem_pids(ledger)?)? } else { None };
         match ledger.try_admit(id, &snap, game.as_deref(), cfg, now_ms(), &platform::is_alive)? {
             AdmitOutcome::Admitted => {
-                let gpu_present = Some(snap.gpu.is_some());
+                let gpu_present = snap.gpu.is_some().then_some(true);
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: None });
             }
             AdmitOutcome::AdmittedIdle { short } => {
-                let gpu_present = Some(snap.gpu.is_some());
+                let gpu_present = snap.gpu.is_some().then_some(true);
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: Some(short) });
             }
             AdmitOutcome::Waiting(info) => {
@@ -383,8 +385,14 @@ impl Meter {
             self.cur_vram_mb = s.vram_dedicated_mb;
             self.peak_vram_mb = self.peak_vram_mb.max(s.vram_dedicated_mb);
             self.peak_shared_mb = self.peak_shared_mb.max(s.vram_shared_mb);
-            // NaN = the platform cannot measure this job's GPU load: leave the mean unmeasured.
-            if s.gpu_util_percent.is_finite() {
+            if s.gpu_asleep {
+                // A sleeping GPU (Linux laptop dGPU): not measured yet. The first measurement once
+                // it wakes covers only the time from here, so it is weighted from here, not from
+                // the start of the job.
+                self.last_gpu_t = t_ms;
+            } else if s.gpu_util_percent.is_finite() {
+                // NaN = the platform cannot measure this job's GPU load now: leave the mean alone;
+                // the next finite value covers the time since the last one.
                 let dt = t_ms.saturating_sub(self.last_gpu_t);
                 self.gpu_weighted += f64::from(s.gpu_util_percent) * dt as f64;
                 self.gpu_ms += dt;
@@ -526,6 +534,7 @@ mod tests {
             vram_dedicated_mb: vram,
             vram_shared_mb: shared,
             gpu_util_percent: util,
+            gpu_asleep: false,
         }
     }
 
@@ -540,6 +549,34 @@ mod tests {
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
         m.add(&sample(0, 100, 0, 0, 50.0), 3000, true);
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (3000, 50.0));
+    }
+
+    #[test]
+    fn a_sleeping_gpu_is_measured_from_when_it_wakes() {
+        let asleep = JobSample { gpu_asleep: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let mut m = Meter::default();
+        m.add(&asleep, 2000, true);
+        m.add(&asleep, 4000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
+        // Awake at 6000 ms: 80% over the 2000 ms since the last check, not over the whole 6000 ms.
+        m.add(&sample(0, 100, 1500, 0, 80.0), 6000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util(), m.peak_vram_mb), (2000, 80.0, 1500));
+        // A CPU-only sample in between does not move the GPU clock.
+        m.add(&sample(0, 100, 0, 0, 0.0), 7000, false);
+        // Asleep again after it was awake is a measured 0% (see the Linux tracker).
+        m.add(&sample(0, 100, 0, 0, 0.0), 8000, true);
+        assert_eq!(m.gpu_ms, 4000);
+        assert!((m.avg_gpu_util() - 40.0).abs() < 1e-4);
+        let p = plan(Resources { ram_mb: 1024, cpu_threads: 1, gpu: GpuClass::Heavy, ..Resources::default() });
+        assert!(run_record(&p, &m, &Warner::default(), &Config::default(), 8000, 0, 0).gpu_measured);
+
+        // A GPU that never wakes during the job leaves its GPU use unmeasured.
+        let mut never = Meter::default();
+        never.add(&asleep, 2000, true);
+        never.add(&asleep, 60_000, true);
+        let rec = run_record(&p, &never, &Warner::default(), &Config::default(), 61_000, 0, 0);
+        assert!(!rec.gpu_measured && !rec.gpu_heavy);
+        assert_eq!(rec.avg_gpu_util, 0.0);
     }
 
     #[test]

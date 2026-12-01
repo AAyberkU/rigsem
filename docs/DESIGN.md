@@ -285,8 +285,7 @@ AMD Radeon 780M APU).
     - Intel integrated GPUs (i915, xe at `00:02.0`) are listed as integrated with no dedicated
       memory. Discrete Intel GPUs are not listed yet.
     - A laptop dGPU that is runtime-suspended (`power/runtime_status` is `suspended`) is not
-      queried: nothing uses it, its use reads 0. rigsem does not call NVML while the NVIDIA GPU
-      is runtime-suspended: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
+      queried. rigsem does not call NVML while the NVIDIA GPU is runtime-suspended: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
       `0x10de`, class `0x03xxxx`) is suspended, the adapter is listed from sysfs as
       `NVIDIA GPU 10DE:<device>` with its memory unknown. It stays the default; until a snapshot
       finds it awake and reads its name and memory through NVML, it is left out of the snapshot,
@@ -294,6 +293,14 @@ AMD Radeon 780M APU).
       just before each NVML use; a GPU that suspends right after that check can still be woken
       once. Verified on an RTX 4070 Laptop GPU (RTD3): `status`, `run`, `status --json` and
       `doctor` leave a suspended GPU suspended.
+    - A job started while the NVIDIA GPU sleeps: the runner still samples the GPU when the
+      snapshot left the GPU out but `list_gpus` lists it. Until the job's tracker first finds the
+      GPU awake, a sample is "not measured yet" (`gpu_asleep`, busy NaN, no NVML call), and the
+      runner restarts its GPU clock at each such sample, so the first measurement after a job's
+      CUDA or Vulkan work wakes the GPU is weighted only by the time since the last sleeping
+      check (NVML is asked only for samples from then on), not by the time since the job began.
+      Once the GPU was seen awake, a suspended GPU is a measured 0 % (nothing can be using it).
+      A job during which the GPU never wakes is recorded with `gpu_measured = false`.
 - **Game detection.** A running process whose `comm` (or, for names cut to 15 bytes, the file
   name of argv[0], also a Windows path under Wine or Proton) matches `gpu.game_processes`,
   case-insensitive, `.exe` ignored. Else, with `gpu.game_gpu_threshold_percent > 0`, the busiest
@@ -524,9 +531,11 @@ almost zero. The rest of this section talks about the remaining runs.
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
    --allow-breakaway || cfg.windows.allow_breakaway, .. }`.
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
-   with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
-   set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
-   utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`.
+   with_gpu is true every `gpu_interval_ms` (and only when a GPU exists: in the last queue
+   snapshot, else in `list_gpus`). Track peaks: working set, commit, VRAM dedicated and shared,
+   peak cores = Δcpu_time / Δwall per window, GPU utilisation time-weighted mean (a NaN sample
+   is skipped and the next finite one covers the time since the last; a `gpu_asleep` sample also
+   restarts that clock). Every ~2 s `update_running(procs, usage)`.
 5. Overuse: the first time a measured value exceeds its reservation by more than
    `warn_tolerance_percent` (RAM: working set vs ram_mb; VRAM: dedicated vs vram_mb; CPU: window
    cores vs cpu_threads * 1.5 to absorb bursts), print once per resource:
