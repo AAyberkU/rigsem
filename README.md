@@ -175,7 +175,7 @@ waiting  #13 python:train.py   1m02s  VRAM: needs 8.0 GB, 5.1 GB free
 
 | Command | Purpose |
 | --- | --- |
-| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. `--allow-breakaway` (Windows): only for a program that fails with "access denied" because it starts children outside the job; those children may go unmeasured. |
+| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] [--allow-breakaway] [--no-focus] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. `--allow-breakaway` (Windows): only for a program that fails with "access denied" because it starts children outside the job; those children may go unmeasured. `--no-focus` (Windows): the job's GUI windows open minimised without taking focus (first window of each process; see [docs/CONFIG.md](docs/CONFIG.md)). |
 | `rigsem status [--json]` | Capacity, running jobs, waiting jobs, last 5 warnings. |
 | `rigsem plan [run flags] -- <program> [args...]` | Show the kind, the reservation, its source, and whether it would start now. Runs nothing. |
 | `rigsem history [KIND] [--json]` | Kinds with run counts; with `KIND`, its recent runs and current plan. |

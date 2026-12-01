@@ -109,7 +109,13 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   (`AssignProcessToJobObject`; nested jobs are fine on Windows 8+), apply memory priority
   (`SetProcessInformation(ProcessMemoryPriority, MEMORY_PRIORITY_LOW)`) and I/O priority
   (`NtSetInformationProcess(ProcessIoPriority = 33, IoPriorityVeryLow = 0)`; ignore failure),
-  then resume the main thread (`NtResumeProcess`). If assigning fails, resume anyway and keep
+  then resume the main thread (`NtResumeProcess`). With `background_windows` (`--no-focus`) the
+  root is started with `CreateProcessW` instead, with the same creation flags and inherited
+  stdio, directory, environment and console, and `STARTUPINFO` flags `STARTF_USESHOWWINDOW |
+  STARTF_USESTDHANDLES` and `wShowWindow = SW_SHOWMINNOACTIVE` (std cannot set `wShowWindow`).
+  The first window each started process shows then opens minimised and inactive; rigsem does not
+  touch windows afterwards. Batch files and unquotable arguments use the normal start, and a
+  failing `CreateProcessW` falls back to it too (fail open). If assigning fails, resume anyway and keep
   running without the job (log nothing; sampling then covers only the root via a fallback).
   `.cmd`/`.bat` programs: Rust's `Command` runs them through cmd.exe with safe quoting.
 - **Job::sample.** `QueryInformationJobObject`:
@@ -522,7 +528,8 @@ almost zero. The rest of this section talks about the remaining runs.
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
-   --allow-breakaway || cfg.windows.allow_breakaway, .. }`.
+   --allow-breakaway || cfg.windows.allow_breakaway, background_windows: --no-focus ||
+   cfg.windows.background_windows, .. }`.
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
@@ -553,9 +560,12 @@ transaction while sleeping.
 All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-  [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]`.
+  [--override] [--session S] [--quiet] [--allow-breakaway] [--no-focus] -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
   Job::spawn).
+  `--no-focus` (Windows, ignored elsewhere) is `windows.background_windows` for this job only: the
+  job's `STARTUPINFO` carries `STARTF_USESHOWWINDOW` and `wShowWindow = SW_SHOWMINNOACTIVE`
+  (see Job::spawn).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```

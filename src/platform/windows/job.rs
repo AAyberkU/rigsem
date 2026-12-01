@@ -28,12 +28,14 @@ use crate::types::{JobSample, ProcId};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE};
+use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, HANDLE};
+use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_AFFINITY,
     JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -42,10 +44,12 @@ use windows::Win32::System::JobObjects::{
     QueryInformationJobObject, SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, GetCurrentProcess, GetExitCodeProcess, GetProcessAffinityMask,
-    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
-    SetPriorityClass, TerminateProcess,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetExitCodeProcess,
+    GetProcessAffinityMask, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, STARTF_USESHOWWINDOW,
+    STARTF_USESTDHANDLES, STARTUPINFOW, STARTUPINFOW_FLAGS, SetPriorityClass, TerminateProcess,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
 use windows::core::{BOOL, HRESULT, PCWSTR};
 
 /// How often sampling looks for descendants that escaped the job object.
@@ -58,7 +62,7 @@ const MEMBER_ACCESS_MIN: PROCESS_ACCESS_RIGHTS =
     PROCESS_ACCESS_RIGHTS(PROCESS_QUERY_LIMITED_INFORMATION.0 | PROCESS_SYNCHRONIZE.0);
 
 pub struct Job {
-    child: Child,
+    child: RootProcess,
     root: ProcId,
     /// None when the job object could not be created or assigned; sampling then covers the root.
     job: Option<OwnedHandle>,
@@ -118,12 +122,19 @@ impl Job {
         if opts.below_normal {
             flags |= BELOW_NORMAL_PRIORITY_CLASS.0;
         }
-        let mut child = Command::new(program)
-            .args(args)
-            .creation_flags(flags)
-            .spawn()
-            .with_context(|| format!("cannot start {}", program.display()))?;
-        let process = HANDLE(child.as_raw_handle());
+        let mut child = match opts.background_windows.then(|| spawn_background(program, args, flags)) {
+            Some(Ok(Some(raw))) => RootProcess::Raw(raw),
+            // Not applicable (a batch file, an argument with a NUL) or the call failed: the
+            // normal launch below still works, only without the window hint.
+            _ => RootProcess::Std(
+                Command::new(program)
+                    .args(args)
+                    .creation_flags(flags)
+                    .spawn()
+                    .with_context(|| format!("cannot start {}", program.display()))?,
+            ),
+        };
+        let process = child.handle();
 
         // Everything that can fail happens while the child is still suspended, so a failure
         // leaves no half-started process behind.
@@ -208,7 +219,7 @@ impl Job {
     }
 
     fn root_handle(&self) -> HANDLE {
-        HANDLE(self.child.as_raw_handle())
+        self.child.handle()
     }
 
     /// PIDs of the live members: the job's process list, or just the root without a job.
@@ -469,10 +480,178 @@ fn job_pids(job: HANDLE) -> Result<Vec<u32>> {
 
 /// Clean up a child that never ran a single instruction because setup failed before resume.
 /// It is terminated (not a job kill: the program never started) and reaped.
-fn abandon_suspended(child: &mut Child, process: HANDLE) {
-    // SAFETY: valid process handle with PROCESS_TERMINATE access (std opens children with all access).
+fn abandon_suspended(child: &mut RootProcess, process: HANDLE) {
+    // SAFETY: valid process handle with PROCESS_TERMINATE access (std and CreateProcess both give all access).
     let _ = unsafe { TerminateProcess(process, 1) };
-    let _ = child.wait();
+    match child {
+        RootProcess::Std(c) => {
+            let _ = c.wait();
+        }
+        RootProcess::Raw(r) => {
+            let _ = process::wait(raw(&r.handle), 5_000);
+        }
+    }
+}
+
+/// The job's root process: a std child, or one started with `CreateProcessW` when the job needs
+/// a window hint in its `STARTUPINFO` (std cannot set `wShowWindow`).
+enum RootProcess {
+    Std(Child),
+    Raw(RawChild),
+}
+
+struct RawChild {
+    handle: OwnedHandle,
+    pid: u32,
+}
+
+impl RootProcess {
+    fn handle(&self) -> HANDLE {
+        match self {
+            RootProcess::Std(c) => HANDLE(c.as_raw_handle()),
+            RootProcess::Raw(r) => raw(&r.handle),
+        }
+    }
+
+    fn id(&self) -> u32 {
+        match self {
+            RootProcess::Std(c) => c.id(),
+            RootProcess::Raw(r) => r.pid,
+        }
+    }
+}
+
+/// `STARTUPINFO` flags of the root process: the standard handles are always passed on; with
+/// `background_windows` the show-window hint is set as well.
+fn startup_flags(opts: &LaunchOptions) -> STARTUPINFOW_FLAGS {
+    let mut flags = STARTF_USESTDHANDLES.0;
+    if opts.background_windows {
+        flags |= STARTF_USESHOWWINDOW.0;
+    }
+    STARTUPINFOW_FLAGS(flags)
+}
+
+/// `wShowWindow` of the root process: minimised, not activated. 0 (`SW_HIDE`) when unused; it is
+/// ignored without `STARTF_USESHOWWINDOW`.
+fn show_window(opts: &LaunchOptions) -> u16 {
+    if opts.background_windows { SW_SHOWMINNOACTIVE.0 as u16 } else { 0 }
+}
+
+/// A command line in the form the MSVC runtime (and std) parse back into the same arguments.
+/// None when an argument holds a NUL.
+fn command_line(program: &Path, args: &[OsString]) -> Option<Vec<u16>> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    fn push_arg(out: &mut Vec<u16>, arg: &std::ffi::OsStr) {
+        let units: Vec<u16> = arg.encode_wide().collect();
+        let quote = units.is_empty() || units.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == QUOTE);
+        if !quote {
+            out.extend(units);
+            return;
+        }
+        out.push(QUOTE);
+        let mut backslashes = 0usize;
+        for c in units {
+            if c == BACKSLASH {
+                backslashes += 1;
+                continue;
+            }
+            // Backslashes before a quote are doubled and the quote is escaped.
+            let n = if c == QUOTE { backslashes * 2 + 1 } else { backslashes };
+            out.extend(std::iter::repeat_n(BACKSLASH, n));
+            backslashes = 0;
+            out.push(c);
+        }
+        // Backslashes before the closing quote are doubled.
+        out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
+        out.push(QUOTE);
+    }
+    let mut line = Vec::new();
+    push_arg(&mut line, program.as_os_str());
+    // The program is always quoted, so a path with spaces cannot be split.
+    if line.first() != Some(&QUOTE) {
+        line.insert(0, QUOTE);
+        line.push(QUOTE);
+    }
+    for a in args {
+        line.push(b' ' as u16);
+        push_arg(&mut line, a);
+    }
+    if line.contains(&0) {
+        return None;
+    }
+    line.push(0);
+    Some(line)
+}
+
+fn is_batch_file(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
+/// An inheritable copy of one of our standard handles, closed when dropped; None when the
+/// handle is not set (the child then gets none either, like with std).
+fn inheritable_std_handle(which: STD_HANDLE) -> Option<OwnedHandle> {
+    // SAFETY: plain FFI; the value is only duplicated, never closed here.
+    let h = unsafe { GetStdHandle(which) }.ok().filter(|h| !h.is_invalid() && !h.0.is_null())?;
+    let mut dup = HANDLE::default();
+    // SAFETY: both process handles are our own pseudo handle, `h` is valid, `dup` is a valid out pointer.
+    unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, h, me, &mut dup, 0, true, DUPLICATE_SAME_ACCESS).ok()?;
+    }
+    Some(own(dup))
+}
+
+/// Start `program` suspended with `CreateProcessW` so that `STARTUPINFO` can carry
+/// `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE`. Stdio, working directory and environment are
+/// inherited exactly like with std, and the console is shared (no new console), so console
+/// programs behave the same. Ok(None) means "not applicable, use the normal launch": batch files
+/// (std runs those through `cmd.exe` with its own quoting) and arguments that cannot be quoted.
+fn spawn_background(program: &Path, args: &[OsString], flags: u32) -> Result<Option<RawChild>> {
+    let opts = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
+    if is_batch_file(program) {
+        return Ok(None);
+    }
+    let Some(mut line) = command_line(program, args) else { return Ok(None) };
+    let application: Vec<u16> = program.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    if application[..application.len() - 1].contains(&0) {
+        return Ok(None);
+    }
+    let stdin = inheritable_std_handle(STD_INPUT_HANDLE);
+    let stdout = inheritable_std_handle(STD_OUTPUT_HANDLE);
+    let stderr = inheritable_std_handle(STD_ERROR_HANDLE);
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: startup_flags(&opts),
+        wShowWindow: show_window(&opts),
+        hStdInput: stdin.as_ref().map(raw).unwrap_or_default(),
+        hStdOutput: stdout.as_ref().map(raw).unwrap_or_default(),
+        hStdError: stderr.as_ref().map(raw).unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: `application` and `line` are NUL-terminated and outlive the call (CreateProcessW may
+    // write into `line`, which is why it is mutable); `startup` and `info` are valid for the call.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(windows::core::PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            true,
+            PROCESS_CREATION_FLAGS(flags),
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut info,
+        )
+    }
+    .with_context(|| format!("cannot start {}", program.display()))?;
+    drop(own(info.hThread));
+    Ok(Some(RawChild { handle: own(info.hProcess), pid: info.dwProcessId }))
 }
 
 #[cfg(test)]
@@ -488,6 +667,69 @@ mod tests {
 
     fn wait_exit(job: &mut Job) -> i32 {
         job.wait_timeout(Duration::from_secs(30)).unwrap().expect("job did not exit in 30 s")
+    }
+
+    /// The window hint is only set when asked for, and the standard handles always travel.
+    #[test]
+    fn startup_info_carries_the_window_hint_only_on_request() {
+        let off = LaunchOptions::default();
+        assert_eq!(startup_flags(&off).0, STARTF_USESTDHANDLES.0);
+        assert_eq!(show_window(&off), 0);
+        let on = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
+        assert_eq!(startup_flags(&on).0, STARTF_USESTDHANDLES.0 | STARTF_USESHOWWINDOW.0);
+        assert_eq!(show_window(&on), 7, "SW_SHOWMINNOACTIVE");
+        // Independent of the other options.
+        let quiet = LaunchOptions { below_normal: false, background_windows: true, ..LaunchOptions::default() };
+        assert_eq!(startup_flags(&quiet), startup_flags(&on));
+    }
+
+    #[test]
+    fn command_line_quotes_like_the_runtime_expects() {
+        let line = |program: &str, args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let mut l = command_line(Path::new(program), &args).unwrap();
+            assert_eq!(l.pop(), Some(0));
+            String::from_utf16(&l).unwrap()
+        };
+        assert_eq!(line(r"C:\a\p.exe", &["x", "-y"]), r#""C:\a\p.exe" x -y"#);
+        assert_eq!(line(r"C:\Program Files\p.exe", &[]), r#""C:\Program Files\p.exe""#);
+        assert_eq!(line("p", &["a b", "", "c\"d"]), r#""p" "a b" "" "c\"d""#);
+        // Backslashes only matter in front of a quote.
+        assert_eq!(line("p", &[r"C:\dir\", r"C:\my dir\", r#"a\"b"#]), r#""p" C:\dir\ "C:\my dir\\" "a\\\"b""#);
+        assert!(command_line(Path::new("p"), &[OsString::from("a\0b")]).is_none());
+    }
+
+    #[test]
+    fn batch_files_use_the_normal_launch() {
+        assert!(is_batch_file(Path::new(r"C:\x\npm.CMD")));
+        assert!(is_batch_file(Path::new("run.bat")));
+        assert!(!is_batch_file(Path::new("run.exe")));
+        assert!(!is_batch_file(Path::new("run")));
+        assert!(spawn_background(Path::new("run.bat"), &[], 0).unwrap().is_none());
+    }
+
+    /// A console program started through the CreateProcessW path still runs in the job, below
+    /// normal, with its exit code and arguments intact.
+    #[test]
+    fn background_windows_job_runs_and_is_measured() {
+        let (program, args) = cmd(&["/c", "ping -n 2 127.0.0.1 >nul & exit 4"]);
+        let opts = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        assert!(matches!(job.child, RootProcess::Raw(_)), "must use the CreateProcessW path");
+        let sample = job.sample(false).unwrap();
+        assert!(sample.procs.contains(&job.root()), "{sample:?}");
+        assert!(is_alive(&job.root()));
+        let h = open_process(job.root().pid, PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
+        // SAFETY: valid process handle.
+        assert_eq!(unsafe { GetPriorityClass(raw(&h)) }, BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(wait_exit(&mut job), 4);
+        assert!(!is_alive(&job.root()));
+    }
+
+    #[test]
+    fn missing_program_with_background_windows_is_an_error() {
+        let opts = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
+        assert!(Job::spawn(Path::new(r"C:\no\such\program.exe"), &[], &opts).is_err());
     }
 
     #[test]

@@ -284,6 +284,11 @@ pub struct WindowsConfig {
     /// runs outside the job, so those jobs measure almost nothing. `rigsem run --allow-breakaway`
     /// turns it on for one job. Ignored on macOS and Linux.
     pub allow_breakaway: bool,
+    /// Start the job's first window of each process minimised and without activating it
+    /// (`STARTF_USESHOWWINDOW` with `SW_SHOWMINNOACTIVE`), so GUI programs a job runs do not take
+    /// focus from the person using the PC. `rigsem run --no-focus` turns it on for one job.
+    /// Ignored on macOS and Linux.
+    pub background_windows: bool,
 }
 
 /// Resolved file locations.
@@ -402,6 +407,16 @@ mod tests {
         assert!(text.contains("[windows]\nallow_breakaway = false\n"), "{text}");
         assert!(Config::parse("[windows]\nallow_breakaway = true\n").unwrap().windows.allow_breakaway);
         assert!(Config::parse("[windows]\nbreakaway = true\n").is_err());
+    }
+
+    #[test]
+    fn background_windows_is_off_by_default() {
+        let c = Config::default();
+        assert!(!c.windows.background_windows);
+        let text = Config::default_toml();
+        assert!(text.contains("background_windows = false\n"), "{text}");
+        assert!(Config::parse("[windows]\nbackground_windows = true\n").unwrap().windows.background_windows);
+        assert!(Config::parse("[windows]\nno_focus = true\n").is_err());
     }
 
     #[test]

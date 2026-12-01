@@ -438,3 +438,81 @@ fn ctrl_c_reaches_the_job() {
     assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
     assert_eq!(results[1], results[0], "under rigsem");
 }
+
+#[test]
+fn no_focus_keeps_stdio_and_exit_code() {
+    let home = Home::new("nofocus-stdio", "");
+    // The flag is for the job, not for rigsem: after `--` it is just an argument.
+    let out = home.output(&["run", "--no-focus", "--", "cmd", "/c", "echo", "--no-focus", "a  b"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "--no-focus \"a  b\"");
+    assert!(text(&out.stderr).contains("rigsem: done echo in "), "{}", text(&out.stderr));
+
+    let out = home.output(&["run", "--no-focus", "--quiet", "--", "cmd", "/c", "exit", "3"]);
+    assert_eq!(out.status.code(), Some(3));
+
+    // Standard input reaches the job through the same path.
+    let mut child = home
+        .cmd(&["run", "--no-focus", "--", "findstr", "x"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"one\r\nxray\r\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(text(&out.stdout).trim(), "xray", "{}", text(&out.stderr));
+
+    // The config key does the same as the flag, and a batch file still runs (normal launch).
+    let home = Home::new("nofocus-config", "[windows]\nbackground_windows = true\n");
+    let out = home.output(&["run", "--", "cmd", "/c", "echo", "configured"]);
+    assert_eq!(text(&out.stdout).trim(), "configured", "{}", text(&out.stderr));
+    let script = home.dir.join("t.cmd");
+    std::fs::write(&script, "@echo batch-ok\r\n").unwrap();
+    let out = home.output(&["run", "--no-focus", "--", script.to_str().unwrap()]);
+    assert_eq!(text(&out.stdout).trim(), "batch-ok", "{}", text(&out.stderr));
+}
+
+/// Opens one tiny WinForms window for a moment and reports whether it started minimised and
+/// whether it became the foreground window. Needs an interactive desktop, and without
+/// `--no-focus` the window may take focus for a moment, so it is not part of the default run:
+/// `cargo test --test e2e -- --ignored no_focus_window`.
+#[test]
+#[ignore = "opens a short-lived window on the interactive desktop"]
+fn no_focus_window_starts_minimised() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let home = Home::new("nofocus-window", "");
+    let script = home.dir.join("window.ps1");
+    std::fs::write(
+        &script,
+        "Add-Type -AssemblyName System.Windows.Forms\r\n\
+         Add-Type -Name W -Namespace T -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool IsIconic(System.IntPtr h); [DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow();'\r\n\
+         $f = New-Object System.Windows.Forms.Form\r\n\
+         $f.Text = 'rigsem-nofocus-test'\r\n\
+         try {\r\n\
+           $f.Show()\r\n\
+           for ($i = 0; $i -lt 6; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }\r\n\
+           'ICONIC=' + [T.W]::IsIconic($f.Handle)\r\n\
+           'FOREGROUND=' + ([T.W]::GetForegroundWindow() -eq $f.Handle)\r\n\
+         } finally { $f.Close(); $f.Dispose() }\r\n",
+    )
+    .unwrap();
+    let script = script.to_str().unwrap();
+    let run = |flag: Option<&str>| {
+        let before = unsafe { GetForegroundWindow() };
+        let mut args = vec!["run", "--quiet"];
+        args.extend(flag);
+        args.extend(["--", "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]);
+        let out = home.output(&args);
+        let after = unsafe { GetForegroundWindow() };
+        (text(&out.stdout), text(&out.stderr), before == after)
+    };
+    let (stdout, stderr, same_foreground) = run(Some("--no-focus"));
+    assert!(stdout.contains("ICONIC=True"), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("FOREGROUND=False"), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(same_foreground, "the foreground window changed while the job ran");
+
+    // Without the flag nothing changes: the window opens normally.
+    let (stdout, stderr, _) = run(None);
+    assert!(stdout.contains("ICONIC=False"), "stdout: {stdout}\nstderr: {stderr}");
+}

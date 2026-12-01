@@ -7,6 +7,14 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- Windows: `rigsem run --no-focus` (and `[windows] background_windows = true`, off by default)
+  starts the job with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE` in its `STARTUPINFO`, so
+  the first window of each GUI program the job starts opens minimised and does not take focus
+  from the person using the PC. Console programs and the agent's terminal are unaffected. It
+  does not catch later windows or programs that ignore the hint; no effect on macOS and Linux.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

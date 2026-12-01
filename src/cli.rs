@@ -115,6 +115,10 @@ struct RunCmd {
     /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
     #[arg(long)]
     allow_breakaway: bool,
+    /// Windows: the job's windows open minimised and do not take focus (first window of each
+    /// process; see docs/CONFIG.md). No effect on macOS and Linux.
+    #[arg(long)]
+    no_focus: bool,
     /// The program and its arguments, passed through untouched.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<OsString>,
@@ -122,7 +126,11 @@ struct RunCmd {
 
 impl RunCmd {
     fn into_run_args(self) -> RunArgs {
-        RunArgs { allow_breakaway: self.allow_breakaway, ..self.job.into_run_args(self.command, self.quiet) }
+        RunArgs {
+            allow_breakaway: self.allow_breakaway,
+            background_windows: self.no_focus,
+            ..self.job.into_run_args(self.command, self.quiet)
+        }
     }
 }
 
@@ -151,6 +159,7 @@ impl JobFlags {
             session: self.session,
             quiet,
             allow_breakaway: false,
+            background_windows: false,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
         }
@@ -236,6 +245,15 @@ mod tests {
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
         assert!(!a.allow_breakaway);
+        assert!(!a.background_windows);
+    }
+
+    #[test]
+    fn run_no_focus() {
+        let a = run_args(&["run", "--no-focus", "--", "app.exe", "--no-focus"]);
+        assert!(a.background_windows);
+        assert_eq!(a.program, "app.exe");
+        assert_eq!(strs(&a.args), ["--no-focus"]);
     }
 
     #[test]

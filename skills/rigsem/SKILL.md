@@ -33,7 +33,7 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-           [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]
+           [--override] [--session S] [--quiet] [--allow-breakaway] [--no-focus] -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -48,6 +48,9 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- `--no-focus` (Windows): use it when the job opens GUI windows (a document export, an app under
+  test, a headed browser) and the person is at the PC. The first window of each process opens
+  minimised without taking focus. It does not catch later windows; no effect on macOS and Linux.
 
 Examples:
 

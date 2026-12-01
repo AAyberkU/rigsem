@@ -51,6 +51,11 @@ pub struct LaunchOptions {
     /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
     /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
     pub allow_breakaway: bool,
+    /// Windows only: start the job's root process with `STARTF_USESHOWWINDOW` and
+    /// `SW_SHOWMINNOACTIVE`, so the first window of each GUI process opens minimised and does not
+    /// take focus (`windows.background_windows`, `rigsem run --no-focus`). Off by default. Ignored
+    /// elsewhere.
+    pub background_windows: bool,
 }
 
 impl Default for LaunchOptions {
@@ -62,6 +67,7 @@ impl Default for LaunchOptions {
             reserve_threads: 0,
             systemd_scope: None,
             allow_breakaway: false,
+            background_windows: false,
         }
     }
 }

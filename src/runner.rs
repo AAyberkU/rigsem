@@ -33,6 +33,9 @@ pub struct RunArgs {
     /// Windows: let the job's programs start children outside its job object (also on with
     /// `windows.allow_breakaway`).
     pub allow_breakaway: bool,
+    /// Windows: start the job's windows minimised without taking focus (also on with
+    /// `windows.background_windows`).
+    pub background_windows: bool,
     pub program: OsString,
     pub args: Vec<OsString>,
 }
@@ -93,6 +96,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        background_windows: a.background_windows || cfg.windows.background_windows,
         ..LaunchOptions::default()
     };
     let mut job = match Job::spawn(&program, &a.args, &opts) {
