@@ -90,6 +90,35 @@ pub struct SystemSnapshot {
     pub ram_available_mb: u64,
     pub logical_cpus: u32,
     pub gpu: Option<GpuSnapshot>,
+    /// Power state; read only on macOS and only while a `[power]` rule is on, else all unknown.
+    #[serde(default)]
+    pub power: PowerState,
+}
+
+/// What the machine reports about heat and power. Every field is None when it is unknown, not
+/// read, or not supported on this system; an unknown value never holds a job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerState {
+    /// macOS thermal pressure: 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping.
+    pub thermal_level: Option<u8>,
+    /// True when the Mac runs on its battery, false on AC power.
+    pub on_battery: Option<bool>,
+    /// Charge of the internal battery, 0-100.
+    pub battery_percent: Option<u8>,
+    pub low_power_mode: Option<bool>,
+}
+
+impl PowerState {
+    /// Name of a thermal pressure level, as macOS names it.
+    pub fn thermal_name(level: u8) -> &'static str {
+        match level {
+            0 => "nominal",
+            1 => "moderate",
+            2 => "heavy",
+            3 => "trapping",
+            _ => "sleeping",
+        }
+    }
 }
 
 /// One measurement of a running job's whole process tree.

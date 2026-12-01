@@ -4,6 +4,7 @@
 //! - `process`: libproc wrappers (identity, memory, CPU time, process list), Ctrl+C, resolve.
 //! - `gpu`: GPU busy % and memory from IOKit (no root).
 //! - `probe`: machine snapshot (RAM, CPUs, the Apple GPU) and game detection.
+//! - `power`: thermal pressure, power source, battery charge and Low Power Mode (for `[power]`).
 //! - `job`: spawning a child with soft background priorities and sampling its process tree.
 //! - `doctor`: `rigsem doctor` checks and the GPU entry.
 //!
@@ -13,6 +14,7 @@
 mod doctor;
 mod gpu;
 mod job;
+mod power;
 mod probe;
 mod process;
 

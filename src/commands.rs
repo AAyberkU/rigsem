@@ -8,7 +8,7 @@ use crate::ledger::{Event, Ledger, Ticket, TicketState, reserved_total};
 use crate::planner;
 use crate::platform::{self, Check, Probe};
 use crate::runner::RunArgs;
-use crate::types::{Declared, GpuClass, LiveUsage, Resources, RunRecord, SystemSnapshot};
+use crate::types::{Declared, GpuClass, LiveUsage, PowerState, Resources, RunRecord, SystemSnapshot};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
@@ -51,6 +51,8 @@ struct StatusView {
     /// Waiting tickets with the reasons they cannot start now.
     waiting: Vec<(Ticket, Vec<String>)>,
     events: Vec<Event>,
+    /// What the machine reports about heat and power, while a `[power]` rule is on.
+    power: Option<PowerState>,
     now_ms: i64,
 }
 
@@ -67,6 +69,7 @@ impl StatusView {
         let cap = admission::capacity(&snap, &running, cfg);
         let reserved = reserved_total(&running);
         let heavy_running = running.iter().filter(|t| t.request.gpu == GpuClass::Heavy).count();
+        let power = cfg.power.active().then_some(snap.power);
         let waiting = queue
             .iter()
             .map(|t| {
@@ -77,7 +80,7 @@ impl StatusView {
                 (t.clone(), reasons)
             })
             .collect();
-        StatusView { snap, cap, reserved, heavy_running, running, waiting, events, now_ms }
+        StatusView { snap, cap, reserved, heavy_running, running, waiting, events, power, now_ms }
     }
 
     fn discrete_gpu_total(&self) -> Option<u64> {
@@ -200,6 +203,7 @@ impl StatusView {
                 "reserved": self.reserved.cpu_threads,
             },
             "heavy_gpu": { "running": self.heavy_running, "slots": c.heavy_slots },
+            "power": self.power,
             "running": running,
             "waiting": waiting,
             "warnings": self.events,
@@ -430,6 +434,9 @@ fn rigsem_checks() -> Vec<Check> {
         }
     };
     checks.push(pattern_check(&cfg));
+    if cfg.power.active() && !cfg!(target_os = "macos") {
+        checks.push(check("power config", true, "[power] rules are set, but only macOS reads them; ignored here"));
+    }
     let db = Ledger::open(&paths.db_file).and_then(|mut l| l.cleanup_stale(&platform::is_alive));
     checks.push(match db {
         Ok(_) => check("database", true, format!("{} (writable)", paths.db_file.display())),
@@ -527,6 +534,7 @@ mod tests {
                 },
                 dedicated_used_mb: 1000,
             }),
+            power: Default::default(),
         }
     }
 
@@ -567,7 +575,17 @@ mod tests {
             gpu: GpuClass::None,
         };
         let heavy_running = running.iter().filter(|t| t.request.gpu == GpuClass::Heavy).count();
-        StatusView { snap: snap(gpu), cap: cap(!gpu), reserved, heavy_running, running, waiting, events, now_ms: 161_000 }
+        StatusView {
+            snap: snap(gpu),
+            cap: cap(!gpu),
+            reserved,
+            heavy_running,
+            running,
+            waiting,
+            events,
+            power: None,
+            now_ms: 161_000,
+        }
     }
 
     #[test]

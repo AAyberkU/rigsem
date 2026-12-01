@@ -7,6 +7,17 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- macOS: opt-in `[power]` rules hold new jobs in the queue while the Mac is not in shape for heavy
+  work: `defer_on_thermal` (`"moderate"`, `"heavy"` or `"trapping"` thermal pressure),
+  `min_battery_percent` (on battery below this charge) and `defer_in_low_power_mode`. The queue line
+  and `rigsem status` (also `--json`) say why, e.g. `power: thermal pressure heavy`. Running jobs are
+  never touched, an unreadable value never holds a job, and nothing is read or held unless a rule
+  is on. Read without Objective-C: libSystem notify keys and IOKit power sources. `rigsem doctor`
+  reports the thermal level, power source, battery charge and Low Power Mode. Windows and Linux
+  ignore the keys.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

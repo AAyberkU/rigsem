@@ -19,6 +19,7 @@ pub struct Config {
     pub vram: VramConfig,
     pub cpu: CpuConfig,
     pub gpu: GpuConfig,
+    pub power: PowerConfig,
     pub defaults: DefaultsConfig,
     pub history: HistoryConfig,
     pub queue: QueueConfig,
@@ -102,6 +103,55 @@ impl Default for GpuConfig {
             game_processes: Vec::new(),
             game_gpu_threshold_percent: 40.0,
         }
+    }
+}
+
+/// Thermal pressure at which new jobs wait (`power.defer_on_thermal`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThermalDefer {
+    #[default]
+    Off,
+    Moderate,
+    Heavy,
+    Trapping,
+}
+
+impl ThermalDefer {
+    /// The lowest macOS thermal pressure level (0-4) that holds new jobs; None when off.
+    pub fn threshold_level(self) -> Option<u8> {
+        match self {
+            ThermalDefer::Off => None,
+            ThermalDefer::Moderate => Some(1),
+            ThermalDefer::Heavy => Some(2),
+            ThermalDefer::Trapping => Some(3),
+        }
+    }
+}
+
+/// Opt-in rules that hold new jobs in the queue while the machine is not in shape for heavy
+/// work. Only macOS reads them; other systems ignore them. Running jobs are never touched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PowerConfig {
+    /// New jobs wait while the thermal pressure is at this level or higher.
+    pub defer_on_thermal: ThermalDefer,
+    /// New jobs wait while the Mac runs on battery below this charge. 0 turns the rule off.
+    pub min_battery_percent: u8,
+    /// New jobs wait while Low Power Mode is on.
+    pub defer_in_low_power_mode: bool,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self { defer_on_thermal: ThermalDefer::Off, min_battery_percent: 0, defer_in_low_power_mode: false }
+    }
+}
+
+impl PowerConfig {
+    /// Is any rule on? When not, the power state is never read.
+    pub fn active(&self) -> bool {
+        self.defer_on_thermal != ThermalDefer::Off || self.min_battery_percent > 0 || self.defer_in_low_power_mode
     }
 }
 
@@ -402,6 +452,42 @@ mod tests {
         assert!(text.contains("[windows]\nallow_breakaway = false\n"), "{text}");
         assert!(Config::parse("[windows]\nallow_breakaway = true\n").unwrap().windows.allow_breakaway);
         assert!(Config::parse("[windows]\nbreakaway = true\n").is_err());
+    }
+
+    #[test]
+    fn power_rules_are_off_by_default() {
+        let c = Config::default();
+        assert_eq!(c.power, PowerConfig::default());
+        assert!(!c.power.active());
+        let text = Config::default_toml();
+        assert!(
+            text.contains("[power]\ndefer_on_thermal = \"off\"\nmin_battery_percent = 0\ndefer_in_low_power_mode = false\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn power_rules_parse() {
+        let c = Config::parse(
+            "[power]\ndefer_on_thermal = \"heavy\"\nmin_battery_percent = 20\ndefer_in_low_power_mode = true\n",
+        )
+        .unwrap();
+        assert!(c.power.active());
+        assert_eq!(c.power.defer_on_thermal.threshold_level(), Some(2));
+        assert_eq!(c.power.min_battery_percent, 20);
+        assert!(c.power.defer_in_low_power_mode);
+        assert_eq!(
+            Config::parse("[power]\ndefer_on_thermal = \"moderate\"\n").unwrap().power.defer_on_thermal.threshold_level(),
+            Some(1)
+        );
+        assert_eq!(
+            Config::parse("[power]\ndefer_on_thermal = \"trapping\"\n").unwrap().power.defer_on_thermal.threshold_level(),
+            Some(3)
+        );
+        assert!(Config::parse("[power]\nmin_battery_percent = 20\n").unwrap().power.active());
+        assert!(Config::parse("[power]\ndefer_on_thermal = \"serious\"\n").is_err());
+        assert!(Config::parse("[power]\nmin_battery_percent = 300\n").is_err());
+        assert!(Config::parse("[power]\ndefer_on_heat = true\n").is_err());
     }
 
     #[test]
