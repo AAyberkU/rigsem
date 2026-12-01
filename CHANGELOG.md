@@ -7,6 +7,13 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: CPU time was counted twice when a process and its parent ended between two samples (a
+  build chain such as make → sh → gcc → cc1): the child's last seen time was added on top of the
+  ancestor's children time, which already held it. A 6-file `make -j1` measured 1.6 average and
+  4.3 peak cores instead of 1.0, warned of CPU overuse and taught the planner too much CPU.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

@@ -364,7 +364,11 @@ AMD Radeon 780M APU).
   inside the tree count once; RSS from `statm` when smaps is unreadable), its running peak is
   `peak_commit_mb`. CPU time counts every member that ever lived (`utime + stime` and the reaped
   children's `cutime + cstime` from `/proc/<pid>/stat`) without counting a child twice once its
-  parent has reaped it, and the root's `wait4` resource usage when it exited. With `with_gpu`:
+  parent has reaped it, and the root's `wait4` resource usage when it exited. A process that
+  vanishes in the same sampling interval as its parent is folded too when that parent folds
+  (a chain like make → sh → gcc → as ending between two samples reaches the surviving ancestor's
+  children time in full); an orphan reaped by init in that same interval cannot be told apart and
+  is left out. With `with_gpu`:
   NVIDIA per-process memory from the compute and graphics process lists
   (`nvmlDeviceGetComputeRunningProcesses_v3`, `..GraphicsRunningProcesses_v3`) and per-process
   utilisation (`nvmlDeviceGetProcessUtilization`, busiest of SM, encoder and decoder); AMD and
