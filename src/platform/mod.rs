@@ -5,7 +5,7 @@
 //! measuring the machine and still runs jobs as plain child processes (fail open), so a new port
 //! only has to add one sibling module with the same public items.
 
-use crate::types::{GpuInfo, JobSample, ProcId, SystemSnapshot};
+use crate::types::{GpuInfo, JobSample, LimitKind, ProcId, SystemSnapshot};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -29,6 +29,10 @@ mod unsupported;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub use self::unsupported::*;
 
+/// The exit code of `rigsem run` (and of the job's processes) when rigsem ended the job at an
+/// opt-in runaway limit (`windows.memory_limit_*`, `windows.active_process_limit`).
+pub const LIMIT_EXIT_CODE: i32 = 125;
+
 /// How a job is started. Every field is soft: nothing here can kill or stop a job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchOptions {
@@ -51,6 +55,13 @@ pub struct LaunchOptions {
     /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
     /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
     pub allow_breakaway: bool,
+    /// Windows only, opt-in (`windows.memory_limit_*`): the most memory, in MiB, that all processes of
+    /// the job may commit together. Past it, allocations fail and rigsem stops the job
+    /// (`Job::limit_hit`). None = no limit. Ignored elsewhere.
+    pub memory_limit_mb: Option<u64>,
+    /// Windows only, opt-in (`windows.active_process_limit`): the most processes that may be alive in the
+    /// job at once. None = no limit. Ignored elsewhere.
+    pub active_process_limit: Option<u32>,
 }
 
 impl Default for LaunchOptions {
@@ -62,7 +73,18 @@ impl Default for LaunchOptions {
             reserve_threads: 0,
             systemd_scope: None,
             allow_breakaway: false,
+            memory_limit_mb: None,
+            active_process_limit: None,
         }
+    }
+}
+
+/// Only Windows has runaway limits (see `LaunchOptions`), so no other job ever hits one.
+#[cfg(not(windows))]
+impl Job {
+    /// Which opt-in runaway limit stopped the job, if any.
+    pub fn limit_hit(&mut self) -> Option<LimitKind> {
+        None
     }
 }
 
@@ -103,6 +125,9 @@ pub struct Check {
 //     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).
 //     /// Also applies memory/IO priority to members that joined since the last call.
 //     pub fn sample(&mut self, with_gpu: bool) -> anyhow::Result<JobSample>;
+//     /// Which opt-in runaway limit stopped the job, if any (Windows only; the others use the
+//     /// `impl Job` above that always answers None).
+//     pub fn limit_hit(&mut self) -> Option<LimitKind>;
 // }
 // pub fn current_process() -> ProcId;
 // pub fn is_alive(p: &ProcId) -> bool;
@@ -126,6 +151,7 @@ fn _signature_check() {
         let _: ProcId = job.root();
         let _: Option<i32> = job.wait_timeout(std::time::Duration::from_millis(1))?;
         let _: JobSample = job.sample(true)?;
+        let _: Option<LimitKind> = job.limit_hit();
         let _: ProcId = current_process();
         let _: bool = is_alive(&current_process());
         let _: Option<PathBuf> = resolve_program("x");

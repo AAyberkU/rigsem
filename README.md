@@ -6,6 +6,8 @@ Below Normal priority (nice +10 on macOS and Linux), and its real usage is measu
 kind.
 
 rigsem is **soft**: it never kills, throttles or rejects a job. Overuse only produces a warning.
+The one opt-in exception, off by default: Windows runaway limits that stop a job which leaks
+memory or forks without end ([docs/CONFIG.md](docs/CONFIG.md#windows)).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml/badge.svg)](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml)
@@ -90,6 +92,7 @@ The test is `python3 docs/research/load_test.py` (see its header).
 ## Principles
 
 1. **Soft.** Never kill, suspend, cap or refuse a job. Waiting in the queue is the only lever.
+   (Opt-in and off by default: Windows runaway limits end a job that leaks or forks without end.)
 2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
 3. **Learn.** Plans come from measured history first, your estimate second, safe defaults last.
 4. **Cheap.** One static exe, no daemon, zero idle cost. A running job costs one wrapper process
@@ -227,7 +230,7 @@ rejected, so typos show up.
 
 | Platform | Status |
 | --- | --- |
-| Windows 10 / 11, x64 | Supported. Developed and tested on NVIDIA. |
+| Windows 10 / 11, x64 | Supported. Developed and tested on NVIDIA. Optional runaway limits (`[windows] memory_limit_factor`, `active_process_limit`, off by default) stop a job that fills the PC's memory or forks without end. |
 | Windows 11 ARM64 | Built in releases, untested. |
 | AMD and Intel GPUs | Supported through vendor-neutral Windows counters (DXGI and PDH). **Untested. Help wanted.** |
 | macOS, Apple Silicon | Supported (built and tested on an M-series Mac). RAM and CPU are measured, jobs run at nice +10 with the utility I/O policy, and the GPU counts as integrated unified memory: VRAM requests are charged to RAM. GPU memory comes from IOKit (no root) and a job's GPU % is its own: GPU time per process from the accelerator's user clients, so a video or game running next to a CPU-only job does not make the job look GPU heavy. The driver updates that time in chunks of a few seconds, so a very short job can end before any of its GPU time is counted: it is recorded as unmeasured, not as 0%. A run without a GPU measurement (very short, or a Mac without such clients) keeps the GPU class it was planned with instead of teaching a new one. Available RAM counts only memory macOS can free without compressing or swapping. `gpu.game_gpu_threshold_percent` uses the same per-process GPU time. |
@@ -243,6 +246,9 @@ If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
 
 **Does it kill my jobs?** No. rigsem never kills, suspends, throttles or refuses a job. A job that
 uses more than it reserved only gets a warning, and the next run reserves the measured amount.
+Only if you turn on a Windows runaway limit (`memory_limit_factor`, `memory_limit_max_mb` or
+`active_process_limit`, all off by default) does rigsem end a job that passes it: one line
+`rigsem: stopped ...`, exit code 125, and the run is not learned.
 
 **What does it cost?** No background service. While a job runs, one wrapper process polls once a
 second. Measured on a Ryzen 5 7500F with an RTX 5060 Ti (release build): the wrapper uses about

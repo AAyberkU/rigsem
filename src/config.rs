@@ -275,7 +275,7 @@ impl LinuxConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowsConfig {
     /// Let programs in a job start children outside its job object with
@@ -284,6 +284,49 @@ pub struct WindowsConfig {
     /// runs outside the job, so those jobs measure almost nothing. `rigsem run --allow-breakaway`
     /// turns it on for one job. Ignored on macOS and Linux.
     pub allow_breakaway: bool,
+    /// Opt-in runaway limit: the whole job (every process in it) may commit at most this many
+    /// times its RAM reservation. `0` turns the limit off (the default). See `memory_limit_mb`.
+    pub memory_limit_factor: f64,
+    /// Floor of the factor limit in MiB, so a small reservation does not get a tiny ceiling.
+    pub memory_limit_min_mb: u64,
+    /// Absolute ceiling in MiB, also on its own (with the factor off). `0` means none. It wins
+    /// over the floor.
+    pub memory_limit_max_mb: u64,
+    /// Opt-in runaway limit: at most this many processes may be alive in the job at once.
+    /// `0` turns the limit off (the default).
+    pub active_process_limit: u32,
+}
+
+impl Default for WindowsConfig {
+    fn default() -> Self {
+        Self {
+            allow_breakaway: false,
+            memory_limit_factor: 0.0,
+            memory_limit_min_mb: 2048,
+            memory_limit_max_mb: 0,
+            active_process_limit: 0,
+        }
+    }
+}
+
+impl WindowsConfig {
+    /// The job memory ceiling in MiB for a job that reserves `reserved_mb` of RAM, or None
+    /// when no memory limit is configured: `reserved * factor`, at least `memory_limit_min_mb`,
+    /// then at most `memory_limit_max_mb` (which also works alone).
+    pub fn memory_limit_mb(&self, reserved_mb: u64) -> Option<u64> {
+        let factor = (self.memory_limit_factor.is_finite() && self.memory_limit_factor > 0.0)
+            .then(|| ((reserved_mb as f64 * self.memory_limit_factor).ceil() as u64).max(self.memory_limit_min_mb));
+        match (factor, self.memory_limit_max_mb) {
+            (limit, 0) => limit,
+            (Some(limit), max) => Some(limit.min(max)),
+            (None, max) => Some(max),
+        }
+    }
+
+    /// The active process ceiling, or None when it is off.
+    pub fn process_limit(&self) -> Option<u32> {
+        (self.active_process_limit > 0).then_some(self.active_process_limit)
+    }
 }
 
 /// Resolved file locations.
@@ -402,6 +445,71 @@ mod tests {
         assert!(text.contains("[windows]\nallow_breakaway = false\n"), "{text}");
         assert!(Config::parse("[windows]\nallow_breakaway = true\n").unwrap().windows.allow_breakaway);
         assert!(Config::parse("[windows]\nbreakaway = true\n").is_err());
+    }
+
+    #[test]
+    fn runaway_limits_are_off_by_default() {
+        let c = Config::default();
+        assert_eq!(c.windows.memory_limit_mb(8192), None);
+        assert_eq!(c.windows.process_limit(), None);
+        let text = Config::default_toml();
+        for line in [
+            "allow_breakaway = false",
+            "memory_limit_factor = 0.0",
+            "memory_limit_min_mb = 2048",
+            "memory_limit_max_mb = 0",
+            "active_process_limit = 0",
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "{line}
+"
+                )),
+                "{line}: {text}"
+            );
+        }
+        let w = Config::parse(
+            "[windows]
+memory_limit_factor = 4
+memory_limit_max_mb = 16000
+active_process_limit = 50
+",
+        )
+        .unwrap()
+        .windows;
+        assert_eq!((w.memory_limit_factor, w.memory_limit_max_mb, w.process_limit()), (4.0, 16000, Some(50)));
+        assert!(
+            Config::parse(
+                "[windows]
+memory_limit = 4
+"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_limit_is_factor_floor_and_cap() {
+        let w = |factor: f64, min: u64, max: u64| WindowsConfig {
+            memory_limit_factor: factor,
+            memory_limit_min_mb: min,
+            memory_limit_max_mb: max,
+            ..WindowsConfig::default()
+        };
+        // Factor of the reservation.
+        assert_eq!(w(4.0, 2048, 0).memory_limit_mb(2048), Some(8192));
+        assert_eq!(w(1.5, 0, 0).memory_limit_mb(1001), Some(1502));
+        // The floor lifts a small reservation.
+        assert_eq!(w(4.0, 2048, 0).memory_limit_mb(100), Some(2048));
+        // The cap wins over factor and floor.
+        assert_eq!(w(4.0, 2048, 0).memory_limit_mb(10_000), Some(40_000));
+        assert_eq!(w(4.0, 2048, 16_000).memory_limit_mb(10_000), Some(16_000));
+        assert_eq!(w(4.0, 2048, 1000).memory_limit_mb(100), Some(1000));
+        // The cap works alone; factor 0, negative or not a number is off.
+        assert_eq!(w(0.0, 2048, 8000).memory_limit_mb(100), Some(8000));
+        assert_eq!(w(0.0, 2048, 0).memory_limit_mb(100), None);
+        assert_eq!(w(-1.0, 2048, 0).memory_limit_mb(100), None);
+        assert_eq!(w(f64::NAN, 2048, 0).memory_limit_mb(100), None);
     }
 
     #[test]

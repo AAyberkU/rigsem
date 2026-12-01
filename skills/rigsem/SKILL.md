@@ -100,6 +100,9 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
   nice only. Nothing to do.
 - `done`: one summary line with the measured peaks. Quote it when you report resource use.
 - Exit code 127: program not found. Exit 1 with `rigsem: error:`: rigsem could not start the job.
+- Exit code 125 with `rigsem: stopped ...` (Windows, only when the user turned on a runaway limit in
+  `[windows]`): the job passed its memory or process limit and was ended. Do not re-run it unchanged;
+  tell the user, who can raise or remove the limit.
 
 ## Waiting jobs
 

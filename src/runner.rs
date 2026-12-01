@@ -4,8 +4,8 @@
 use crate::config::{Config, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, Event, Ledger, NewTicket, TicketId, TicketState};
-use crate::platform::{self, Job, LaunchOptions, Probe};
-use crate::types::{Declared, GpuClass, JobSample, LiveUsage, Plan, ProcId, Resources, RunRecord};
+use crate::platform::{self, Job, LIMIT_EXIT_CODE, LaunchOptions, Probe};
+use crate::types::{Declared, GpuClass, JobSample, LimitKind, LiveUsage, Plan, ProcId, Resources, RunRecord};
 use crate::{format, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
@@ -93,6 +93,8 @@ pub fn run(a: RunArgs) -> Result<i32> {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        memory_limit_mb: cfg.windows.memory_limit_mb(plan.resources.ram_mb),
+        active_process_limit: cfg.windows.process_limit(),
         ..LaunchOptions::default()
     };
     let mut job = match Job::spawn(&program, &a.args, &opts) {
@@ -119,8 +121,16 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let managed = lease.ticket.is_some();
     lease.release();
 
-    let record = run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code);
+    let limit_hit = job.limit_hit();
+    let code = if limit_hit.is_some() { LIMIT_EXIT_CODE } else { code };
+    let record = RunRecord { limit_hit, ..run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code) };
     lease.record(&record);
+    // Not hidden by `--quiet`: the job did not finish on its own.
+    if let Some(hit) = limit_hit {
+        let message = limit_message(hit, &kind, &cfg, plan.resources.ram_mb);
+        eprintln!("rigsem: {message}");
+        lease.event(&kind, &message);
+    }
     if !a.quiet && cfg.output.summary {
         eprintln!("{}", summary(&record, &plan, managed));
     }
@@ -130,6 +140,31 @@ pub fn run(a: RunArgs) -> Result<i32> {
         lease.event(&kind, &message);
     }
     Ok(code)
+}
+
+/// The line printed when rigsem stopped a job at an opt-in runaway limit (`windows.*`).
+fn limit_message(hit: LimitKind, kind: &str, cfg: &Config, reserved_mb: u64) -> String {
+    let w = &cfg.windows;
+    match hit {
+        LimitKind::Memory => {
+            let limit = w.memory_limit_mb(reserved_mb).unwrap_or(0);
+            let (basis, knob) = if w.memory_limit_max_mb > 0 && limit == w.memory_limit_max_mb {
+                ("windows.memory_limit_max_mb".to_string(), "windows.memory_limit_max_mb")
+            } else if limit == w.memory_limit_min_mb && (reserved_mb as f64 * w.memory_limit_factor) < limit as f64 {
+                ("windows.memory_limit_min_mb".to_string(), "windows.memory_limit_min_mb")
+            } else {
+                (format!("reservation {} GB x {}", gb(reserved_mb), w.memory_limit_factor), "windows.memory_limit_factor")
+            };
+            format!(
+                "stopped {kind}: its processes reached the job memory limit of {} GB ({basis}); raise {knob} (0 turns it off)",
+                gb(limit)
+            )
+        }
+        LimitKind::Processes => format!(
+            "stopped {kind}: more than {} processes were active in the job; raise windows.active_process_limit (0 turns it off)",
+            w.active_process_limit
+        ),
+    }
 }
 
 /// The warning for a run the planner will not learn from (`planner::measured_almost_nothing`).
@@ -484,6 +519,7 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
         // Only finite GPU samples add to gpu_ms (see Meter::add).
         gpu_measured: m.gpu_ms > 0,
         overuse: w.overuse(),
+        limit_hit: None,
     }
 }
 
@@ -660,6 +696,35 @@ mod tests {
         let busy = Meter { cpu_time_ms: 400_000, ..idle };
         let rec = run_record(&p, &busy, &Warner::default(), &Config::default(), 473_000, 0, 0);
         assert_eq!(unmeasured_warning(&rec), None);
+    }
+
+    #[test]
+    fn limit_hits_are_explained() {
+        let mut cfg = Config::default();
+        cfg.windows.memory_limit_factor = 4.0;
+        cfg.windows.active_process_limit = 50;
+        assert_eq!(
+            limit_message(LimitKind::Memory, "npm:install", &cfg, 2048),
+            "stopped npm:install: its processes reached the job memory limit of 8.0 GB (reservation 2.0 GB x 4); \
+             raise windows.memory_limit_factor (0 turns it off)"
+        );
+        // The floor decides for a small reservation.
+        assert_eq!(
+            limit_message(LimitKind::Memory, "k", &cfg, 100),
+            "stopped k: its processes reached the job memory limit of 2.0 GB (windows.memory_limit_min_mb); \
+             raise windows.memory_limit_min_mb (0 turns it off)"
+        );
+        // The absolute cap decides when it is the lower one.
+        cfg.windows.memory_limit_max_mb = 4096;
+        assert_eq!(
+            limit_message(LimitKind::Memory, "k", &cfg, 2048),
+            "stopped k: its processes reached the job memory limit of 4.0 GB (windows.memory_limit_max_mb); \
+             raise windows.memory_limit_max_mb (0 turns it off)"
+        );
+        assert_eq!(
+            limit_message(LimitKind::Processes, "k", &cfg, 2048),
+            "stopped k: more than 50 processes were active in the job; raise windows.active_process_limit (0 turns it off)"
+        );
     }
 
     #[test]

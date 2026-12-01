@@ -391,6 +391,9 @@ fn run_line(r: &RunRecord, now: i64) -> String {
     if planner::measured_almost_nothing(r) {
         l.push_str("  unmeasured");
     }
+    if let Some(hit) = r.limit_hit {
+        l.push_str(&format!("  stopped ({} limit)", hit.as_str()));
+    }
     l
 }
 
@@ -659,6 +662,7 @@ mod tests {
             gpu_heavy: true,
             gpu_measured: true,
             overuse: true,
+            limit_hit: None,
         };
         assert_eq!(
             run_line(&r, 7_200_000),
@@ -666,6 +670,8 @@ mod tests {
         );
         let quiet = RunRecord { peak_vram_mb: 0, avg_gpu_util: 0.0, waited_ms: 0, overuse: false, ..r };
         assert_eq!(run_line(&quiet, 30_000), " 30s ago     42s  exit 0  RAM 2.3 GB  CPU 5.1");
+        let stopped = RunRecord { exit_code: Some(125), limit_hit: Some(crate::types::LimitKind::Memory), ..quiet.clone() };
+        assert_eq!(run_line(&stopped, 30_000), " 30s ago     42s  exit 125  RAM 2.3 GB  CPU 5.1  stopped (memory limit)");
         let unmeasured = RunRecord { wall_ms: 473_000, peak_ram_mb: 10, avg_cores: 0.0, ..quiet };
         assert_eq!(run_line(&unmeasured, 30_000), " 30s ago   7m53s  exit 0  RAM 0.0 GB  CPU 0.0  unmeasured");
     }
