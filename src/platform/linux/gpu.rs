@@ -359,15 +359,15 @@ enum Region {
     Gtt,
 }
 
-/// Which GPU memory a fdinfo region is. Dedicated memory: `vram` (amdgpu), `vram0`, `vram1` (xe)
-/// and xe's `stolen` (carved out of VRAM on a discrete GPU, reserved by the firmware on an
-/// integrated one). `gtt` is system memory mapped for the GPU (amdgpu, xe). Other regions are
-/// not GPU memory or not counted: `cpu` (amdgpu) and `system` (xe) hold buffers that are not
-/// mapped for the GPU (evicted), `memory` is plain system memory (panfrost, msm), and i915's
-/// `system0`, `local0`, `stolen-*` stay uncounted as in 0.3.
+/// Which GPU memory a fdinfo region is. Dedicated memory: `vram` (amdgpu), `vram0`, `vram1` (xe).
+/// `gtt` is system memory mapped for the GPU (amdgpu, xe). Other regions are not GPU memory or
+/// not counted: `cpu` (amdgpu) and `system` (xe) hold buffers that are not mapped for the GPU
+/// (evicted); xe's `stolen` is memory the firmware reserves (outside `MemTotal` on an integrated
+/// GPU), which only the kernel allocates from, not a job; `memory` is plain system memory
+/// (panfrost, msm); i915's `system0`, `local0`, `stolen-*` stay uncounted as in 0.3.
 fn region(name: &str) -> Option<Region> {
     match name {
-        "vram" | "stolen" => Some(Region::Vram),
+        "vram" => Some(Region::Vram),
         "gtt" => Some(Region::Gtt),
         _ => name
             .strip_prefix("vram")
@@ -474,11 +474,18 @@ pub(super) struct Tracker {
     /// DRM: each client's engine counters at the previous call (see `baseline`). None before
     /// the first call.
     prev: Option<HashMap<u64, DrmClient>>,
+    /// DRM cycles (xe): the device's GPU timestamps at the previous call, or when the tracker was
+    /// made; the baseline of a client seen for the first time.
+    stamps: Stamps,
 }
 
 impl Tracker {
     pub fn new(adapter: Adapter) -> Tracker {
-        Tracker { adapter, last: Instant::now(), nvml_since_us: now_us(), prev: None }
+        // On xe, a job's first client needs the device's GPU timestamp at the job's start to be
+        // measured in the first window; another client of the device gives it.
+        let stamps =
+            if driver_of(&adapter.slot).as_deref() == Some("xe") { device_stamps(&adapter.slot) } else { Stamps::new() };
+        Tracker { adapter, last: Instant::now(), nvml_since_us: now_us(), prev: None, stamps }
     }
 
     /// Wall time since the previous call, ns.
@@ -504,8 +511,9 @@ impl Tracker {
         let bytes: u64 = clients.iter().map(|c| c.vram_bytes + if integrated { c.gtt_bytes } else { 0 }).sum();
         let prev = self.prev.take().unwrap_or_default();
         // Clients new to this call started after the previous one (or after the job began): count from 0.
-        let busy = drm_busy(&clients, &prev, wall_ns);
+        let busy = drm_busy(&clients, &prev, &self.stamps, wall_ns);
         self.prev = Some(baseline(&clients, &prev));
+        update_stamps(&mut self.stamps, &clients);
         Usage { vram_mb: mib(bytes), busy_percent: busy }
     }
 
@@ -555,17 +563,69 @@ impl Tracker {
         }
         let all: Vec<DrmClient> = by_pid.values().flatten().cloned().collect();
         let next = baseline(&all, self.prev.as_ref().unwrap_or(&HashMap::new()));
+        let stamps = self.stamps.clone();
+        update_stamps(&mut self.stamps, &all);
         let prev = self.prev.replace(next)?;
-        Some(by_pid.into_iter().map(|(pid, clients)| (pid, drm_busy(&clients, &prev, wall_ns))).collect())
+        Some(by_pid.into_iter().map(|(pid, clients)| (pid, drm_busy(&clients, &prev, &stamps, wall_ns))).collect())
     }
+}
+
+/// GPU timestamp (`drm-total-cycles-<e>`) per engine class of one device.
+type Stamps = HashMap<String, u64>;
+
+/// The driver bound to the PCI device in `slot`, e.g. `xe`.
+fn driver_of(slot: &str) -> Option<String> {
+    let link = std::fs::read_link(format!("/sys/bus/pci/devices/{slot}/driver")).ok()?;
+    Some(link.file_name()?.to_str()?.to_string())
+}
+
+/// The device's GPU timestamps now, from the first readable DRM client on it that reports them
+/// (xe). Only files of this device's nodes are read. Empty when there is none (no other client, or
+/// only ones this user cannot read, such as the compositor's).
+fn device_stamps(slot: &str) -> Stamps {
+    let Ok(device) = std::fs::canonicalize(format!("/sys/bus/pci/devices/{slot}")) else { return Stamps::new() };
+    let on_device = |target: &Path| {
+        let node = target.strip_prefix("/dev/dri").ok()?;
+        (std::fs::canonicalize(Path::new("/sys/class/drm").join(node).join("device")).ok()? == device).then_some(())
+    };
+    for pid in super::process::entries().into_iter().filter(|e| !e.zombie).map(|e| e.pid) {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+        for fd in fds.filter_map(Result::ok) {
+            let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+            if on_device(&target).is_none() {
+                continue;
+            }
+            let Some(c) =
+                read(format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_string_lossy())).and_then(|t| parse_fdinfo(&t))
+            else {
+                continue;
+            };
+            if !c.cycles.is_empty() {
+                return c.cycles.into_iter().map(|c| (c.engine, c.total)).collect();
+            }
+        }
+    }
+    Stamps::new()
+}
+
+/// Take the newest GPU timestamps of `clients` (the largest per class; a timestamp that went back
+/// after a reset replaces the old one). Classes no client reports keep their timestamp.
+fn update_stamps(stamps: &mut Stamps, clients: &[DrmClient]) {
+    let mut newest = Stamps::new();
+    for c in clients.iter().flat_map(|c| &c.cycles) {
+        let t = newest.entry(c.engine.clone()).or_insert(0);
+        *t = (*t).max(c.total);
+    }
+    stamps.extend(newest);
 }
 
 /// Busiest engine of `clients` since `prev`, summed over the clients, 0-100. Engines with a busy
 /// time in ns count it as % of `wall_ns`; engines reported in cycles (xe) count their busy cycles
-/// over the cycles the GPU timestamp advanced, per engine of the class (`cycles_busy`). NaN when
-/// nothing is measurable: no engine times at all (driver without fdinfo statistics), or only
-/// cycles without a previous sample to compare with; 0 without clients.
-fn drm_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>, wall_ns: u64) -> f32 {
+/// over the cycles the GPU timestamp advanced, per engine of the class (`cycles_busy`, with the
+/// device's timestamps `stamps` at the previous call). NaN when nothing is measurable: no engine
+/// times at all (driver without fdinfo statistics), or only cycles without an earlier timestamp
+/// to compare with; 0 without clients.
+fn drm_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>, stamps: &Stamps, wall_ns: u64) -> f32 {
     if clients.is_empty() {
         return 0.0;
     }
@@ -581,7 +641,7 @@ fn drm_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>, wall_ns: u64)
         let busiest = per_engine.values().copied().max().unwrap_or(0);
         if wall_ns == 0 { 0.0 } else { (busiest as f64 * 100.0 / wall_ns as f64).min(100.0) as f32 }
     });
-    match (by_time, cycles_busy(clients, prev)) {
+    match (by_time, cycles_busy(clients, prev, stamps)) {
         (None, None) => f32::NAN,
         (t, c) => t.unwrap_or(0.0).max(c.unwrap_or(0.0)).min(100.0),
     }
@@ -590,27 +650,27 @@ fn drm_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>, wall_ns: u64)
 /// Busiest engine class by GPU cycles, summed over the clients, %: per client, the busy cycles
 /// since `prev` over the cycles the GPU timestamp (`drm-total-cycles-<e>`) advanced times the
 /// engines in the class, as nvtop computes it for xe. This is measured in the GPU clock domain,
-/// so rigsem's own wall time is not used. A client new since the previous call started inside
-/// the window: its busy cycles count from 0, against the GPU timestamp the device's other clients
-/// had then (the timestamp is the device's, the same for every client). Without such a timestamp
-/// (the first call, a timestamp that did not advance or went back after a reset) the client only
-/// gives the baseline. None when no client was measured.
-fn cycles_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>) -> Option<f32> {
+/// so rigsem's own wall time is not used. A client not in `prev` started inside the window: its
+/// busy cycles count from 0, against the device's timestamp in `stamps` (the timestamp is the
+/// device's, the same for every client). A client in `prev` without that class (a sample in which
+/// the driver printed no cycles) only gives the baseline. So does a client without an earlier
+/// timestamp, or with one that did not advance or went back after a reset. None when no client
+/// was measured.
+fn cycles_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>, stamps: &Stamps) -> Option<f32> {
     let mut per_engine: HashMap<&str, f64> = HashMap::new();
     let mut measured = false;
     for c in clients {
+        let known = prev.get(&c.id);
         for now in &c.cycles {
-            let before = prev.get(&c.id).and_then(|p| p.cycles.iter().find(|b| b.engine == now.engine));
-            let (busy_before, total_before) = match before {
-                Some(b) => (b.busy, b.total),
-                None => {
-                    let device = prev.values().flat_map(|p| &p.cycles);
-                    let Some(t) = device.filter(|b| b.engine == now.engine && b.total < now.total).map(|b| b.total).max()
-                    else {
-                        continue;
-                    };
-                    (0, t)
-                }
+            let (busy_before, total_before) = match known {
+                Some(p) => match p.cycles.iter().find(|b| b.engine == now.engine) {
+                    Some(b) => (b.busy, b.total),
+                    None => continue,
+                },
+                None => match stamps.get(&now.engine) {
+                    Some(&t) => (0, t),
+                    None => continue,
+                },
             };
             let Some(span) = now.total.checked_sub(total_before).filter(|&n| n > 0) else { continue };
             measured = true;
@@ -624,7 +684,8 @@ fn cycles_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>) -> Option<
 
 /// `clients` as the baseline for the next call. A busy cycle count lower than the previous one is
 /// held at the previous value until the driver catches up, as drm-usage-stats asks of userspace;
-/// busy times in ns are kept as read (as in 0.3).
+/// a class missing from this sample (xe prints no cycles when it cannot wake an engine) keeps its
+/// previous counts. Busy times in ns are kept as read (as in 0.3).
 fn baseline(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>) -> HashMap<u64, DrmClient> {
     clients
         .iter()
@@ -636,6 +697,9 @@ fn baseline(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>) -> HashMap<u6
                         now.busy = now.busy.max(b.busy);
                     }
                 }
+                let missing: Vec<Cycles> =
+                    p.cycles.iter().filter(|b| !c.cycles.iter().any(|n| n.engine == b.engine)).cloned().collect();
+                c.cycles.extend(missing);
             }
             (c.id, c)
         })
@@ -676,10 +740,10 @@ mod tests {
         let prev: HashMap<u64, DrmClient> = [(1, client(1, 100, 0))].into_iter().collect();
         // Client 1 ran gfx for 400 ns, client 2 (new) 300 ns: 700 of 1000 ns.
         let now = [client(1, 500, 50), client(2, 300, 0)];
-        assert!((drm_busy(&now, &prev, 1000) - 70.0).abs() < 0.01);
-        assert_eq!(drm_busy(&now, &prev, 100), 100.0);
-        assert_eq!(drm_busy(&[], &prev, 1000), 0.0);
-        assert!(drm_busy(&[DrmClient { id: 3, ..DrmClient::default() }], &prev, 1000).is_nan());
+        assert!((busy(&now, &prev, 1000) - 70.0).abs() < 0.01);
+        assert_eq!(busy(&now, &prev, 100), 100.0);
+        assert_eq!(busy(&[], &prev, 1000), 0.0);
+        assert!(busy(&[DrmClient { id: 3, ..DrmClient::default() }], &prev, 1000).is_nan());
     }
 
     /// xe on a discrete GPU, the example in the kernel's xe documentation: the `DOC: DRM Client
@@ -761,11 +825,11 @@ drm-engine-capacity-ccs:        4
             ]
         );
 
-        // Integrated: stolen counts as dedicated memory, gtt as GTT (charged on an integrated
-        // adapter by `Tracker::measure`), the evicted `system` buffers not at all.
+        // Integrated: gtt is GTT (charged on an integrated adapter by `Tracker::measure`); the
+        // evicted `system` buffers and the firmware's `stolen` memory are not a job's.
         let c = parse_fdinfo(XE_IGPU).unwrap();
         assert_eq!((c.pdev.as_str(), c.id), ("0000:00:02.0", 7));
-        assert_eq!((c.vram_bytes, c.gtt_bytes), (4 << 20, 61_440 * 1024));
+        assert_eq!((c.vram_bytes, c.gtt_bytes), (0, 61_440 * 1024));
         assert_eq!(c.cycles.len(), 4);
 
         // A second VRAM tile counts too; without residency the total is used.
@@ -815,6 +879,13 @@ drm-engine-capacity-ccs:        4
         clients.iter().map(|c| (c.id, c.clone())).collect()
     }
 
+    /// `drm_busy` with the device timestamps a tracker has after the call that gave `prev`.
+    fn busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>, wall_ns: u64) -> f32 {
+        let mut stamps = Stamps::new();
+        update_stamps(&mut stamps, &prev.values().cloned().collect::<Vec<_>>());
+        drm_busy(clients, prev, &stamps, wall_ns)
+    }
+
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
     }
@@ -832,34 +903,34 @@ drm-engine-capacity-ccs:        4
             cy("ccs", 0, t + 1_000_000, 4),
         ];
         let prev = by_id(std::slice::from_ref(&doc));
-        assert!(close(drm_busy(std::slice::from_ref(&later), &prev, 1), 50.0));
-        assert!(close(drm_busy(std::slice::from_ref(&later), &prev, u64::MAX), 50.0));
+        assert!(close(busy(std::slice::from_ref(&later), &prev, 1), 50.0));
+        assert!(close(busy(std::slice::from_ref(&later), &prev, u64::MAX), 50.0));
         // Clients add up per class: 30 % + 40 % of rcs.
         let prev = by_id(&[xe(1, vec![cy("rcs", 0, 1000, 1)]), xe(2, vec![cy("rcs", 0, 1005, 1)])]);
         let now = [xe(1, vec![cy("rcs", 300, 2000, 1)]), xe(2, vec![cy("rcs", 400, 2005, 1)])];
-        assert!(close(drm_busy(&now, &prev, 1), 70.0));
+        assert!(close(busy(&now, &prev, 1), 70.0));
         // Never above 100.
         let now = [xe(1, vec![cy("rcs", 900, 2000, 1)]), xe(2, vec![cy("rcs", 900, 2005, 1)])];
-        assert_eq!(drm_busy(&now, &prev, 1), 100.0);
+        assert_eq!(busy(&now, &prev, 1), 100.0);
         // The busier of a ns client and a cycles client.
         let gfx = DrmClient { id: 9, engines: vec![("gfx".into(), 100)], ..DrmClient::default() };
-        assert!(close(drm_busy(&[gfx, xe(1, vec![cy("rcs", 300, 2000, 1)])], &prev, 1000), 30.0));
+        assert!(close(busy(&[gfx, xe(1, vec![cy("rcs", 300, 2000, 1)])], &prev, 1000), 30.0));
     }
 
     #[test]
     fn cycles_without_a_window() {
         // The first call only takes the baseline: no earlier timestamp on the device.
         let first = [xe(1, vec![cy("rcs", 500, 1000, 1)])];
-        assert!(drm_busy(&first, &HashMap::new(), 1000).is_nan());
+        assert!(busy(&first, &HashMap::new(), 1000).is_nan());
         // A timestamp of 0 (not reported) or one that did not advance measures nothing.
         let zero = by_id(&[xe(1, vec![cy("rcs", 0, 0, 1)])]);
-        assert!(drm_busy(&[xe(1, vec![cy("rcs", 50, 0, 1)])], &zero, 1000).is_nan());
+        assert!(busy(&[xe(1, vec![cy("rcs", 50, 0, 1)])], &zero, 1000).is_nan());
         let still = by_id(&first);
-        assert!(drm_busy(&first, &still, 1000).is_nan());
+        assert!(busy(&first, &still, 1000).is_nan());
         // ... but another client that has a window is measured.
         let prev = by_id(&[xe(1, vec![cy("rcs", 500, 1000, 1)]), xe(2, vec![cy("rcs", 0, 1000, 1)])]);
         let now = [xe(1, vec![cy("rcs", 500, 1000, 1)]), xe(2, vec![cy("rcs", 200, 2000, 1)])];
-        assert!(close(drm_busy(&now, &prev, 1000), 20.0));
+        assert!(close(busy(&now, &prev, 1000), 20.0));
     }
 
     #[test]
@@ -868,16 +939,16 @@ drm-engine-capacity-ccs:        4
         // the next window counts from it (drm-usage-stats: stay with the larger value).
         let prev = by_id(&[xe(1, vec![cy("rcs", 1000, 10_000, 1)])]);
         let dip = [xe(1, vec![cy("rcs", 900, 11_000, 1)])];
-        assert_eq!(drm_busy(&dip, &prev, 1), 0.0);
+        assert_eq!(busy(&dip, &prev, 1), 0.0);
         let held = baseline(&dip, &prev);
         assert_eq!(held[&1].cycles, vec![cy("rcs", 1000, 11_000, 1)]);
         let caught_up = [xe(1, vec![cy("rcs", 1500, 12_000, 1)])];
-        assert!(close(drm_busy(&caught_up, &held, 1), 50.0));
+        assert!(close(busy(&caught_up, &held, 1), 50.0));
         // A timestamp that went back (GPU reset): no window, a new baseline, then measured again.
         let reset = [xe(1, vec![cy("rcs", 1600, 100, 1)])];
-        assert!(drm_busy(&reset, &held, 1).is_nan());
+        assert!(busy(&reset, &held, 1).is_nan());
         let again = baseline(&reset, &held);
-        assert!(close(drm_busy(&[xe(1, vec![cy("rcs", 1700, 1100, 1)])], &again, 1), 10.0));
+        assert!(close(busy(&[xe(1, vec![cy("rcs", 1700, 1100, 1)])], &again, 1), 10.0));
         // Busy times in ns are kept as read, as in 0.3.
         let ns = |n| DrmClient { id: 2, engines: vec![("gfx".into(), n)], ..DrmClient::default() };
         assert_eq!(baseline(&[ns(5)], &by_id(&[ns(9)]))[&2].engines, vec![("gfx".to_string(), 5)]);
@@ -889,13 +960,50 @@ drm-engine-capacity-ccs:        4
         // device timestamp another client had at the previous call.
         let prev = by_id(&[xe(1, vec![cy("rcs", 7000, 10_000, 1)])]);
         let now = [xe(1, vec![cy("rcs", 7000, 12_000, 1)]), xe(2, vec![cy("rcs", 500, 12_000, 1)])];
-        assert!(close(drm_busy(&now[1..], &prev, 1), 25.0));
-        assert!(close(drm_busy(&now, &prev, 1), 25.0));
+        assert!(close(busy(&now[1..], &prev, 1), 25.0));
+        assert!(close(busy(&now, &prev, 1), 25.0));
         // Only an earlier timestamp of the same engine class is a baseline.
-        assert!(drm_busy(&[xe(2, vec![cy("vcs", 500, 12_000, 1)])], &prev, 1).is_nan());
+        assert!(busy(&[xe(2, vec![cy("vcs", 500, 12_000, 1)])], &prev, 1).is_nan());
         // After that call it has its own baseline.
         let next = baseline(&now, &prev);
-        assert!(close(drm_busy(&[xe(2, vec![cy("rcs", 1500, 14_000, 1)])], &next, 1), 50.0));
+        assert!(close(busy(&[xe(2, vec![cy("rcs", 1500, 14_000, 1)])], &next, 1), 50.0));
+    }
+
+    #[test]
+    fn cycles_of_a_known_client_missing_a_class() {
+        // xe prints no cycles at all when it cannot wake an engine (forcewake). Client 1 skips one
+        // sample; client 2 keeps the device timestamp moving.
+        let first = [xe(1, vec![cy("rcs", 1000, 10_000, 1)]), xe(2, vec![cy("rcs", 0, 10_000, 1)])];
+        let prev = baseline(&first, &HashMap::new());
+        let skipped = [xe(1, vec![]), xe(2, vec![cy("rcs", 0, 15_000, 1)])];
+        assert!(busy(&skipped[..1], &prev, 1).is_nan());
+        let held = baseline(&skipped, &prev);
+        assert_eq!(held[&1].cycles, vec![cy("rcs", 1000, 10_000, 1)]);
+        // Back: 500 busy cycles over the 10 000 since its last count, not its whole life (1500)
+        // over the 5000 since client 2's timestamp.
+        let back = [xe(1, vec![cy("rcs", 1500, 20_000, 1)]), xe(2, vec![cy("rcs", 0, 20_000, 1)])];
+        assert!(close(busy(&back[..1], &held, 1), 5.0));
+        // A known client whose class was never seen only gives the baseline, even when another
+        // client has a timestamp for it.
+        let prev = by_id(&[xe(1, vec![cy("bcs", 0, 10_000, 1)]), xe(2, vec![cy("rcs", 0, 19_000, 1)])]);
+        assert!(busy(&[xe(1, vec![cy("rcs", 5000, 20_000, 1)])], &prev, 1).is_nan());
+    }
+
+    #[test]
+    fn first_window_of_a_job() {
+        // A tracker made at the job's start took the device timestamp from another client: the
+        // job's first client is measured in the first window.
+        let stamps: Stamps = [("rcs".to_string(), 1000)].into_iter().collect();
+        let first = [xe(5, vec![cy("rcs", 300, 2000, 1)])];
+        assert!(close(drm_busy(&first, &HashMap::new(), &stamps, 1), 30.0));
+        // Without one (no readable client on the device at the start) it only gives the baseline.
+        assert!(drm_busy(&first, &HashMap::new(), &Stamps::new(), 1).is_nan());
+        // The tracker keeps the newest timestamp per class; a reset replaces it, an absent class keeps it.
+        let mut stamps: Stamps = [("rcs".to_string(), 1000), ("vcs".to_string(), 1000)].into_iter().collect();
+        update_stamps(&mut stamps, &[xe(1, vec![cy("rcs", 0, 3000, 1)]), xe(2, vec![cy("rcs", 0, 3005, 1)])]);
+        assert_eq!((stamps["rcs"], stamps["vcs"]), (3005, 1000));
+        update_stamps(&mut stamps, &[xe(1, vec![cy("rcs", 0, 10, 1)])]);
+        assert_eq!(stamps["rcs"], 10);
     }
 
     /// The parser and busy % of 0.3.1, kept to show that amdgpu and i915 read the same.
@@ -1011,13 +1119,17 @@ drm-engine-capacity-ccs:        4
         let prev_new = baseline(&new_a, &HashMap::new());
         let wall = 300_000_000;
         for (n, o) in [(&new_b[..], &old_b[..]), (&new_b[..1.min(new_b.len())], &old_b[..1.min(old_b.len())])] {
-            let (a, b) = (drm_busy(n, &prev_new, wall), v031::busy(o, &prev_old, wall));
+            let (a, b) = (drm_busy(n, &prev_new, &Stamps::new(), wall), v031::busy(o, &prev_old, wall));
             assert!(a == b || (a.is_nan() && b.is_nan()), "{a} != {b}");
+        }
+        // The xe start-of-job scan reads only the device's own nodes and finds no cycles on amdgpu or i915.
+        for card in drm_cards().into_iter().filter(|c| matches!(c.driver.as_str(), "amdgpu" | "i915")) {
+            assert!(device_stamps(&card.slot).is_empty(), "{card:?}");
         }
         eprintln!(
             "local fdinfo: {} amdgpu/i915 clients compared, busy {:.2} %",
             new_b.len(),
-            drm_busy(&new_b, &prev_new, wall)
+            drm_busy(&new_b, &prev_new, &Stamps::new(), wall)
         );
     }
 
