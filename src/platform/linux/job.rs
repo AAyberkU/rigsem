@@ -534,6 +534,30 @@ mod tests {
     }
 
     #[test]
+    fn a_sleeping_gpu_makes_an_unmeasured_sample() {
+        use super::super::gpu::{Adapter, Vendor};
+        let root = std::env::temp_dir().join(format!("rigsem-job-pci-{}", std::process::id()));
+        let slot = "0000:7e:00.0";
+        std::fs::create_dir_all(root.join(slot).join("power")).unwrap();
+        std::fs::write(root.join(slot).join("power").join("runtime_status"), "suspended\n").unwrap();
+        let info = crate::types::GpuInfo {
+            name: "NVIDIA GPU 10DE:2860".into(),
+            adapter_id: format!("pci-{slot}"),
+            dedicated_total_mb: 0,
+            integrated: false,
+        };
+        let mut job = sh("sleep 2");
+        job.gpu = Some(Tracker::for_test(Adapter { info, slot: slot.into(), vendor: Vendor::Nvidia }, &root));
+        let s = job.sample(true).unwrap();
+        assert!(s.gpu_asleep && s.gpu_util_percent.is_nan() && s.vram_dedicated_mb == 0, "{s:?}");
+        // Without a GPU sample nothing is said about the GPU.
+        let s = job.sample(false).unwrap();
+        assert!(!s.gpu_asleep && s.gpu_util_percent == 0.0, "{s:?}");
+        assert_eq!(wait_exit(&mut job), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn missing_program_is_an_error() {
         assert!(Job::spawn(Path::new("/nonexistent/rigsem-test"), &[], &LaunchOptions::default()).is_err());
     }

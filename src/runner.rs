@@ -5,7 +5,7 @@ use crate::config::{Config, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, Event, Ledger, NewTicket, TicketId, TicketState};
 use crate::platform::{self, Job, LaunchOptions, Probe};
-use crate::types::{Declared, GpuClass, JobSample, LiveUsage, Plan, ProcId, Resources, RunRecord};
+use crate::types::{Declared, GpuClass, JobSample, LiveUsage, Plan, ProcId, Resources, RunRecord, SystemSnapshot};
 use crate::{format, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
@@ -86,7 +86,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
         }
     };
     let waited_ms = millis(enqueued.elapsed());
-    let gpu_present = gpu_present.unwrap_or_else(|| platform::list_gpus().is_ok_and(|g| !g.is_empty()));
+    let gpu_present = gpu_present.unwrap_or_else(listed_gpu);
 
     platform::ignore_ctrl_c();
     let opts = LaunchOptions {
@@ -221,9 +221,7 @@ impl Drop for Lease {
 struct Admission {
     /// The job had to wait at least once.
     waited: bool,
-    /// Some(true) when the last snapshot showed a GPU. None otherwise: a GPU can exist without
-    /// being in the snapshot (on Linux a sleeping NVIDIA dGPU, left out until its memory size is
-    /// known), so the runner then asks `list_gpus`.
+    /// Whether the job's GPU is sampled (`gpu_present`), when known.
     gpu_present: Option<bool>,
     /// Started by the idle rule although real free memory was short, e.g.
     /// "only 3.1 GB RAM is free".
@@ -250,11 +248,11 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         let game = if defer_for_games { probe.detect_game(&rigsem_pids(ledger)?)? } else { None };
         match ledger.try_admit(id, &snap, game.as_deref(), cfg, now_ms(), &platform::is_alive)? {
             AdmitOutcome::Admitted => {
-                let gpu_present = snap.gpu.is_some().then_some(true);
+                let gpu_present = Some(gpu_present(&snap, LISTED_GPU_COUNTS, listed_gpu));
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: None });
             }
             AdmitOutcome::AdmittedIdle { short } => {
-                let gpu_present = snap.gpu.is_some().then_some(true);
+                let gpu_present = Some(gpu_present(&snap, LISTED_GPU_COUNTS, listed_gpu));
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: Some(short) });
             }
             AdmitOutcome::Waiting(info) => {
@@ -278,6 +276,21 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         }
         std::thread::sleep(poll);
     }
+}
+
+/// Linux leaves a sleeping NVIDIA dGPU out of the snapshot until it wakes (its memory size is
+/// unknown until then), and a job that starts GPU work wakes it. Windows and macOS put every GPU
+/// they list in the snapshot.
+const LISTED_GPU_COUNTS: bool = cfg!(target_os = "linux");
+
+fn listed_gpu() -> bool {
+    platform::list_gpus().is_ok_and(|g| !g.is_empty())
+}
+
+/// Whether the job's GPU is sampled: the snapshot shows a GPU, or, with `listed_counts` (Linux),
+/// `listed()` finds one that the snapshot left out.
+fn gpu_present(snap: &SystemSnapshot, listed_counts: bool, listed: impl FnOnce() -> bool) -> bool {
+    snap.gpu.is_some() || (listed_counts && listed())
 }
 
 /// PIDs of running rigsem jobs and their wrappers (never counted as games).
@@ -577,6 +590,56 @@ mod tests {
         let rec = run_record(&p, &never, &Warner::default(), &Config::default(), 61_000, 0, 0);
         assert!(!rec.gpu_measured && !rec.gpu_heavy);
         assert_eq!(rec.avg_gpu_util, 0.0);
+    }
+
+    #[test]
+    fn a_gpu_awake_without_a_value_then_asleep_stays_unmeasured() {
+        // What the Linux tracker gives when the GPU wakes but NVML has no value, then sleeps again.
+        let awake_nan = sample(0, 100, 0, 0, f32::NAN);
+        let asleep = JobSample { gpu_asleep: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let p = plan(Resources { ram_mb: 1024, cpu_threads: 1, gpu: GpuClass::Heavy, ..Resources::default() });
+        let mut m = Meter::default();
+        m.add(&asleep, 2000, true);
+        m.add(&awake_nan, 4000, true);
+        m.add(&awake_nan, 30_000, true);
+        m.add(&asleep, 32_000, true);
+        m.add(&asleep, 61_000, true);
+        let rec = run_record(&p, &m, &Warner::default(), &Config::default(), 61_000, 0, 0);
+        assert!(!rec.gpu_measured, "the heavy class is kept, not learned as 0 %");
+        // After a measurement: the unknown stretch is dropped, not averaged in as 0 %.
+        let mut m = Meter::default();
+        m.add(&sample(0, 100, 900, 0, 90.0), 2000, true);
+        m.add(&awake_nan, 20_000, true);
+        m.add(&asleep, 22_000, true);
+        m.add(&sample(0, 100, 900, 0, 90.0), 24_000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (4000, 90.0));
+    }
+
+    #[test]
+    fn a_gpu_left_out_of_the_snapshot_is_sampled_on_linux_only() {
+        let snap = |gpu: bool| SystemSnapshot {
+            ram_total_mb: 16_000,
+            ram_available_mb: 8000,
+            logical_cpus: 8,
+            gpu: gpu.then(|| crate::types::GpuSnapshot {
+                info: crate::types::GpuInfo {
+                    name: "g".into(),
+                    adapter_id: "a".into(),
+                    dedicated_total_mb: 8188,
+                    integrated: false,
+                },
+                dedicated_used_mb: 0,
+            }),
+        };
+        let unasked = || -> bool { panic!("list_gpus is not needed") };
+        assert!(gpu_present(&snap(true), true, unasked));
+        assert!(gpu_present(&snap(true), false, unasked));
+        // Linux: a sleeping NVIDIA dGPU is listed but not in the snapshot.
+        assert!(gpu_present(&snap(false), true, || true));
+        assert!(!gpu_present(&snap(false), true, || false));
+        // Windows and macOS: the snapshot decides, as before.
+        assert!(!gpu_present(&snap(false), false, unasked));
+        assert_eq!(LISTED_GPU_COUNTS, cfg!(target_os = "linux"));
     }
 
     #[test]
