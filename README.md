@@ -262,6 +262,10 @@ you disagree.
 **What if rigsem breaks?** It fails open. If the queue cannot be used, the job runs anyway with a
 warning. If the Claude Code hook errors, the command runs unchanged.
 
+**Can a job call `rigsem run` itself?** Yes. A `rigsem run` inside a running job (a test script, a
+build script) runs its command inline under the parent's reservation and prints one line, instead of
+queueing behind its own parent. It is recorded as part of the parent's run, not as a run of its own.
+
 **What about jobs started outside rigsem?** They are not queued, but rigsem sees their memory use
 in its measurements of free RAM and VRAM, and can hold heavy GPU jobs while a game runs. If only
 such memory keeps the oldest job waiting while no rigsem job runs, it starts after

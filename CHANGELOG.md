@@ -7,6 +7,18 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- Nested `rigsem run`: a run inside a running job (a test script or build script that calls
+  `rigsem run`, or a hook-wrapped command that wraps its own heavy steps) now runs inline under
+  the parent's reservation instead of asking for a second one. On a full machine the inner job
+  used to queue behind capacity held by its own parent, which waits for it: a deadlock. The job
+  gets `RIGSEM_JOB` (owner process, ticket, kind); an inner run trusts it only if the owner is
+  alive, is a real ancestor of the inner process and still holds that running ticket, so a forged
+  or stale variable is ignored. The inner run prints `rigsem: inside job <kind>, running inline
+  under its reservation`, passes the exit code through and records no history row. The
+  PreToolUse hook no longer wraps a command when it already runs inside a rigsem job.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

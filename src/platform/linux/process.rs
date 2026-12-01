@@ -125,6 +125,11 @@ pub fn is_alive(p: &ProcId) -> bool {
     }
 }
 
+/// Is `a` alive and a real ancestor of this process? Follows the PPid chain in /proc.
+pub fn is_ancestor(a: &ProcId) -> bool {
+    super::super::walk_up(std::process::id(), a.pid, |pid| entry(pid).map(|e| e.ppid)) && is_alive(a)
+}
+
 /// Find an executable like a shell would: a name with a slash is used as given, otherwise each
 /// PATH entry in order; only regular files with an execute bit count.
 pub fn resolve_program(name: &str) -> Option<PathBuf> {

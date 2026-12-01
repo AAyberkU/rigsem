@@ -83,6 +83,21 @@ pub struct Check {
     pub detail: String,
 }
 
+/// Does the parent chain of `start` reach `target`? `parent_of` gives the parent PID of a PID
+/// (None when unknown). Stops at PID 0/1-less roots, loops and after `MAX_DEPTH` steps.
+pub(crate) fn walk_up(start: u32, target: u32, parent_of: impl Fn(u32) -> Option<u32>) -> bool {
+    const MAX_DEPTH: usize = 64;
+    let mut cur = start;
+    for _ in 0..MAX_DEPTH {
+        match parent_of(cur) {
+            Some(p) if p == target => return true,
+            Some(p) if p != 0 && p != cur => cur = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
 // Each platform module must provide exactly these items (checked by the compiler through use):
 //
 // pub struct Probe;                         // holds open counters between calls; cheap to reuse
@@ -106,6 +121,9 @@ pub struct Check {
 // }
 // pub fn current_process() -> ProcId;
 // pub fn is_alive(p: &ProcId) -> bool;
+// /// Is `a` alive (same start time) and a real ancestor of this process (parent chain)?
+// /// false when it cannot be verified.
+// pub fn is_ancestor(a: &ProcId) -> bool;
 // /// Find an executable like a shell would: absolute/relative paths as given, otherwise each
 // /// PATH entry in order, trying PATHEXT extensions when the name has none.
 // pub fn resolve_program(name: &str) -> Option<PathBuf>;
@@ -128,10 +146,34 @@ fn _signature_check() {
         let _: JobSample = job.sample(true)?;
         let _: ProcId = current_process();
         let _: bool = is_alive(&current_process());
+        let _: bool = is_ancestor(&current_process());
         let _: Option<PathBuf> = resolve_program("x");
         ignore_ctrl_c();
         let _: Vec<GpuInfo> = list_gpus()?;
         let _: Vec<Check> = doctor();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::walk_up;
+
+    #[test]
+    fn walk_up_finds_ancestors_only() {
+        let parent = |p: u32| match p {
+            30 => Some(20),
+            20 => Some(10),
+            10 => Some(1),
+            1 => Some(0),
+            _ => None,
+        };
+        assert!(walk_up(30, 20, parent));
+        assert!(walk_up(30, 10, parent));
+        assert!(!walk_up(30, 99, parent));
+        assert!(!walk_up(10, 30, parent));
+        // A loop and an unknown PID end the walk.
+        assert!(!walk_up(5, 99, |_| Some(5)));
+        assert!(!walk_up(77, 1, parent));
     }
 }

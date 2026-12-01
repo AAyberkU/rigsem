@@ -513,6 +513,8 @@ almost zero. The rest of this section talks about the remaining runs.
 
 1. Load config and paths; open the ledger; resolve the program (exit 127 with a clear message if
    not found); derive kind; plan.
+   Before planning, check for a parent job (see "Nested runs"); inside one, run the program
+   inline and skip steps 2 to 7.
 2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
@@ -521,7 +523,7 @@ almost zero. The rest of this section talks about the remaining runs.
    job anyway with a warning (fail open: rigsem must not make work impossible).
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
-   `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
+   Export `RIGSEM_JOB` (see "Nested runs"). `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
    --allow-breakaway || cfg.windows.allow_breakaway, .. }`.
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
@@ -547,6 +549,32 @@ almost zero. The rest of this section talks about the remaining runs.
 
 The ledger is opened per operation or kept open; either is fine, but never hold a write
 transaction while sleeping.
+
+## Nested runs
+
+A `rigsem run` started by a program that already runs inside a job (a test script that calls
+`rigsem run`, a build script, a hook-wrapped `pytest` that wraps its own heavy steps) must not
+ask for a second reservation. On a full machine the inner job would queue behind capacity held by
+its own parent, which waits for it: a deadlock; on a free machine it would at least be charged
+twice.
+
+- After admission the outer run sets `RIGSEM_JOB=<pid>:<start time>:<ticket id>:<kind>` (its own
+  process, its running ticket and kind) for everything the job starts. Nothing is set when the run
+  has no ticket (fail open).
+- An inner `rigsem run` honours the variable only when all of this holds: it parses; the owner
+  process is alive with the recorded start time; the owner is a real ancestor of the inner
+  process (parent PID chain: Toolhelp snapshot on Windows, `/proc` on Linux, libproc on macOS,
+  at most 64 steps); and the ledger has that ticket, running, with that owner. A forged, copied,
+  stale or unverifiable variable (broken chain, no ledger, unsupported system) is ignored and
+  the run behaves as without it.
+- A trusted inner run prints `rigsem: inside job <kind>, running inline under its reservation`,
+  starts the program as a plain child with inherited stdio and environment and exits with its
+  exit code (128 + signal on Unix). It takes no ticket, takes no lock, changes no priorities (the
+  job's are inherited) and records no history row: the outer run's measurement already includes
+  this work, and a second row would count it twice and teach the inner kind a plan that is not
+  its own. `--kind`, `--ram` and the other flags are ignored. Program not found is still exit 127.
+- The hook (`rigsem hook pretooluse`) stays silent when the tool call itself runs inside a job
+  (same verification), so it does not wrap a command that the parent job already covers.
 
 ## Commands
 
@@ -588,6 +616,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 - Ignore anything but `tool_name` `Bash` (if `hook.wrap_bash`) and `PowerShell` (if
   `hook.wrap_powershell`).
 - Do nothing on systems other than Windows, macOS and Linux (no working `rigsem run` there).
+- Do nothing when the hook itself runs inside a rigsem job (see "Nested runs").
 - Do nothing if a simple command of the line runs `rigsem` itself (program file stem `rigsem`,
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not

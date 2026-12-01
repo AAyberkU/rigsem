@@ -98,6 +98,11 @@ pub fn is_alive(p: &ProcId) -> bool {
     p.pid == std::process::id()
 }
 
+/// Ancestry cannot be verified here: nested runs keep the normal behaviour.
+pub fn is_ancestor(_p: &ProcId) -> bool {
+    false
+}
+
 pub fn resolve_program(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
     if p.components().count() > 1 {

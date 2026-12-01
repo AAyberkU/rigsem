@@ -25,7 +25,7 @@ pub use doctor::doctor;
 pub use gpu::list_gpus;
 pub use job::Job;
 pub use probe::Probe;
-pub use process::{current_process, ignore_ctrl_c, is_alive, resolve_program};
+pub use process::{current_process, ignore_ctrl_c, is_alive, is_ancestor, resolve_program};
 
 /// Bytes in one MiB, the memory unit rigsem uses internally.
 const MIB: u64 = 1024 * 1024;

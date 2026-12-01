@@ -200,6 +200,14 @@ pub fn is_alive(p: &ProcId) -> bool {
     creation_time(raw(&h)).map_or(true, |t| t == p.start_time)
 }
 
+/// Is `a` alive (same creation time) and a real ancestor of this process? Follows the parent
+/// PIDs of one Toolhelp snapshot. A chain broken by an exited process is not verifiable: false.
+pub fn is_ancestor(a: &ProcId) -> bool {
+    let Ok(entries) = process_entries() else { return false };
+    let parents: std::collections::HashMap<u32, u32> = entries.iter().map(|e| (e.pid, e.parent)).collect();
+    super::super::walk_up(std::process::id(), a.pid, |pid| parents.get(&pid).copied()) && is_alive(a)
+}
+
 /// Survive Ctrl+C and Ctrl+Break in rigsem itself while the job decides for itself: the child
 /// shares the console, so it gets the same event; rigsem keeps waiting for it, records the run
 /// and exits with its exit code.

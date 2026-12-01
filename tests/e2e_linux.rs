@@ -288,3 +288,78 @@ fn hook_wraps_heavy_commands_with_a_posix_shell_command() {
     let light = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "ls -la" } });
     assert!(home.hook("pretooluse", &light).is_empty());
 }
+
+/// A run inside a job on a full machine: the inner run must not queue behind its own parent.
+#[test]
+fn nested_run_runs_inline_on_a_full_machine() {
+    // 2 GiB usable RAM: the outer job holds 1.5 GiB, so a second reservation could never start.
+    let home = Home::new(
+        "nested",
+        "[ram]
+margin_percent = 0.0
+total_override_mb = 2048
+",
+    );
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child = home
+        .cmd(&[
+            "run",
+            "--kind",
+            "e2e:outer",
+            "--ram",
+            "1536M",
+            "--",
+            rigsem,
+            "run",
+            "--kind",
+            "e2e:inner",
+            "--ram",
+            "1536M",
+            "--",
+            "sh",
+            "-c",
+            "exit 7",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > WAIT_LIMIT {
+            let _ = child.kill();
+            panic!("nested run did not finish: the inner job queued behind its parent");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert!(err.contains("rigsem: inside job e2e:outer, running inline under its reservation"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+    assert!(err.contains("rigsem: done e2e:outer in "), "{err}");
+
+    let all = home.json(&["history", "--json"]);
+    let kinds = all["kinds"].as_array().unwrap();
+    assert!(kinds.iter().any(|k| k["kind"] == "e2e:outer" && k["runs"] == 1), "{all}");
+    assert!(!kinds.iter().any(|k| k["kind"] == "e2e:inner"), "{all}");
+}
+
+/// A copied or made-up variable is not a parent job: the run reserves like any other.
+#[test]
+fn forged_job_variable_is_ignored() {
+    let home = Home::new("forged", "");
+    let out = home
+        .cmd(&["run", "--kind", "e2e:forged", "--", "true"])
+        .env("RIGSEM_JOB", format!("{}:1:1:e2e:fake", std::process::id()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("running inline"), "{err}");
+    assert!(err.contains("rigsem: done e2e:forged in "), "{err}");
+    let all = home.json(&["history", "--json"]);
+    assert!(all["kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "e2e:forged"), "{all}");
+}
