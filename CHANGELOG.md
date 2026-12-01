@@ -18,6 +18,8 @@ may change between minor versions; every such change is listed here.
   the `_v2` lists, which fill the same struct. When a job's GPU memory still cannot be read, the
   run is recorded with `vram_measured: false` and planning keeps at least the VRAM it was planned
   with.
+- Linux: total RAM included the huge page pool reserved for hugetlbfs (`vm.nr_hugepages`), which
+  jobs cannot use. It is now taken out (`Hugetlb` in `/proc/meminfo`), before the cgroup limit.
 
 ## [0.3.1] - 2026-11-30
 

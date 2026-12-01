@@ -255,13 +255,16 @@ AMD Radeon 780M APU).
   character, and such a process must not drop out of sampling.
 - **Snapshot.**
   - RAM: `MemTotal` and `MemAvailable` from `/proc/meminfo` (the kernel's own estimate of what a
-    new program can take without swapping). When rigsem runs inside a cgroup v2 with a limit (a
-    container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`), total and available are
-    lowered to the tightest limit on its cgroup path, the root of the cgroup mount included
+    new program can take without swapping). The huge page pool for hugetlbfs is taken out of
+    `MemTotal` (`Hugetlb`, or `HugePages_Total × Hugepagesize` before Linux 4.16): ordinary
+    allocations cannot use it, and `MemAvailable` already leaves it out. When rigsem runs inside
+    a cgroup v2 with a limit (a container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`),
+    total and available are lowered to the tightest limit on its cgroup path, the root of the cgroup mount included
     (inside a container with its own cgroup namespace the path is `/` and the container's limit
     is in that root; a host's real root has no limit file), available being the limit minus
     `memory.current` minus inactive file cache. Jobs start in that cgroup, so that is their room.
-    `ram.total_override_mb` works as on Windows.
+    The limit applies after the pool is taken out (the memory controller does not charge hugetlb
+    pages by default). `ram.total_override_mb` works as on Windows: it replaces the total as given.
   - CPUs: `available_parallelism` (rigsem's affinity mask and cgroup CPU quota).
   - GPU: NVIDIA GPUs through NVML, AMD and Intel through DRM sysfs (`/sys/class/drm/card*`).
     `adapter_id` is `pci-<slot>`. The default is a discrete adapter before an integrated one,
