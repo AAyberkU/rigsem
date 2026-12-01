@@ -101,6 +101,7 @@ fn record(kind: &str, finished_at_ms: i64) -> RunRecord {
         gpu_heavy: true,
         gpu_measured: true,
         overuse: false,
+        timed_out: false,
     }
 }
 

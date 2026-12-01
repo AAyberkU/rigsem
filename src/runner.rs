@@ -19,6 +19,8 @@ const CPU_BURST_FACTOR: f64 = 1.5;
 const WARN_SLACK_MB: u64 = 64;
 /// Ticket command lines are cut to this many characters.
 const MAX_COMMAND_CHARS: usize = 200;
+/// How long to wait for the root to be reaped after its tree was killed.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Lower bound for configured intervals, so a zero in the config cannot spin a core.
 const MIN_INTERVAL_MS: u64 = 50;
 
@@ -33,12 +35,24 @@ pub struct RunArgs {
     /// Windows: let the job's programs start children outside its job object (also on with
     /// `windows.allow_breakaway`).
     pub allow_breakaway: bool,
+    /// Stop the job after this many seconds of running (not of queueing); `None` = use
+    /// `defaults.max_run_s`, `Some(0)` = no limit even when the config sets one.
+    pub max_time_s: Option<u64>,
     pub program: OsString,
     pub args: Vec<OsString>,
 }
 
+/// Exit code of a job rigsem stopped at its maximum run time (the same as coreutils `timeout`).
+pub const EXIT_TIMED_OUT: i32 = 124;
+
+/// How long the job may run: the flag, else the config default; 0 = no limit.
+fn run_limit_s(a: &RunArgs, cfg: &Config) -> Option<u64> {
+    Some(a.max_time_s.unwrap_or(cfg.defaults.max_run_s)).filter(|s| *s > 0)
+}
+
 /// Run a job to completion and return the exit code rigsem itself should exit with
-/// (the job's exit code; 1 when the job could not start).
+/// (the job's exit code; 1 when the job could not start; 124 when it was stopped at its
+/// maximum run time).
 pub fn run(a: RunArgs) -> Result<i32> {
     let paths = Paths::resolve()?;
     let cfg = load_config(&paths);
@@ -107,7 +121,9 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let root = job.root();
     lease.update(&[root], &LiveUsage::default());
 
-    let (code, meter, warner) = match monitor(&mut job, &mut lease, &plan, &cfg, gpu_present, started) {
+    let limit_s = run_limit_s(&a, &cfg);
+    let limit = limit_s.map(Duration::from_secs);
+    let (code, meter, warner, timed_out) = match monitor(&mut job, &mut lease, &plan, &cfg, gpu_present, started, limit) {
         Ok(done) => done,
         Err(e) => {
             lease.release();
@@ -119,13 +135,21 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let managed = lease.ticket.is_some();
     lease.release();
 
-    let record = run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code);
+    // The message is a fact the caller needs, so `--quiet` does not hide it.
+    if timed_out {
+        let message = format!("{kind} hit the max run time {}, stopped", format::limit(limit_s.unwrap_or_default()));
+        eprintln!("rigsem: {message}");
+        lease.event(&kind, &message);
+    }
+    let code = if timed_out { EXIT_TIMED_OUT } else { code };
+    let mut record = run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code);
+    record.timed_out = timed_out;
     lease.record(&record);
     if !a.quiet && cfg.output.summary {
         eprintln!("{}", summary(&record, &plan, managed));
     }
     // A warning, so `--quiet` does not hide it.
-    if let Some(message) = unmeasured_warning(&record) {
+    if let Some(message) = unmeasured_warning(&record).filter(|_| !timed_out) {
         eprintln!("rigsem: warning: {message}");
         lease.event(&kind, &message);
     }
@@ -296,7 +320,8 @@ fn monitor(
     cfg: &Config,
     gpu_present: bool,
     started: Instant,
-) -> Result<(i32, Meter, Warner)> {
+    limit: Option<Duration>,
+) -> Result<(i32, Meter, Warner, bool)> {
     let interval = Duration::from_millis(cfg.sampling.interval_ms.max(MIN_INTERVAL_MS));
     let gpu_every = cfg.sampling.gpu_interval_ms;
     let root = job.root();
@@ -304,9 +329,16 @@ fn monitor(
     let mut warner = Warner::default();
     let mut last_gpu: Option<u64> = None;
     let mut last_update = 0;
+    let mut timed_out = false;
     let code = loop {
-        if let Some(code) = job.wait_timeout(interval)? {
+        // Wake exactly when the limit is reached, not at the next sampling tick.
+        let wait = limit.map_or(interval, |l| interval.min(l.saturating_sub(started.elapsed())));
+        if let Some(code) = job.wait_timeout(wait)? {
             break code;
+        }
+        if limit.is_some_and(|l| started.elapsed() >= l) {
+            timed_out = true;
+            break stop_tree(job, &plan.kind);
         }
         let t = millis(started.elapsed());
         let with_gpu = gpu_present && last_gpu.is_none_or(|g| t.saturating_sub(g) >= gpu_every);
@@ -326,7 +358,17 @@ fn monitor(
         meter.add(&sample, millis(started.elapsed()), false);
         warn(&mut warner, &meter, plan, cfg, lease);
     }
-    Ok((code, meter, warner))
+    Ok((code, meter, warner, timed_out))
+}
+
+/// Kill the whole process tree of a job that reached its maximum run time. Returns the exit
+/// code the root left with (the caller reports 124 either way).
+fn stop_tree(job: &mut Job, kind: &str) -> i32 {
+    if let Err(e) = job.kill_tree() {
+        eprintln!("rigsem: warning: cannot stop {kind} completely: {e:#}; parts of it may still be running");
+    }
+    // Reaps the root; a few seconds are plenty after a kill.
+    job.wait_timeout(STOP_GRACE).ok().flatten().unwrap_or(EXIT_TIMED_OUT)
 }
 
 fn warn(warner: &mut Warner, meter: &Meter, plan: &Plan, cfg: &Config, lease: &mut Lease) {
@@ -484,6 +526,7 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
         // Only finite GPU samples add to gpu_ms (see Meter::add).
         gpu_measured: m.gpu_ms > 0,
         overuse: w.overuse(),
+        timed_out: false,
     }
 }
 
@@ -492,7 +535,8 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
 fn summary(r: &RunRecord, plan: &Plan, managed: bool) -> String {
     let code = r.exit_code.map_or_else(|| "?".to_string(), |c| c.to_string());
     let mut s = format!(
-        "rigsem: done {} in {} (exit {code}): RAM {} GB, CPU {:.1} cores",
+        "rigsem: {} {} in {} (exit {code}): RAM {} GB, CPU {:.1} cores",
+        if r.timed_out { "stopped" } else { "done" },
         r.kind,
         dur(r.wall_ms),
         gb(r.peak_ram_mb),
@@ -531,6 +575,27 @@ mod tests {
 
     fn plan(r: Resources) -> Plan {
         Plan { kind: "k".into(), resources: r, source: PlanSource::History, runs_used: 3 }
+    }
+
+    #[test]
+    fn run_limit_prefers_the_flag_and_zero_means_none() {
+        let mut cfg = Config::default();
+        let with = |max_time_s| RunArgs { max_time_s, ..RunArgs::default() };
+        assert_eq!(run_limit_s(&with(None), &cfg), None);
+        assert_eq!(run_limit_s(&with(Some(1800)), &cfg), Some(1800));
+        cfg.defaults.max_run_s = 600;
+        assert_eq!(run_limit_s(&with(None), &cfg), Some(600));
+        assert_eq!(run_limit_s(&with(Some(1800)), &cfg), Some(1800));
+        // `--max-time 0` switches a configured limit off for this job.
+        assert_eq!(run_limit_s(&with(Some(0)), &cfg), None);
+    }
+
+    #[test]
+    fn timed_out_summary_says_stopped() {
+        let p = plan(Resources::default());
+        let mut rec = run_record(&p, &Meter::default(), &Warner::default(), &Config::default(), 2_000, 0, EXIT_TIMED_OUT);
+        rec.timed_out = true;
+        assert!(summary(&rec, &p, true).starts_with("rigsem: stopped k in 2.0s (exit 124)"), "{}", summary(&rec, &p, true));
     }
 
     #[test]

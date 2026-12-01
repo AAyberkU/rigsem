@@ -2,7 +2,9 @@
 //!
 //! The job object only carries a Below Normal priority-class limit and, optionally, an
 //! affinity limit. It never sets kill-on-close, silent breakaway, memory, CPU-rate or
-//! process-count limits: closing rigsem (or this handle) leaves the job running.
+//! process-count limits: closing rigsem (or this handle) leaves the job running. The one thing
+//! that ends a job is `kill_tree` (`TerminateJobObject`) at its maximum run time
+//! (`rigsem run --max-time`).
 //!
 //! Breakaway is not allowed by default, so every descendant stays in the job and job
 //! accounting covers the whole tree. When a job allows it, Git Bash (MSYS) starts every program
@@ -39,12 +41,12 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, GetCurrentProcess, GetExitCodeProcess, GetProcessAffinityMask,
-    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
-    SetPriorityClass, TerminateProcess,
+    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_VM_READ, SetPriorityClass, TerminateProcess,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR};
 
@@ -176,6 +178,41 @@ impl Job {
         // Exit codes are DWORDs; NTSTATUS-style codes (0xC000...) become negative like in std.
         self.exit_code = Some(code as i32);
         Ok(self.exit_code)
+    }
+
+    /// Kill the whole tree: `TerminateJobObject` ends every process in the job object, and the
+    /// descendants that left it (adopted ones, found by a fresh scan first) are terminated one
+    /// by one. Used only at a job's maximum run time.
+    pub fn kill_tree(&mut self) -> Result<()> {
+        // Find descendants outside the job before the job dies and their parents vanish.
+        let pids = self.member_pids().unwrap_or_default();
+        self.sync_members(&pids);
+        self.last_escape_scan = None;
+        self.track_escaped();
+        let mut failed = None;
+        match &self.job {
+            Some(job) => {
+                // SAFETY: valid job handle owned by `self`.
+                if let Err(e) = unsafe { TerminateJobObject(raw(job), 1) } {
+                    failed = Some(anyhow::Error::new(e).context("TerminateJobObject"));
+                }
+            }
+            None => {
+                // SAFETY: valid process handle with PROCESS_TERMINATE access (std opens children with all access).
+                let _ = unsafe { TerminateProcess(self.root_handle(), 1) };
+            }
+        }
+        for m in self.adopted.values() {
+            // The tracked handle has no terminate right; open the same process again, and only
+            // when it is still the one we adopted (PIDs are reused).
+            if let Ok(h) = open_process(m.id.pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+                && creation_time(raw(&h)).is_ok_and(|t| t == m.id.start_time)
+            {
+                // SAFETY: valid handle with PROCESS_TERMINATE access.
+                let _ = unsafe { TerminateProcess(raw(&h), 1) };
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).

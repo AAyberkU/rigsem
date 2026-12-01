@@ -7,10 +7,11 @@
 //! - Disk: the utility I/O policy (`setiopolicy_np`), which only yields to other work under load.
 //!
 //! The child stays in rigsem's process group, so a Ctrl+C at the terminal reaches it directly.
-//! Nothing here kills, suspends or caps the job.
+//! Nothing here kills, suspends or caps the job, except `kill_tree` at its maximum run time
+//! (`rigsem run --max-time`).
 
 use super::gpu;
-use super::process::{child_should_reset_sigint, entries, entry, usage};
+use super::process::{ProcessEntry, child_should_reset_sigint, entries, entry, usage};
 use crate::platform::LaunchOptions;
 use crate::types::{JobSample, ProcId};
 use anyhow::{Context, Result};
@@ -32,6 +33,10 @@ const IOPOL_UTILITY: libc::c_int = 4;
 unsafe extern "C" {
     fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
 }
+
+/// Rounds of SIGKILL in `kill_tree`, and the pause between them.
+const KILL_ROUNDS: usize = 8;
+const KILL_POLL: Duration = Duration::from_millis(25);
 
 /// How often `wait_timeout` checks whether the child has exited.
 const POLL: Duration = Duration::from_millis(20);
@@ -114,6 +119,51 @@ impl Job {
             }
             std::thread::sleep(POLL.min(deadline - now));
         }
+    }
+
+    /// Kill the whole tree with SIGKILL: the root, the descendants found now and every earlier
+    /// member that is still alive (also after it was reparented). Used only at a job's maximum
+    /// run time. Repeats a few times because a member may fork between the scan and the signal.
+    pub fn kill_tree(&mut self) -> Result<()> {
+        for _ in 0..KILL_ROUNDS {
+            let all = entries();
+            let victims = self.live_tree(&all);
+            if victims.is_empty() {
+                return Ok(());
+            }
+            for id in &victims {
+                // SAFETY: plain syscall; the start time was checked just above, so the PID is
+                // the process we tracked (a reused PID has another start time).
+                unsafe { libc::kill(id.pid as libc::pid_t, libc::SIGKILL) };
+            }
+            std::thread::sleep(KILL_POLL);
+        }
+        let left = self.live_tree(&entries());
+        anyhow::ensure!(left.is_empty(), "{} process(es) survived SIGKILL", left.len());
+        Ok(())
+    }
+
+    /// The root and every live descendant or earlier member, without zombies (nothing to kill).
+    fn live_tree(&self, all: &[ProcessEntry]) -> HashSet<ProcId> {
+        let by_pid: HashMap<u32, &ProcessEntry> = all.iter().map(|e| (e.pid, e)).collect();
+        let mut members: HashSet<ProcId> = HashSet::new();
+        if self.exit_code.is_none()
+            && by_pid.get(&self.root.pid).is_some_and(|e| self.root.start_time == 0 || e.id() == self.root)
+        {
+            members.insert(by_pid[&self.root.pid].id());
+        }
+        members.extend(self.tracked.keys().filter(|id| by_pid.get(&id.pid).is_some_and(|e| e.id() == **id)).copied());
+        loop {
+            let pids: HashSet<u32> = members.iter().map(|m| m.pid).collect();
+            let new: Vec<ProcId> =
+                all.iter().filter(|e| pids.contains(&e.ppid) && !pids.contains(&e.pid)).map(|e| e.id()).collect();
+            if new.is_empty() {
+                break;
+            }
+            members.extend(new);
+        }
+        members.retain(|id| !by_pid[&id.pid].zombie);
+        members
     }
 
     /// Non-blocking `wait4`: the exit code, and the CPU time of the root and its waited-for children.

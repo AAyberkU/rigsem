@@ -7,6 +7,20 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- `rigsem run --max-time <duration>` (for example `30m`, `2h`, `1h30m`; a bare number means
+  seconds) and `[defaults] max_run_s` (seconds, `0` = no limit, the default) stop a job that runs
+  too long, so a hung job (a test waiting on a dead server, a browser that never exits) no longer
+  holds its reservation and blocks the queue. The clock starts when the job is admitted, not
+  when it was queued. At the limit the whole process tree is killed (Windows
+  `TerminateJobObject`; `SIGKILL` to the root and its descendants on Linux and macOS), rigsem
+  prints `rigsem: <kind> hit the max run time 30m, stopped` and exits 124 like coreutils
+  `timeout`. `--max-time 0` lifts a configured limit for one job. Without either, no job is ever
+  stopped.
+- The ledger marks such a run `timed_out` and the planner does not learn from it (as for an
+  unmeasured run); `rigsem history` shows `timed out` (`"timed_out": true` in JSON).
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

@@ -100,6 +100,9 @@ pub struct Check {
 //     pub fn root(&self) -> ProcId;
 //     /// Wait up to `timeout` for the root process to exit; Some(exit code) when it has.
 //     pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> anyhow::Result<Option<i32>>;
+//     /// Kill the whole tree: the root and every descendant, however deep. Used only when a job
+//     /// reaches its maximum run time (`--max-time`); the root is reaped by a later `wait_timeout`.
+//     pub fn kill_tree(&mut self) -> anyhow::Result<()>;
 //     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).
 //     /// Also applies memory/IO priority to members that joined since the last call.
 //     pub fn sample(&mut self, with_gpu: bool) -> anyhow::Result<JobSample>;
@@ -125,6 +128,7 @@ fn _signature_check() {
         let mut job = Job::spawn(std::path::Path::new("x"), &args, &LaunchOptions::default())?;
         let _: ProcId = job.root();
         let _: Option<i32> = job.wait_timeout(std::time::Duration::from_millis(1))?;
+        job.kill_tree()?;
         let _: JobSample = job.sample(true)?;
         let _: ProcId = current_process();
         let _: bool = is_alive(&current_process());

@@ -438,3 +438,86 @@ fn ctrl_c_reaches_the_job() {
     assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
     assert_eq!(results[1], results[0], "under rigsem");
 }
+
+/// How many processes run `ping -n <marker> 127...` (the marker is unique to one test).
+fn count_pings(marker: &str) -> usize {
+    // `[x]` in the LIKE pattern keeps this query's own command line from matching itself.
+    let (head, last) = marker.split_at(marker.len() - 1);
+    let query = format!(
+        "(Get-CimInstance Win32_Process -Filter \"CommandLine like '%ping -n {head}[{last}] 127%'\" | Measure-Object).Count"
+    );
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &query]).output().unwrap();
+    text(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("count query failed: {}", text(&out.stderr)))
+}
+
+#[test]
+fn max_run_time_stops_the_whole_tree_with_exit_124() {
+    let home = Home::new("maxtime", "");
+    let started = Instant::now();
+    // cmd starts ping as a child: stopping the job must end both.
+    let out = home.output(&[
+        "run",
+        "--kind",
+        "e2e:hang",
+        "--max-time",
+        "2s",
+        "--",
+        "cmd",
+        "/c",
+        "ping",
+        "-n",
+        "4321",
+        "127.0.0.1",
+    ]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "took {:?}", started.elapsed());
+    assert!(err.contains("rigsem: e2e:hang hit the max run time 2s, stopped"), "{err}");
+    assert!(err.contains("rigsem: stopped e2e:hang in "), "{err}");
+    assert_eq!(count_pings("4321"), 0, "a ping outlived the stop");
+
+    let one = home.json(&["history", "e2e:hang", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert_eq!(one["runs"][0]["exit_code"], 124, "{one}");
+    // The planner did not learn from the stopped run.
+    assert_ne!(one["plan"]["source"], "history", "{one}");
+    let line = text(&home.output(&["history", "e2e:hang"]).stdout);
+    assert!(line.contains("exit 124") && line.contains("timed out"), "{line}");
+}
+
+#[test]
+fn a_job_under_the_max_run_time_is_unaffected() {
+    let home = Home::new("maxtime-ok", "");
+    let out = home.output(&["run", "--kind", "e2e:quick", "--max-time", "30s", "--", "cmd", "/c", "echo fine& exit 3"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(text(&out.stdout).trim(), "fine");
+    assert!(!err.contains("max run time") && err.contains("rigsem: done e2e:quick"), "{err}");
+    let one = home.json(&["history", "e2e:quick", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], false, "{one}");
+}
+
+#[test]
+fn config_default_max_run_time_and_the_flag_override() {
+    let home = Home::new("maxtime-cfg", "[defaults]\nmax_run_s = 1\n");
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--", "ping", "-n", "31", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("hit the max run time 1s, stopped"), "{}", text(&out.stderr));
+    // `--max-time 0` lifts the configured limit for one job.
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--max-time", "0", "--", "ping", "-n", "3", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_max_run_time_starts_when_the_job_is_admitted() {
+    // 2 GiB usable RAM: one 1.5 GiB job fits, two do not.
+    let home = Home::new("maxtime-queue", "[ram]\nmargin_percent = 0.0\ntotal_override_mb = 2048\n");
+    let mut a = home.spawn_sleep(&["--kind", "e2e:a", "--ram", "1536M"], 4);
+    home.wait_status("e2e:a running", |s| kinds_in(s, "running").contains(&"e2e:a".to_string()));
+    // B waits about 4 s in the queue, longer than its 2 s limit, then runs for 1 s.
+    let b = home.spawn_sleep(&["--kind", "e2e:b", "--ram", "1536M", "--max-time", "2s"], 1);
+    let b = b.wait_with_output().unwrap();
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b.stderr));
+    assert!(!text(&b.stderr).contains("max run time"), "{}", text(&b.stderr));
+    assert!(a.wait().unwrap().success());
+}

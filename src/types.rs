@@ -155,4 +155,9 @@ pub struct RunRecord {
     pub gpu_measured: bool,
     /// The run used more than it reserved (beyond the warn tolerance) on any resource.
     pub overuse: bool,
+    /// rigsem stopped the job because it reached its maximum run time (`--max-time`,
+    /// `defaults.max_run_s`). Its usage says nothing about what the job needs, so the planner
+    /// does not learn from it. Records written before this field existed read as false.
+    #[serde(default)]
+    pub timed_out: bool,
 }
