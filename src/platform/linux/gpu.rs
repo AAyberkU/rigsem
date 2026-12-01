@@ -439,6 +439,12 @@ impl Tracker {
         Usage { vram_mb: mib(bytes), busy_percent: busy }
     }
 
+    /// Has a DRM baseline been taken (tests: a disabled game check must not take one).
+    #[cfg(test)]
+    pub(super) fn has_baseline(&self) -> bool {
+        self.prev.is_some()
+    }
+
     fn nvidia(&mut self, pids: &HashSet<u32>) -> Usage {
         let slot = self.adapter.slot.clone();
         if suspended(&slot) {
@@ -462,7 +468,7 @@ impl Tracker {
 
     /// Busy % per process for every process on the adapter (game detection). None when NVML
     /// cannot tell. A DRM adapter always answers: the first call has no earlier counters, so it
-    /// takes a baseline and measures over a short window ([`FIRST_WINDOW`]); a one-off command
+    /// takes a baseline and measures over a window ([`FIRST_WINDOW`]); a one-off command
     /// or a fresh `rigsem run` then sees a game that is already running.
     pub fn busy_by_pid(&mut self) -> Option<HashMap<u32, f32>> {
         if self.adapter.vendor == Vendor::Nvidia {
@@ -501,9 +507,9 @@ impl Tracker {
     }
 }
 
-/// How long the first DRM game check measures: the engine counters only tell a rate over a
-/// window, and a window this short costs a one-off command almost nothing.
-const FIRST_WINDOW: Duration = Duration::from_millis(200);
+/// How long the first DRM game check measures. The engine counters only tell a rate over a
+/// window, and a shorter one lets a brief spike (a browser decoding a video) pass for a game.
+const FIRST_WINDOW: Duration = Duration::from_millis(500);
 
 /// Every process's DRM clients on the device in PCI slot `slot`, each client once.
 fn scan_drm_clients(slot: &str) -> HashMap<u32, Vec<DrmClient>> {
@@ -541,7 +547,7 @@ fn drm_busy(clients: &[DrmClient], prev: &HashMap<u64, Vec<(String, u64)>>, wall
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const AMD: &str = "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-client-id:\t51\ndrm-pdev:\t0000:05:00.0\n\
@@ -581,27 +587,36 @@ mod tests {
         assert!(drm_busy(&[DrmClient { id: 3, ..DrmClient::default() }], &prev, 1000).is_nan());
     }
 
+    pub(crate) fn test_adapter(vendor: Vendor) -> Adapter {
+        Adapter {
+            slot: "0000:05:00.0".into(),
+            vendor,
+            info: GpuInfo { name: "x".into(), adapter_id: "x".into(), dedicated_total_mb: 0, integrated: true },
+        }
+    }
+
     #[test]
     fn first_drm_check_measures_a_window() {
-        let adapter = Adapter {
-            slot: "0000:05:00.0".into(),
-            vendor: Vendor::Amd,
-            info: GpuInfo { name: "x".into(), adapter_id: "x".into(), dedicated_total_mb: 0, integrated: true },
-        };
-        let mut t = Tracker::new(adapter);
+        let mut t = Tracker::new(test_adapter(Vendor::Amd));
         let client = |ns| DrmClient { id: 7, engines: vec![("gfx".into(), ns)], ..DrmClient::default() };
-        // A game whose gfx counter grows by one second between the two scans.
+        // Time passes between making the tracker and the first check: it must not count.
+        std::thread::sleep(Duration::from_millis(300));
+        // The game's gfx counter grows 50 ms between the two scans, which are 100 ms apart.
         let mut ns = 0;
         let scan = || {
-            ns += 1_000_000_000;
-            HashMap::from([(42, vec![client(ns)])])
+            let c = client(ns);
+            ns += 50_000_000;
+            HashMap::from([(42, vec![c])])
         };
-        let mut paused = Vec::new();
-        let busy = t.drm_busy_by_pid(scan, |d| paused.push(d));
-        assert_eq!(paused, vec![FIRST_WINDOW], "the first call waits for a measurement window");
-        assert!(busy[&42] > 90.0, "a game that is already running is seen at once: {busy:?}");
+        let mut paused = 0;
+        let busy = t.drm_busy_by_pid(scan, |_| {
+            paused += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        assert_eq!(paused, 1, "the first call waits for a measurement window");
+        assert!((35.0..=50.5).contains(&busy[&42]), "50 ms of 100 ms is about 50 %: {busy:?}");
         // Later calls reuse the previous counters and do not wait.
-        let busy = t.drm_busy_by_pid(|| HashMap::from([(42, vec![client(2_000_000_000)])]), |_| panic!("no wait"));
+        let busy = t.drm_busy_by_pid(|| HashMap::from([(42, vec![client(50_000_000)])]), |_| panic!("no wait"));
         assert_eq!(busy[&42], 0.0);
     }
 

@@ -78,7 +78,8 @@ impl Probe {
     /// named in `gpu.game_processes` is a game; so is any other process (not rigsem's own, not the
     /// desktop) whose GPU busy share since the previous check reaches
     /// `gpu.game_gpu_threshold_percent` (0 turns this off). Busy shares come from NVML (NVIDIA) or
-    /// DRM fdinfo (AMD, Intel); for DRM the first check only takes the baseline.
+    /// DRM fdinfo (AMD, Intel); for DRM the first check takes a baseline and measures over a short
+    /// window, so a game that is already running is found at once.
     pub fn detect_game(&mut self, exclude: &[u32]) -> Result<Option<String>> {
         let procs = if self.games.is_empty() && self.threshold_percent <= 0.0 { Vec::new() } else { entries() };
         let procs: Vec<_> = procs.into_iter().filter(|p| !p.zombie).collect();
@@ -293,5 +294,21 @@ mod tests {
         // comm keeps 15 bytes of "Cyberpunk2077.exe".
         assert!(name_matches("Cyberpunk2077.e", "Cyberpunk2077.exe"));
         assert!(!name_matches("Cyberpunk", "Cyberpunk2077.exe"));
+    }
+
+    #[test]
+    fn no_game_check_without_threshold() {
+        let mut probe = Probe {
+            ram_total_override_mb: None,
+            vram_total_override_mb: None,
+            gpu: None,
+            games: Vec::new(),
+            threshold_percent: 0.0,
+            game_tracker: Some(Tracker::new(super::gpu::tests::test_adapter(super::gpu::Vendor::Amd))),
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(probe.detect_game(&[]).unwrap(), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100), "a disabled check must not wait");
+        assert!(!probe.game_tracker.as_ref().unwrap().has_baseline(), "a disabled check must not scan");
     }
 }

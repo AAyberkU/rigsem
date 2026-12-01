@@ -7,6 +7,15 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux, Windows: `rigsem doctor` ignored `[vram] adapter` when marking the default GPU and
+  describing how its load is measured; it now follows the config like a real run, and warns
+  when the setting matches no GPU.
+- Linux (AMD, Intel): the first game check of a process (a fresh `rigsem run`, `status`, `plan`)
+  only took a baseline and saw no game, so a job could start next to a busy game. It now
+  measures over about half a second.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

@@ -300,7 +300,8 @@ AMD Radeon 780M APU).
   process that is not in `exclude`, not rigsem and not the desktop (Xorg, Xwayland, KWin, GNOME
   Shell and other compositors) whose GPU busy share since the previous check reaches the
   threshold: per-process utilisation from NVML, or DRM fdinfo engine time on AMD and Intel (the
-  first DRM check only takes the baseline).
+  first DRM check takes a baseline and measures over a 500 ms window, so a game that is already
+  running is found at once).
 - **Job::spawn.** `std::process::Command` (inherited stdio, cwd, env). Between `fork` and `exec`
   the child sets, when asked: nice +10 (`setpriority`; never below rigsem's own nice), I/O class
   best-effort level 7 (`ioprio_set`; the idle class could starve, and a rigsem already in the idle

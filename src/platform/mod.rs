@@ -83,6 +83,27 @@ pub struct Check {
     pub detail: String,
 }
 
+/// The `doctor` line for a `[vram] adapter` text that matches no GPU name (the default GPU is
+/// used then), as the platform selection does: trimmed, case-insensitive, substring.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn adapter_warning<'a>(
+    wanted: Option<&str>,
+    mut names: impl Iterator<Item = &'a str>,
+    default_name: Option<&str>,
+) -> Option<Check> {
+    let wanted = wanted.map(str::trim).filter(|w| !w.is_empty())?;
+    let lower = wanted.to_lowercase();
+    if names.any(|n| n.to_lowercase().contains(&lower)) {
+        return None;
+    }
+    let using = default_name.map_or("no GPU".to_string(), |n| format!("the default ({n})"));
+    Some(Check {
+        name: "vram adapter".into(),
+        ok: true,
+        detail: format!("warning: [vram] adapter = \"{wanted}\" matches no GPU; using {using}"),
+    })
+}
+
 // Each platform module must provide exactly these items (checked by the compiler through use):
 //
 // pub struct Probe;                         // holds open counters between calls; cheap to reuse

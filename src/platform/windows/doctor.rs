@@ -64,7 +64,13 @@ fn gpu_checks(checks: &mut Vec<Check>, wanted: Option<&str>) -> Option<String> {
         checks.push(check("gpu", Ok("no hardware GPU found; VRAM requests count as RAM".into())));
         return None;
     }
-    let selected = gpu::select(adapters.clone(), wanted).map(|g| g.adapter_id);
+    let chosen = gpu::select(adapters.clone(), wanted);
+    let selected = chosen.as_ref().map(|g| g.adapter_id.clone());
+    checks.extend(super::super::adapter_warning(
+        wanted,
+        adapters.iter().map(|a| a.name.as_str()),
+        chosen.as_ref().map(|g| g.name.as_str()),
+    ));
     for a in adapters {
         let kind = if a.integrated { "integrated" } else { "discrete" };
         let mark = if selected.as_deref() == Some(a.adapter_id.as_str()) { ", default" } else { "" };

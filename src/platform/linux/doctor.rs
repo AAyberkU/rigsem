@@ -13,9 +13,8 @@ use anyhow::{Context, Result};
 pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check()];
     let adapters = gpu::adapters();
-    // The same choice `Probe::new` makes from `[vram] adapter`.
-    let selected = gpu::select(adapters.clone(), cfg.vram.adapter.as_deref()).map(|a| a.slot);
-    checks.extend(gpu_checks(&adapters, selected.as_deref()));
+    let (gpu_lines, selected) = gpu_section(&adapters, cfg.vram.adapter.as_deref());
+    checks.extend(gpu_lines);
     if let Some(c) = nvml_check(&adapters) {
         checks.push(c);
     }
@@ -24,6 +23,17 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     checks.push(priority_check());
     checks.push(scope_check(&cfg.linux));
     checks
+}
+
+/// The GPU lines of `doctor` and the slot of the adapter rigsem manages: the choice `Probe::new`
+/// makes from `[vram] adapter`, with a warning when that setting matches nothing.
+fn gpu_section(adapters: &[gpu::Adapter], wanted: Option<&str>) -> (Vec<Check>, Option<String>) {
+    let chosen = gpu::select(adapters.to_vec(), wanted);
+    let selected = chosen.as_ref().map(|a| a.slot.clone());
+    let mut lines = gpu_checks(adapters, selected.as_deref());
+    let names = adapters.iter().map(|a| a.info.name.as_str());
+    lines.extend(crate::platform::adapter_warning(wanted, names, chosen.as_ref().map(|a| a.info.name.as_str())));
+    (lines, selected)
 }
 
 /// One check per adapter, the selected one marked `default`.
@@ -299,19 +309,22 @@ mod tests {
             adapter("0000:01:00.0", Vendor::Nvidia, "NVIDIA RTX", 8188, false),
             adapter("0000:05:00.0", Vendor::Amd, "AMD Radeon 780M", 512, true),
         ];
-        let marked = |wanted: Option<&str>| {
-            let slot = gpu::select(list.clone(), wanted).map(|a| a.slot);
-            let lines = gpu_checks(&list, slot.as_deref());
-            let default: Vec<_> =
-                lines.iter().filter(|c| c.detail.contains(", default")).map(|c| c.detail.clone()).collect();
-            (default, slot)
+        let defaults = |lines: &[Check]| -> Vec<String> {
+            lines.iter().filter(|c| c.detail.contains(", default")).map(|c| c.detail.clone()).collect()
         };
-        let (default, slot) = marked(None);
-        assert!(default.len() == 1 && default[0].starts_with("NVIDIA RTX"));
+        let (lines, slot) = gpu_section(&list, None);
+        assert!(defaults(&lines).len() == 1 && defaults(&lines)[0].starts_with("NVIDIA RTX"));
         assert_eq!(slot.as_deref(), Some("0000:01:00.0"));
-        let (default, slot) = marked(Some("radeon"));
-        assert!(default.len() == 1 && default[0].starts_with("AMD Radeon"), "{default:?}");
+        assert!(lines.iter().all(|c| c.name == "gpu"), "no warning without a setting: {lines:?}");
+        let (lines, slot) = gpu_section(&list, Some("radeon"));
+        assert!(defaults(&lines).len() == 1 && defaults(&lines)[0].starts_with("AMD Radeon"), "{lines:?}");
         assert_eq!(slot.as_deref(), Some("0000:05:00.0"));
+        assert!(lines.iter().all(|c| c.name == "gpu"));
+        // A setting that matches nothing falls back to the default and says so.
+        let (lines, slot) = gpu_section(&list, Some("yok"));
+        assert_eq!(slot.as_deref(), Some("0000:01:00.0"));
+        let warn = lines.iter().find(|c| c.name == "vram adapter").expect("a warning line");
+        assert!(warn.detail.contains("\"yok\" matches no GPU") && warn.detail.contains("NVIDIA RTX"), "{warn:?}");
     }
 
     #[test]
