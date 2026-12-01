@@ -658,6 +658,7 @@ mod tests {
             avg_gpu_util: 71.0,
             gpu_heavy: true,
             gpu_measured: true,
+            vram_measured: true,
             overuse: true,
         };
         assert_eq!(

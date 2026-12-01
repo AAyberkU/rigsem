@@ -391,7 +391,8 @@ fn now_us() -> u64 {
 /// GPU use of a set of processes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Usage {
-    pub vram_mb: u64,
+    /// None: the members' GPU memory cannot be read (not the same as 0).
+    pub vram_mb: Option<u64>,
     /// Busiest engine, summed over the processes, 0-100. NaN: not measurable.
     pub busy_percent: f32,
 }
@@ -436,18 +437,19 @@ impl Tracker {
         // Clients new to this call started after the previous one (or after the job began): count from 0.
         let busy = drm_busy(&clients, &prev, wall_ns);
         self.prev = Some(clients.iter().map(|c| (c.id, c.engines.clone())).collect());
-        Usage { vram_mb: mib(bytes), busy_percent: busy }
+        Usage { vram_mb: Some(mib(bytes)), busy_percent: busy }
     }
 
+    /// A sleeping GPU is used by nobody: 0, measured. Without NVML or its process lists the
+    /// members' memory is unknown (None), never 0, so the planner does not learn 0 VRAM from it.
     fn nvidia(&mut self, pids: &HashSet<u32>) -> Usage {
         let slot = self.adapter.slot.clone();
         if suspended(&slot) {
             self.nvml_since_us = now_us();
-            return Usage { vram_mb: 0, busy_percent: 0.0 };
+            return Usage { vram_mb: Some(0), busy_percent: 0.0 };
         }
-        let Some(s) = nvml::session() else { return Usage { vram_mb: 0, busy_percent: f32::NAN } };
-        let memory = s.process_memory(&slot).unwrap_or_default();
-        let bytes: u64 = pids.iter().filter_map(|p| memory.get(p)).sum();
+        let Some(s) = nvml::session() else { return Usage { vram_mb: None, busy_percent: f32::NAN } };
+        let vram_mb = s.process_memory(&slot).map(|memory| mib(pids.iter().filter_map(|p| memory.get(p)).sum()));
         let busy = match s.process_util(&slot, self.nvml_since_us) {
             Some((util, newest)) => {
                 self.nvml_since_us = newest;
@@ -457,7 +459,7 @@ impl Tracker {
             }
             None => f32::NAN,
         };
-        Usage { vram_mb: mib(bytes), busy_percent: busy }
+        Usage { vram_mb, busy_percent: busy }
     }
 
     /// Busy % per process for every process on the adapter (game detection). None on the first

@@ -364,6 +364,8 @@ struct Meter {
     gpu_weighted: f64,
     gpu_ms: u64,
     last_gpu_t: u64,
+    /// A GPU sample could not read the job's GPU memory (its VRAM 0 was not a measurement).
+    vram_unmeasured: bool,
 }
 
 impl Meter {
@@ -383,6 +385,7 @@ impl Meter {
             self.cur_vram_mb = s.vram_dedicated_mb;
             self.peak_vram_mb = self.peak_vram_mb.max(s.vram_dedicated_mb);
             self.peak_shared_mb = self.peak_shared_mb.max(s.vram_shared_mb);
+            self.vram_unmeasured |= s.vram_unmeasured;
             // NaN = the platform cannot measure this job's GPU load: leave the mean unmeasured.
             if s.gpu_util_percent.is_finite() {
                 let dt = t_ms.saturating_sub(self.last_gpu_t);
@@ -483,6 +486,7 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
         gpu_heavy: m.gpu_ms > 0 && avg_gpu_util >= cfg.gpu.heavy_threshold_percent,
         // Only finite GPU samples add to gpu_ms (see Meter::add).
         gpu_measured: m.gpu_ms > 0,
+        vram_measured: !m.vram_unmeasured,
         overuse: w.overuse(),
     }
 }
@@ -526,11 +530,27 @@ mod tests {
             vram_dedicated_mb: vram,
             vram_shared_mb: shared,
             gpu_util_percent: util,
+            vram_unmeasured: false,
         }
     }
 
     fn plan(r: Resources) -> Plan {
         Plan { kind: "k".into(), resources: r, source: PlanSource::History, runs_used: 3 }
+    }
+
+    #[test]
+    fn unmeasured_vram_is_recorded_as_unmeasured() {
+        let p = plan(Resources { ram_mb: 1024, vram_mb: 2048, cpu_threads: 1, gpu: GpuClass::Heavy });
+        let unread = JobSample { vram_unmeasured: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let mut m = Meter::default();
+        // A sample without GPU reading says nothing about VRAM either way.
+        m.add(&unread, 1000, false);
+        m.add(&sample(0, 100, 300, 0, 10.0), 2000, true);
+        assert!(run_record(&p, &m, &Warner::default(), &Config::default(), 2000, 0, 0).vram_measured);
+        m.add(&unread, 3000, true);
+        let rec = run_record(&p, &m, &Warner::default(), &Config::default(), 3000, 0, 0);
+        assert!(!rec.vram_measured);
+        assert_eq!(rec.peak_vram_mb, 300);
     }
 
     #[test]

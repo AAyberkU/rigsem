@@ -13,6 +13,11 @@ may change between minor versions; every such change is listed here.
   build chain such as make → sh → gcc → cc1): the child's last seen time was added on top of the
   ancestor's children time, which already held it. A 6-file `make -j1` measured 1.6 average and
   4.3 peak cores instead of 1.0, warned of CPU overuse and taught the planner too much CPU.
+- Linux: NVIDIA drivers without the `_v3` process lists (before R510, such as the 470 legacy
+  branch) measured every job's VRAM as 0, and the planner learned 0 VRAM. rigsem now falls back to
+  the `_v2` lists, which fill the same struct. When a job's GPU memory still cannot be read, the
+  run is recorded with `vram_measured: false` and planning keeps at least the VRAM it was planned
+  with.
 
 ## [0.3.1] - 2026-11-30
 
