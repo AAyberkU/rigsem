@@ -7,6 +7,15 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- Linux: GPU use of jobs on Intel's `xe` driver. xe reports per-client engine use in GPU cycles
+  (`drm-cycles-<e>` over the GPU timestamp `drm-total-cycles-<e>`, divided by
+  `drm-engine-capacity-<e>`) and memory per region (`vram0`, `vram1`, `stolen`, `gtt`); before,
+  an xe job's GPU % was unmeasured and its GPU memory 0. On an integrated xe GPU, `gtt` and
+  `stolen` count as GPU memory, the evicted `system` region does not. amdgpu and i915 read as
+  before. Written from the kernel's drm-usage-stats documentation; not tested on Intel hardware.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

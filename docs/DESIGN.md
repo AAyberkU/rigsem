@@ -284,6 +284,29 @@ AMD Radeon 780M APU).
       so VRAM requests are charged to RAM.
     - Intel integrated GPUs (i915, xe at `00:02.0`) are listed as integrated with no dedicated
       memory. Discrete Intel GPUs are not listed yet.
+    - DRM fdinfo per client (`/proc/<pid>/fdinfo/<fd>` of open `/dev/dri` files), after the
+      kernel's `Documentation/gpu/drm-usage-stats.rst`; keys rigsem does not use are ignored.
+      Memory per region: `drm-resident-<region>`, else the deprecated `drm-memory-<region>`
+      (older amdgpu), else `drm-total-<region>`. VRAM is `vram` (amdgpu), `vram0`, `vram1` and
+      `stolen` (xe; stolen memory is carved out of VRAM on a discrete GPU and reserved by the
+      firmware on an integrated one). GTT is `gtt` (amdgpu, xe; system memory mapped for the
+      GPU), counted only on an integrated adapter. Not counted: `cpu` (amdgpu) and `system` (xe),
+      which hold buffers not mapped for the GPU (TTM's system placement: evicted), `memory`
+      (panfrost, msm), and i915's `system0`, `local0`, `stolen-*` (i915 per-job memory reads 0,
+      as in 0.3). Busy: `drm-engine-<e>` in ns (amdgpu, i915) over the wall time since the
+      previous sample. xe reports `drm-cycles-<e>` (busy cycles) and `drm-total-cycles-<e>` (the
+      device's GPU timestamp): per client the busy cycles since the previous sample over the
+      timestamp's advance times `drm-engine-capacity-<e>` (engines in the class, 1 without the
+      key, 0 read as 1), summed per class over the clients, busiest class, capped at 100. A client
+      seen for the first time counts its cycles from 0 against the timestamp another client of
+      the device had at the previous sample; without one (the first sample of a job, or a
+      timestamp that did not advance or went back after a reset) it only gives the baseline. A
+      busy cycle count lower than before is held at the larger value until the driver catches up.
+      An engine with a ns time ignores its cycles (panfrost, msm report both); cycles without
+      `drm-total-cycles-<e>` (`drm-maxfreq-<e>` instead) are not used. With ns times
+      `drm-engine-capacity-<e>` (i915's video engines) is not applied, as in 0.3: a class's summed
+      time over the wall time is capped at 100. Busy % is NaN when nothing is measurable. xe
+      support follows the kernel documentation and nvtop; it has not been run on Intel hardware.
     - A laptop dGPU that is runtime-suspended (`power/runtime_status` is `suspended`) is not
       queried: nothing uses it, its use reads 0. rigsem does not call NVML while the NVIDIA GPU
       is runtime-suspended: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
@@ -368,9 +391,10 @@ AMD Radeon 780M APU).
   NVIDIA per-process memory from the compute and graphics process lists
   (`nvmlDeviceGetComputeRunningProcesses_v3`, `..GraphicsRunningProcesses_v3`) and per-process
   utilisation (`nvmlDeviceGetProcessUtilization`, busiest of SM, encoder and decoder); AMD and
-  Intel from DRM fdinfo of the members' open `/dev/dri` files (`drm-resident-vram`, plus GTT on
-  an integrated GPU; busiest `drm-engine-*` time over the wall time). Busy % is NaN when it
-  cannot be measured.
+  Intel from DRM fdinfo of the members' open `/dev/dri` files (VRAM regions, plus GTT on an
+  integrated GPU; busiest `drm-engine-*` time over the wall time, or on xe busiest
+  `drm-cycles-*` over `drm-total-cycles-*`; see GPU above). Busy % is NaN when it cannot be
+  measured.
 - **Job::wait_timeout.** Non-blocking `wait4(WNOHANG)` every 20 ms. A normal exit gives its code,
   a death by signal gives 128 + signal.
 - **resolve_program.** As on macOS: a name with a `/` is used as given, else `PATH` in order for a

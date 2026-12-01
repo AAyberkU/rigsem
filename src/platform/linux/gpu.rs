@@ -7,7 +7,9 @@
 //!   `drm-engine-<name>` busy time in ns) per process. APUs are told apart with the
 //!   `AMDGPU_INFO_DEV_INFO` ioctl (`AMDGPU_IDS_FLAGS_FUSION`).
 //! - Intel integrated GPUs (i915, xe at PCI 00:02.0) are listed as integrated without dedicated
-//!   memory; their busy time comes from DRM fdinfo where the driver reports it in ns.
+//!   memory; their use comes from DRM fdinfo: busy time in ns (i915), or busy GPU cycles over the
+//!   GPU timestamp (`drm-cycles-<e>`, `drm-total-cycles-<e>`, xe) with memory per region
+//!   (`vram0`, `gtt`, `stolen`, ...).
 //!
 //! A laptop's discrete GPU that is runtime-suspended (`power/runtime_status`) is not queried
 //! while it sleeps: nothing can be using it, so its use reads as 0 and it is not woken up. While
@@ -320,8 +322,21 @@ pub(super) struct DrmClient {
     pub id: u64,
     pub vram_bytes: u64,
     pub gtt_bytes: u64,
-    /// Busy time per engine class, ns.
+    /// Busy time per engine class, ns (`drm-engine-<e>`: amdgpu, i915).
     pub engines: Vec<(String, u64)>,
+    /// Busy cycles per engine class, for classes without a busy time in ns (xe).
+    pub cycles: Vec<Cycles>,
+}
+
+/// One engine class that the driver reports in GPU cycles: `drm-cycles-<e>` (busy) and
+/// `drm-total-cycles-<e>` (a GPU timestamp counting in the same unit), as xe does.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Cycles {
+    pub engine: String,
+    pub busy: u64,
+    pub total: u64,
+    /// Engines in the class (`drm-engine-capacity-<e>`); busy cycles add up over them. 1 without it.
+    pub capacity: u64,
 }
 
 /// `12 KiB`, `2 MiB`, `4096` (bytes).
@@ -338,36 +353,90 @@ fn size_bytes(value: &str) -> Option<u64> {
     Some(n * unit)
 }
 
-/// Parse the DRM part of one fdinfo file. None when it is not a DRM client with an id.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Region {
+    Vram,
+    Gtt,
+}
+
+/// Which GPU memory a fdinfo region is. Dedicated memory: `vram` (amdgpu), `vram0`, `vram1` (xe)
+/// and xe's `stolen` (carved out of VRAM on a discrete GPU, reserved by the firmware on an
+/// integrated one). `gtt` is system memory mapped for the GPU (amdgpu, xe). Other regions are
+/// not GPU memory or not counted: `cpu` (amdgpu) and `system` (xe) hold buffers that are not
+/// mapped for the GPU (evicted), `memory` is plain system memory (panfrost, msm), and i915's
+/// `system0`, `local0`, `stolen-*` stay uncounted as in 0.3.
+fn region(name: &str) -> Option<Region> {
+    match name {
+        "vram" | "stolen" => Some(Region::Vram),
+        "gtt" => Some(Region::Gtt),
+        _ => name
+            .strip_prefix("vram")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .then_some(Region::Vram),
+    }
+}
+
+/// Parse the DRM part of one fdinfo file. None when it is not a DRM client with an id. Keys
+/// rigsem does not use are ignored.
 pub(super) fn parse_fdinfo(text: &str) -> Option<DrmClient> {
     let mut c = DrmClient::default();
-    let (mut has_id, mut resident_vram, mut resident_gtt) = (false, None, None);
-    let (mut memory_vram, mut memory_gtt) = (None, None);
+    let mut has_id = false;
+    // Per region: drm-resident-, drm-memory- (deprecated alias, older amdgpu) and drm-total- bytes.
+    let mut regions: Vec<(&str, [Option<u64>; 3])> = Vec::new();
+    let mut set = |name, slot: usize, value: &str| {
+        let i = regions.iter().position(|(n, _)| *n == name).unwrap_or_else(|| {
+            regions.push((name, [None; 3]));
+            regions.len() - 1
+        });
+        regions[i].1[slot] = size_bytes(value);
+    };
+    let (mut cycles, mut totals, mut capacity) = (Vec::new(), HashMap::new(), HashMap::new());
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
         let (key, value) = (key.trim(), value.trim());
-        match key {
-            "drm-pdev" => c.pdev = value.to_lowercase(),
-            "drm-client-id" => {
-                c.id = value.parse().ok()?;
-                has_id = true;
+        if key == "drm-pdev" {
+            c.pdev = value.to_lowercase();
+        } else if key == "drm-client-id" {
+            c.id = value.parse().ok()?;
+            has_id = true;
+        } else if let Some(engine) = key.strip_prefix("drm-total-cycles-") {
+            totals.extend(value.parse::<u64>().ok().map(|n| (engine, n)));
+        } else if let Some(engine) = key.strip_prefix("drm-cycles-") {
+            cycles.extend(value.parse::<u64>().ok().map(|n| (engine, n)));
+        } else if let Some(engine) = key.strip_prefix("drm-engine-capacity-") {
+            capacity.extend(value.parse::<u64>().ok().map(|n| (engine, n)));
+        } else if let Some(engine) = key.strip_prefix("drm-engine-") {
+            if let Some(ns) = value.strip_suffix("ns").and_then(|n| n.trim().parse().ok()) {
+                c.engines.push((engine.to_string(), ns));
             }
-            "drm-resident-vram" => resident_vram = size_bytes(value),
-            "drm-memory-vram" => memory_vram = size_bytes(value),
-            "drm-resident-gtt" => resident_gtt = size_bytes(value),
-            "drm-memory-gtt" => memory_gtt = size_bytes(value),
-            _ => {
-                if let Some(engine) = key.strip_prefix("drm-engine-")
-                    && !engine.starts_with("capacity-")
-                    && let Some(ns) = value.strip_suffix("ns").and_then(|n| n.trim().parse().ok())
-                {
-                    c.engines.push((engine.to_string(), ns));
-                }
-            }
+        } else if let Some(name) = key.strip_prefix("drm-resident-") {
+            set(name, 0, value);
+        } else if let Some(name) = key.strip_prefix("drm-memory-") {
+            set(name, 1, value);
+        } else if let Some(name) = key.strip_prefix("drm-total-") {
+            set(name, 2, value);
         }
     }
-    c.vram_bytes = resident_vram.or(memory_vram).unwrap_or(0);
-    c.gtt_bytes = resident_gtt.or(memory_gtt).unwrap_or(0);
+    for (name, [resident, memory, total]) in regions {
+        let bytes = resident.or(memory).or(total).unwrap_or(0);
+        match region(name) {
+            Some(Region::Vram) => c.vram_bytes += bytes,
+            Some(Region::Gtt) => c.gtt_bytes += bytes,
+            None => {}
+        }
+    }
+    // A class with a busy time in ns is measured by it (panfrost and msm report both); cycles
+    // without a GPU timestamp to compare with (`drm-maxfreq-<e>` instead) are not used.
+    c.cycles = cycles
+        .into_iter()
+        .filter(|(e, _)| !c.engines.iter().any(|(n, _)| n == e))
+        .filter_map(|(e, busy)| {
+            let total = *totals.get(e)?;
+            // Zero capacity is not allowed by the spec; read it as one engine.
+            let capacity = capacity.get(e).copied().filter(|&n| n > 0).unwrap_or(1);
+            Some(Cycles { engine: e.to_string(), busy, total, capacity })
+        })
+        .collect();
     has_id.then_some(c)
 }
 
@@ -402,8 +471,9 @@ pub(super) struct Tracker {
     last: Instant,
     /// NVML: samples older than this were already counted (µs since the Unix epoch).
     nvml_since_us: u64,
-    /// DRM: busy ns per engine of each client at the previous call. None before the first call.
-    prev: Option<HashMap<u64, Vec<(String, u64)>>>,
+    /// DRM: each client's engine counters at the previous call (see `baseline`). None before
+    /// the first call.
+    prev: Option<HashMap<u64, DrmClient>>,
 }
 
 impl Tracker {
@@ -435,7 +505,7 @@ impl Tracker {
         let prev = self.prev.take().unwrap_or_default();
         // Clients new to this call started after the previous one (or after the job began): count from 0.
         let busy = drm_busy(&clients, &prev, wall_ns);
-        self.prev = Some(clients.iter().map(|c| (c.id, c.engines.clone())).collect());
+        self.prev = Some(baseline(&clients, &prev));
         Usage { vram_mb: mib(bytes), busy_percent: busy }
     }
 
@@ -483,31 +553,93 @@ impl Tracker {
                 by_pid.insert(pid, clients);
             }
         }
-        let prev = self.prev.replace(by_pid.values().flatten().map(|c| (c.id, c.engines.clone())).collect())?;
+        let all: Vec<DrmClient> = by_pid.values().flatten().cloned().collect();
+        let next = baseline(&all, self.prev.as_ref().unwrap_or(&HashMap::new()));
+        let prev = self.prev.replace(next)?;
         Some(by_pid.into_iter().map(|(pid, clients)| (pid, drm_busy(&clients, &prev, wall_ns))).collect())
     }
 }
 
-/// Busiest engine of `clients` since `prev`, summed over the clients, as % of `wall_ns`.
-/// NaN when the clients report no engine times at all (driver without fdinfo statistics);
-/// 0 without clients.
-fn drm_busy(clients: &[DrmClient], prev: &HashMap<u64, Vec<(String, u64)>>, wall_ns: u64) -> f32 {
+/// Busiest engine of `clients` since `prev`, summed over the clients, 0-100. Engines with a busy
+/// time in ns count it as % of `wall_ns`; engines reported in cycles (xe) count their busy cycles
+/// over the cycles the GPU timestamp advanced, per engine of the class (`cycles_busy`). NaN when
+/// nothing is measurable: no engine times at all (driver without fdinfo statistics), or only
+/// cycles without a previous sample to compare with; 0 without clients.
+fn drm_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>, wall_ns: u64) -> f32 {
     if clients.is_empty() {
         return 0.0;
     }
-    if clients.iter().all(|c| c.engines.is_empty()) {
-        return f32::NAN;
+    let by_time = (!clients.iter().all(|c| c.engines.is_empty())).then(|| {
+        let mut per_engine: HashMap<&str, u64> = HashMap::new();
+        for c in clients {
+            let before = prev.get(&c.id).map(|p| p.engines.as_slice());
+            for (engine, ns) in &c.engines {
+                let was = before.and_then(|b| b.iter().find(|(e, _)| e == engine)).map_or(0, |(_, n)| *n);
+                *per_engine.entry(engine.as_str()).or_insert(0) += ns.saturating_sub(was);
+            }
+        }
+        let busiest = per_engine.values().copied().max().unwrap_or(0);
+        if wall_ns == 0 { 0.0 } else { (busiest as f64 * 100.0 / wall_ns as f64).min(100.0) as f32 }
+    });
+    match (by_time, cycles_busy(clients, prev)) {
+        (None, None) => f32::NAN,
+        (t, c) => t.unwrap_or(0.0).max(c.unwrap_or(0.0)).min(100.0),
     }
-    let mut per_engine: HashMap<&str, u64> = HashMap::new();
+}
+
+/// Busiest engine class by GPU cycles, summed over the clients, %: per client, the busy cycles
+/// since `prev` over the cycles the GPU timestamp (`drm-total-cycles-<e>`) advanced times the
+/// engines in the class, as nvtop computes it for xe. This is measured in the GPU clock domain,
+/// so rigsem's own wall time is not used. A client new since the previous call started inside
+/// the window: its busy cycles count from 0, against the GPU timestamp the device's other clients
+/// had then (the timestamp is the device's, the same for every client). Without such a timestamp
+/// (the first call, a timestamp that did not advance or went back after a reset) the client only
+/// gives the baseline. None when no client was measured.
+fn cycles_busy(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>) -> Option<f32> {
+    let mut per_engine: HashMap<&str, f64> = HashMap::new();
+    let mut measured = false;
     for c in clients {
-        let before = prev.get(&c.id);
-        for (engine, ns) in &c.engines {
-            let was = before.and_then(|b| b.iter().find(|(e, _)| e == engine)).map_or(0, |(_, n)| *n);
-            *per_engine.entry(engine.as_str()).or_insert(0) += ns.saturating_sub(was);
+        for now in &c.cycles {
+            let before = prev.get(&c.id).and_then(|p| p.cycles.iter().find(|b| b.engine == now.engine));
+            let (busy_before, total_before) = match before {
+                Some(b) => (b.busy, b.total),
+                None => {
+                    let device = prev.values().flat_map(|p| &p.cycles);
+                    let Some(t) = device.filter(|b| b.engine == now.engine && b.total < now.total).map(|b| b.total).max()
+                    else {
+                        continue;
+                    };
+                    (0, t)
+                }
+            };
+            let Some(span) = now.total.checked_sub(total_before).filter(|&n| n > 0) else { continue };
+            measured = true;
+            // A busy count below the held one counts nothing until the driver catches up.
+            let busy = now.busy.saturating_sub(busy_before) as f64;
+            *per_engine.entry(now.engine.as_str()).or_insert(0.0) += busy / (span as f64 * now.capacity as f64);
         }
     }
-    let busiest = per_engine.values().copied().max().unwrap_or(0);
-    if wall_ns == 0 { 0.0 } else { (busiest as f64 * 100.0 / wall_ns as f64).min(100.0) as f32 }
+    measured.then(|| (per_engine.values().copied().fold(0.0, f64::max) * 100.0).min(100.0) as f32)
+}
+
+/// `clients` as the baseline for the next call. A busy cycle count lower than the previous one is
+/// held at the previous value until the driver catches up, as drm-usage-stats asks of userspace;
+/// busy times in ns are kept as read (as in 0.3).
+fn baseline(clients: &[DrmClient], prev: &HashMap<u64, DrmClient>) -> HashMap<u64, DrmClient> {
+    clients
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            if let Some(p) = prev.get(&c.id) {
+                for now in &mut c.cycles {
+                    if let Some(b) = p.cycles.iter().find(|b| b.engine == now.engine) {
+                        now.busy = now.busy.max(b.busy);
+                    }
+                }
+            }
+            (c.id, c)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -541,14 +673,352 @@ mod tests {
             engines: vec![("gfx".into(), gfx), ("compute".into(), compute)],
             ..DrmClient::default()
         };
-        let prev: HashMap<u64, Vec<(String, u64)>> =
-            [(1, vec![("gfx".to_string(), 100), ("compute".to_string(), 0)])].into_iter().collect();
+        let prev: HashMap<u64, DrmClient> = [(1, client(1, 100, 0))].into_iter().collect();
         // Client 1 ran gfx for 400 ns, client 2 (new) 300 ns: 700 of 1000 ns.
         let now = [client(1, 500, 50), client(2, 300, 0)];
         assert!((drm_busy(&now, &prev, 1000) - 70.0).abs() < 0.01);
         assert_eq!(drm_busy(&now, &prev, 100), 100.0);
         assert_eq!(drm_busy(&[], &prev, 1000), 0.0);
         assert!(drm_busy(&[DrmClient { id: 3, ..DrmClient::default() }], &prev, 1000).is_nan());
+    }
+
+    /// xe on a discrete GPU, the example in the kernel's xe documentation: the `DOC: DRM Client
+    /// usage stats` comment of `drivers/gpu/drm/xe/xe_drm_client.c`, rendered at
+    /// <https://docs.kernel.org/gpu/xe/xe-drm-usage-stats.html> (verbatim; the kernel itself
+    /// prints a tab after the colon). Not taken from Intel hardware: rigsem has not been run on one.
+    const XE_DGPU: &str = "pos:    0
+flags:  0100002
+mnt_id: 26
+ino:    685
+drm-driver:     xe
+drm-client-id:  3
+drm-pdev:       0000:03:00.0
+drm-total-system:       0
+drm-shared-system:      0
+drm-active-system:      0
+drm-resident-system:    0
+drm-purgeable-system:   0
+drm-total-gtt:  192 KiB
+drm-shared-gtt: 0
+drm-active-gtt: 0
+drm-resident-gtt:       192 KiB
+drm-total-vram0:        23992 KiB
+drm-shared-vram0:       16 MiB
+drm-active-vram0:       0
+drm-resident-vram0:     23992 KiB
+drm-total-stolen:       0
+drm-shared-stolen:      0
+drm-active-stolen:      0
+drm-resident-stolen:    0
+drm-cycles-rcs: 28257900
+drm-total-cycles-rcs:   7655183225
+drm-cycles-bcs: 0
+drm-total-cycles-bcs:   7655183225
+drm-cycles-vcs: 0
+drm-total-cycles-vcs:   7655183225
+drm-engine-capacity-vcs:        2
+drm-cycles-vecs:        0
+drm-total-cycles-vecs:  7655183225
+drm-engine-capacity-vecs:       2
+drm-cycles-ccs: 0
+drm-total-cycles-ccs:   7655183225
+drm-engine-capacity-ccs:        4
+";
+
+    /// xe on an integrated GPU, derived from `XE_DGPU` (no sample from real hardware): the
+    /// device at 00:02.0 has no VRAM manager, so `show_meminfo` in `xe_drm_client.c` prints only
+    /// the `system`, `gtt` and `stolen` regions (`xe_mem_type_to_name` in `xe_bo.c`), the way the
+    /// kernel prints them (`drm_print_memory_stats`, tab after the colon), and an iGPU has no
+    /// compute engines here.
+    const XE_IGPU: &str = "drm-driver:\txe\ndrm-client-id:\t7\ndrm-pdev:\t0000:00:02.0\n\
+        drm-total-system:\t8 MiB\ndrm-shared-system:\t0\ndrm-active-system:\t0\ndrm-resident-system:\t8 MiB\n\
+        drm-purgeable-system:\t8 MiB\ndrm-total-gtt:\t65536 KiB\ndrm-shared-gtt:\t4 MiB\ndrm-active-gtt:\t0\n\
+        drm-resident-gtt:\t61440 KiB\ndrm-total-stolen:\t4 MiB\ndrm-shared-stolen:\t0\ndrm-active-stolen:\t0\n\
+        drm-resident-stolen:\t4 MiB\ndrm-cycles-rcs:\t1000\ndrm-total-cycles-rcs:\t5000\n\
+        drm-cycles-bcs:\t0\ndrm-total-cycles-bcs:\t5000\ndrm-cycles-vcs:\t0\ndrm-total-cycles-vcs:\t5000\n\
+        drm-cycles-vecs:\t0\ndrm-total-cycles-vecs:\t5000\n";
+
+    fn cy(engine: &str, busy: u64, total: u64, capacity: u64) -> Cycles {
+        Cycles { engine: engine.into(), busy, total, capacity }
+    }
+
+    #[test]
+    fn xe_fdinfo_parsing() {
+        let c = parse_fdinfo(XE_DGPU).unwrap();
+        assert_eq!((c.pdev.as_str(), c.id), ("0000:03:00.0", 3));
+        // vram0 plus stolen (0) is VRAM; gtt is GTT; system is not GPU memory.
+        assert_eq!((c.vram_bytes, c.gtt_bytes), (23_992 * 1024, 192 * 1024));
+        assert!(c.engines.is_empty());
+        let t = 7_655_183_225;
+        assert_eq!(
+            c.cycles,
+            vec![
+                cy("rcs", 28_257_900, t, 1),
+                cy("bcs", 0, t, 1),
+                cy("vcs", 0, t, 2),
+                cy("vecs", 0, t, 2),
+                cy("ccs", 0, t, 4)
+            ]
+        );
+
+        // Integrated: stolen counts as dedicated memory, gtt as GTT (charged on an integrated
+        // adapter by `Tracker::measure`), the evicted `system` buffers not at all.
+        let c = parse_fdinfo(XE_IGPU).unwrap();
+        assert_eq!((c.pdev.as_str(), c.id), ("0000:00:02.0", 7));
+        assert_eq!((c.vram_bytes, c.gtt_bytes), (4 << 20, 61_440 * 1024));
+        assert_eq!(c.cycles.len(), 4);
+
+        // A second VRAM tile counts too; without residency the total is used.
+        let two = "drm-client-id:\t1\ndrm-resident-vram0:\t1 MiB\ndrm-total-vram1:\t2 MiB\ndrm-resident-system:\t9 MiB\n";
+        assert_eq!(parse_fdinfo(two).unwrap().vram_bytes, 3 << 20);
+        // Zero capacity is not allowed by the spec: one engine. Cycles without a timestamp are unused.
+        let odd = "drm-client-id:\t1\ndrm-cycles-vcs:\t5\ndrm-total-cycles-vcs:\t9\ndrm-engine-capacity-vcs:\t0\n\
+            drm-cycles-rcs:\t5\n";
+        assert_eq!(parse_fdinfo(odd).unwrap().cycles, vec![cy("vcs", 5, 9, 1)]);
+    }
+
+    #[test]
+    fn unknown_keys_and_other_drivers() {
+        // panfrost, the example in Documentation/gpu/panfrost.rst
+        // (https://docs.kernel.org/gpu/panfrost.html): busy time in ns plus cycles with
+        // drm-maxfreq instead of a timestamp, memory in the `memory` region.
+        let panfrost = "pos:    0\nflags:  02400002\nmnt_id: 27\nino:    531\ndrm-driver:     panfrost\n\
+            drm-client-id:  14\ndrm-engine-fragment:    1846584880 ns\ndrm-cycles-fragment:    1424359409\n\
+            drm-maxfreq-fragment:   799999987 Hz\ndrm-curfreq-fragment:   799999987 Hz\n\
+            drm-engine-vertex-tiler:        71932239 ns\ndrm-cycles-vertex-tiler:        52617357\n\
+            drm-maxfreq-vertex-tiler:       799999987 Hz\ndrm-curfreq-vertex-tiler:       799999987 Hz\n\
+            drm-total-memory:       290 MiB\ndrm-shared-memory:      0 MiB\ndrm-active-memory:      226 MiB\n\
+            drm-resident-memory:    36496 KiB\ndrm-purgeable-memory:   128 KiB\n";
+        let c = parse_fdinfo(panfrost).unwrap();
+        assert_eq!(c.engines, vec![("fragment".to_string(), 1_846_584_880), ("vertex-tiler".to_string(), 71_932_239)]);
+        assert!(c.cycles.is_empty());
+        assert_eq!((c.vram_bytes, c.gtt_bytes), (0, 0));
+        // msm (msm_gpu_show_fdinfo in drivers/gpu/drm/msm/msm_gpu.c): both, ns wins; also with a timestamp.
+        let msm = "drm-client-id:\t2\ndrm-engine-gpu:\t500 ns\ndrm-cycles-gpu:\t300\ndrm-total-cycles-gpu:\t900\n\
+            drm-maxfreq-gpu:\t1 Hz\n";
+        let c = parse_fdinfo(msm).unwrap();
+        assert_eq!((c.engines.len(), c.cycles.len()), (1, 0));
+        // i915 regions (system0, local0, stolen-*) stay uncounted, as in 0.3; nonsense is ignored.
+        let i915 = "drm-client-id:\t4\ndrm-pdev:\t0000:00:02.0\ndrm-resident-system0:\t8 MiB\ndrm-resident-local0:\t8 MiB\n\
+            drm-resident-stolen-system0:\t8 MiB\ndrm-engine-render:\t10 ns\ndrm-engine-capacity-video:\t2\n\
+            drm-whatever:\t1\ndrm-cycles-:\tx\ndrm-total-cycles-rcs:\t\ndrm-total-:\t1\nno colon here\n";
+        let c = parse_fdinfo(i915).unwrap();
+        assert_eq!((c.vram_bytes, c.gtt_bytes, c.cycles.len()), (0, 0, 0));
+        assert_eq!(c.engines, vec![("render".to_string(), 10)]);
+    }
+
+    fn xe(id: u64, cycles: Vec<Cycles>) -> DrmClient {
+        DrmClient { id, cycles, ..DrmClient::default() }
+    }
+
+    fn by_id(clients: &[DrmClient]) -> HashMap<u64, DrmClient> {
+        clients.iter().map(|c| (c.id, c.clone())).collect()
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn cycles_busy_over_the_gpu_timestamp() {
+        let doc = parse_fdinfo(XE_DGPU).unwrap();
+        let t = 7_655_183_225;
+        // One window of 1e6 timestamp cycles: rcs ran 250k cycles, the two vcs engines 1e6
+        // together (half of their capacity), the wall time does not matter.
+        let mut later = doc.clone();
+        later.cycles = vec![
+            cy("rcs", 28_507_900, t + 1_000_000, 1),
+            cy("vcs", 1_000_000, t + 1_000_000, 2),
+            cy("ccs", 0, t + 1_000_000, 4),
+        ];
+        let prev = by_id(std::slice::from_ref(&doc));
+        assert!(close(drm_busy(std::slice::from_ref(&later), &prev, 1), 50.0));
+        assert!(close(drm_busy(std::slice::from_ref(&later), &prev, u64::MAX), 50.0));
+        // Clients add up per class: 30 % + 40 % of rcs.
+        let prev = by_id(&[xe(1, vec![cy("rcs", 0, 1000, 1)]), xe(2, vec![cy("rcs", 0, 1005, 1)])]);
+        let now = [xe(1, vec![cy("rcs", 300, 2000, 1)]), xe(2, vec![cy("rcs", 400, 2005, 1)])];
+        assert!(close(drm_busy(&now, &prev, 1), 70.0));
+        // Never above 100.
+        let now = [xe(1, vec![cy("rcs", 900, 2000, 1)]), xe(2, vec![cy("rcs", 900, 2005, 1)])];
+        assert_eq!(drm_busy(&now, &prev, 1), 100.0);
+        // The busier of a ns client and a cycles client.
+        let gfx = DrmClient { id: 9, engines: vec![("gfx".into(), 100)], ..DrmClient::default() };
+        assert!(close(drm_busy(&[gfx, xe(1, vec![cy("rcs", 300, 2000, 1)])], &prev, 1000), 30.0));
+    }
+
+    #[test]
+    fn cycles_without_a_window() {
+        // The first call only takes the baseline: no earlier timestamp on the device.
+        let first = [xe(1, vec![cy("rcs", 500, 1000, 1)])];
+        assert!(drm_busy(&first, &HashMap::new(), 1000).is_nan());
+        // A timestamp of 0 (not reported) or one that did not advance measures nothing.
+        let zero = by_id(&[xe(1, vec![cy("rcs", 0, 0, 1)])]);
+        assert!(drm_busy(&[xe(1, vec![cy("rcs", 50, 0, 1)])], &zero, 1000).is_nan());
+        let still = by_id(&first);
+        assert!(drm_busy(&first, &still, 1000).is_nan());
+        // ... but another client that has a window is measured.
+        let prev = by_id(&[xe(1, vec![cy("rcs", 500, 1000, 1)]), xe(2, vec![cy("rcs", 0, 1000, 1)])]);
+        let now = [xe(1, vec![cy("rcs", 500, 1000, 1)]), xe(2, vec![cy("rcs", 200, 2000, 1)])];
+        assert!(close(drm_busy(&now, &prev, 1000), 20.0));
+    }
+
+    #[test]
+    fn cycles_going_back() {
+        // Busy cycles below the previous value: nothing this window, the larger value is held, and
+        // the next window counts from it (drm-usage-stats: stay with the larger value).
+        let prev = by_id(&[xe(1, vec![cy("rcs", 1000, 10_000, 1)])]);
+        let dip = [xe(1, vec![cy("rcs", 900, 11_000, 1)])];
+        assert_eq!(drm_busy(&dip, &prev, 1), 0.0);
+        let held = baseline(&dip, &prev);
+        assert_eq!(held[&1].cycles, vec![cy("rcs", 1000, 11_000, 1)]);
+        let caught_up = [xe(1, vec![cy("rcs", 1500, 12_000, 1)])];
+        assert!(close(drm_busy(&caught_up, &held, 1), 50.0));
+        // A timestamp that went back (GPU reset): no window, a new baseline, then measured again.
+        let reset = [xe(1, vec![cy("rcs", 1600, 100, 1)])];
+        assert!(drm_busy(&reset, &held, 1).is_nan());
+        let again = baseline(&reset, &held);
+        assert!(close(drm_busy(&[xe(1, vec![cy("rcs", 1700, 1100, 1)])], &again, 1), 10.0));
+        // Busy times in ns are kept as read, as in 0.3.
+        let ns = |n| DrmClient { id: 2, engines: vec![("gfx".into(), n)], ..DrmClient::default() };
+        assert_eq!(baseline(&[ns(5)], &by_id(&[ns(9)]))[&2].engines, vec![("gfx".to_string(), 5)]);
+    }
+
+    #[test]
+    fn cycles_of_a_client_seen_first() {
+        // A new client started inside the window: its busy cycles count from 0, against the
+        // device timestamp another client had at the previous call.
+        let prev = by_id(&[xe(1, vec![cy("rcs", 7000, 10_000, 1)])]);
+        let now = [xe(1, vec![cy("rcs", 7000, 12_000, 1)]), xe(2, vec![cy("rcs", 500, 12_000, 1)])];
+        assert!(close(drm_busy(&now[1..], &prev, 1), 25.0));
+        assert!(close(drm_busy(&now, &prev, 1), 25.0));
+        // Only an earlier timestamp of the same engine class is a baseline.
+        assert!(drm_busy(&[xe(2, vec![cy("vcs", 500, 12_000, 1)])], &prev, 1).is_nan());
+        // After that call it has its own baseline.
+        let next = baseline(&now, &prev);
+        assert!(close(drm_busy(&[xe(2, vec![cy("rcs", 1500, 14_000, 1)])], &next, 1), 50.0));
+    }
+
+    /// The parser and busy % of 0.3.1, kept to show that amdgpu and i915 read the same.
+    mod v031 {
+        use super::super::size_bytes;
+        use std::collections::HashMap;
+
+        /// pdev, client id, VRAM bytes, GTT bytes, busy ns per engine.
+        pub type Client = (String, u64, u64, u64, Vec<(String, u64)>);
+
+        pub fn parse(text: &str) -> Option<Client> {
+            let (mut pdev, mut id, mut has_id) = (String::new(), 0, false);
+            let (mut resident_vram, mut resident_gtt, mut memory_vram, mut memory_gtt) = (None, None, None, None);
+            let mut engines = Vec::new();
+            for line in text.lines() {
+                let Some((key, value)) = line.split_once(':') else { continue };
+                let (key, value) = (key.trim(), value.trim());
+                match key {
+                    "drm-pdev" => pdev = value.to_lowercase(),
+                    "drm-client-id" => {
+                        id = value.parse().ok()?;
+                        has_id = true;
+                    }
+                    "drm-resident-vram" => resident_vram = size_bytes(value),
+                    "drm-memory-vram" => memory_vram = size_bytes(value),
+                    "drm-resident-gtt" => resident_gtt = size_bytes(value),
+                    "drm-memory-gtt" => memory_gtt = size_bytes(value),
+                    _ => {
+                        if let Some(engine) = key.strip_prefix("drm-engine-")
+                            && !engine.starts_with("capacity-")
+                            && let Some(ns) = value.strip_suffix("ns").and_then(|n| n.trim().parse().ok())
+                        {
+                            engines.push((engine.to_string(), ns));
+                        }
+                    }
+                }
+            }
+            let (vram, gtt) = (resident_vram.or(memory_vram).unwrap_or(0), resident_gtt.or(memory_gtt).unwrap_or(0));
+            has_id.then_some((pdev, id, vram, gtt, engines))
+        }
+
+        pub fn busy(clients: &[(u64, Vec<(String, u64)>)], prev: &HashMap<u64, Vec<(String, u64)>>, wall_ns: u64) -> f32 {
+            if clients.is_empty() {
+                return 0.0;
+            }
+            if clients.iter().all(|(_, e)| e.is_empty()) {
+                return f32::NAN;
+            }
+            let mut per_engine: HashMap<&str, u64> = HashMap::new();
+            for (id, engines) in clients {
+                let before = prev.get(id);
+                for (engine, ns) in engines {
+                    let was = before.and_then(|b| b.iter().find(|(e, _)| e == engine)).map_or(0, |(_, n)| *n);
+                    *per_engine.entry(engine.as_str()).or_insert(0) += ns.saturating_sub(was);
+                }
+            }
+            let busiest = per_engine.values().copied().max().unwrap_or(0);
+            if wall_ns == 0 { 0.0 } else { (busiest as f64 * 100.0 / wall_ns as f64).min(100.0) as f32 }
+        }
+    }
+
+    /// fdinfo texts of the amdgpu and i915 clients this user can read on this machine. Only files
+    /// whose device node belongs to amdgpu or i915 are read (never an NVIDIA node).
+    fn local_fdinfo() -> Vec<String> {
+        let driver = |node: &str| {
+            read(format!("/sys/class/drm/{node}/device/uevent"))
+                .and_then(|u| u.lines().find_map(|l| l.strip_prefix("DRIVER=")).map(str::to_string))
+        };
+        let mut out = Vec::new();
+        for pid in std::fs::read_dir("/proc").into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok()) {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+            for fd in fds.filter_map(Result::ok) {
+                let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+                let Some(node) = target.strip_prefix("/dev/dri/").ok().and_then(|n| n.to_str()) else { continue };
+                if !matches!(driver(node).as_deref(), Some("amdgpu" | "i915")) {
+                    continue;
+                }
+                out.extend(read(format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_string_lossy())));
+            }
+        }
+        out
+    }
+
+    /// Smoke test on this machine's real fdinfo (an AMD Radeon 780M where it was written): every
+    /// readable amdgpu / i915 client reads exactly as with the 0.3.1 parser, and the busy % over
+    /// a real window is the same. Passes trivially where no such client is readable.
+    #[test]
+    fn local_amdgpu_and_i915_read_as_in_0_3_1() {
+        type Old = HashMap<u64, Vec<(String, u64)>>;
+        let snapshot = || {
+            let (mut new, mut old) = (Vec::new(), Vec::new());
+            for text in local_fdinfo() {
+                let (n, o) = (parse_fdinfo(&text), v031::parse(&text));
+                assert_eq!(n.is_some(), o.is_some(), "{text}");
+                let (Some(n), Some((pdev, id, vram, gtt, engines))) = (n, o) else { continue };
+                assert_eq!(
+                    (&n.pdev, n.id, n.vram_bytes, n.gtt_bytes, &n.engines),
+                    (&pdev, id, vram, gtt, &engines),
+                    "{text}"
+                );
+                assert!(n.cycles.is_empty(), "{text}");
+                if !new.iter().any(|c: &DrmClient| c.id == n.id) {
+                    new.push(n);
+                    old.push((id, engines));
+                }
+            }
+            (new, old)
+        };
+        let (new_a, old_a) = snapshot();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (new_b, old_b) = snapshot();
+        let prev_old: Old = old_a.iter().cloned().collect();
+        let prev_new = baseline(&new_a, &HashMap::new());
+        let wall = 300_000_000;
+        for (n, o) in [(&new_b[..], &old_b[..]), (&new_b[..1.min(new_b.len())], &old_b[..1.min(old_b.len())])] {
+            let (a, b) = (drm_busy(n, &prev_new, wall), v031::busy(o, &prev_old, wall));
+            assert!(a == b || (a.is_nan() && b.is_nan()), "{a} != {b}");
+        }
+        eprintln!(
+            "local fdinfo: {} amdgpu/i915 clients compared, busy {:.2} %",
+            new_b.len(),
+            drm_busy(&new_b, &prev_new, wall)
+        );
     }
 
     #[test]
