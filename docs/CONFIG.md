@@ -135,6 +135,14 @@ Ignored on macOS and Linux.
 | --- | --- | --- |
 | `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
 
+## `[macos]`
+
+Ignored on Windows and Linux.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_awake` | `false` | Hold an IOKit power assertion (`PreventUserIdleSystemSleep`) while a job runs, so macOS does not idle-sleep the system in the middle of a build or encode. The display may still sleep. The assertion exists only between the job's start and its end and is listed by `pmset -g assertions` as `rigsem: <kind>`. `rigsem run --keep-awake` turns it on for one job. If the assertion cannot be created, rigsem prints one warning and runs the job anyway. It does not stop sleep that the user starts (lid closed on battery, Apple menu, power button). |
+
 ## Example
 
 A gaming PC that shares its GPU with games, where agents may use more threads than cores:

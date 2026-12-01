@@ -7,6 +7,14 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- macOS: opt-in `[macos] keep_awake` (default `false`) and `rigsem run --keep-awake` (one job) hold
+  a `PreventUserIdleSystemSleep` power assertion while the job runs, so the Mac does not idle-sleep
+  in the middle of it. It is listed by `pmset -g assertions` as `rigsem: <kind>`, released when the
+  job ends and dropped by the kernel if rigsem dies. `rigsem doctor` reports whether power
+  assertions can be created.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

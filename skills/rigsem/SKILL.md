@@ -33,7 +33,7 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-           [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]
+           [--override] [--session S] [--quiet] [--allow-breakaway] [--keep-awake] -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -48,6 +48,8 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- `--keep-awake` (macOS): keep the Mac from idle-sleeping while this job runs (the display may still
+  sleep). Use it for a long job on a machine that idles; off by default (`[macos] keep_awake`).
 
 Examples:
 

@@ -115,6 +115,9 @@ struct RunCmd {
     /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
     #[arg(long)]
     allow_breakaway: bool,
+    /// macOS: keep the Mac from idle-sleeping while this job runs (the display may still sleep).
+    #[arg(long)]
+    keep_awake: bool,
     /// The program and its arguments, passed through untouched.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<OsString>,
@@ -122,7 +125,11 @@ struct RunCmd {
 
 impl RunCmd {
     fn into_run_args(self) -> RunArgs {
-        RunArgs { allow_breakaway: self.allow_breakaway, ..self.job.into_run_args(self.command, self.quiet) }
+        RunArgs {
+            allow_breakaway: self.allow_breakaway,
+            keep_awake: self.keep_awake,
+            ..self.job.into_run_args(self.command, self.quiet)
+        }
     }
 }
 
@@ -151,6 +158,7 @@ impl JobFlags {
             session: self.session,
             quiet,
             allow_breakaway: false,
+            keep_awake: false,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
         }
@@ -236,6 +244,14 @@ mod tests {
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
         assert!(!a.allow_breakaway);
+    }
+
+    #[test]
+    fn run_keep_awake() {
+        assert!(!run_args(&["run", "--", "make"]).keep_awake);
+        let a = run_args(&["run", "--keep-awake", "--", "make", "--keep-awake"]);
+        assert!(a.keep_awake);
+        assert_eq!(strs(&a.args), ["--keep-awake"]);
     }
 
     #[test]

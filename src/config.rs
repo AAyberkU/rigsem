@@ -27,6 +27,7 @@ pub struct Config {
     pub output: OutputConfig,
     pub linux: LinuxConfig,
     pub windows: WindowsConfig,
+    pub macos: MacosConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,6 +287,22 @@ pub struct WindowsConfig {
     pub allow_breakaway: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct MacosConfig {
+    /// Hold a power assertion (`PreventUserIdleSystemSleep`) while a job runs, so the Mac does not
+    /// idle-sleep in the middle of it. The display may still sleep. `rigsem run --keep-awake`
+    /// turns it on for one job. Ignored on Windows and Linux.
+    pub keep_awake: bool,
+}
+
+impl MacosConfig {
+    /// Whether a job keeps the machine awake: the config key or the per-run flag.
+    pub fn wants_keep_awake(&self, flag: bool) -> bool {
+        cfg!(target_os = "macos") && (flag || self.keep_awake)
+    }
+}
+
 /// Resolved file locations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paths {
@@ -402,6 +419,23 @@ mod tests {
         assert!(text.contains("[windows]\nallow_breakaway = false\n"), "{text}");
         assert!(Config::parse("[windows]\nallow_breakaway = true\n").unwrap().windows.allow_breakaway);
         assert!(Config::parse("[windows]\nbreakaway = true\n").is_err());
+    }
+
+    #[test]
+    fn keep_awake_is_off_by_default() {
+        let c = Config::default();
+        assert!(!c.macos.keep_awake);
+        let text = Config::default_toml();
+        assert!(text.contains("[macos]\nkeep_awake = false\n"), "{text}");
+        assert!(Config::parse("[macos]\nkeep_awake = true\n").unwrap().macos.keep_awake);
+        assert!(Config::parse("[macos]\nawake = true\n").is_err());
+        // The decision: config or flag, and only on macOS.
+        let on = cfg!(target_os = "macos");
+        assert!(!c.macos.wants_keep_awake(false));
+        assert_eq!(c.macos.wants_keep_awake(true), on);
+        let cfg_on = MacosConfig { keep_awake: true };
+        assert_eq!(cfg_on.wants_keep_awake(false), on);
+        assert_eq!(cfg_on.wants_keep_awake(true), on);
     }
 
     #[test]

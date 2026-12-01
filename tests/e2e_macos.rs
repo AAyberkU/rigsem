@@ -187,3 +187,64 @@ fn hook_wraps_heavy_commands_with_a_posix_shell_command() {
     let light = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "ls -la" } });
     assert!(home.hook("pretooluse", &light).is_empty());
 }
+
+/// The `pmset -g assertions` line of a rigsem power assertion for `kind`, if one is held.
+fn awake_assertion(kind: &str) -> Option<String> {
+    let out = Command::new("pmset").args(["-g", "assertions"]).output().ok()?;
+    let name = format!("named: \"rigsem: {kind}\"");
+    String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains(&name)).map(|l| l.trim().to_string())
+}
+
+/// Poll until `awake_assertion` equals `want` (present or not) or `WAIT_LIMIT` passes.
+fn wait_assertion(kind: &str, want: bool) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        let found = awake_assertion(kind);
+        if found.is_some() == want || start.elapsed() > WAIT_LIMIT {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn keep_awake_flag_holds_a_power_assertion_only_while_the_job_runs() {
+    let home = Home::new("awake-flag", "");
+    let kind = format!("e2e-awake-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--keep-awake", "--", "sleep", "4"]);
+    let line = wait_assertion(&kind, true).expect("assertion not held while the job runs");
+    assert!(line.contains("PreventUserIdleSystemSleep"), "{line}");
+    assert!(!line.contains("PreventUserIdleDisplaySleep"), "{line}");
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert_eq!(awake_assertion(&kind), None, "assertion still held after the job ended");
+}
+
+#[test]
+fn keep_awake_config_key_holds_a_power_assertion() {
+    let home = Home::new("awake-config", "[macos]\nkeep_awake = true\n");
+    let kind = format!("e2e-awake-cfg-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--", "sleep", "4"]);
+    assert!(wait_assertion(&kind, true).is_some(), "assertion not held with macos.keep_awake = true");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(awake_assertion(&kind), None);
+}
+
+#[test]
+fn no_power_assertion_by_default() {
+    let home = Home::new("awake-off", "");
+    let kind = format!("e2e-awake-off-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--", "sleep", "2"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(awake_assertion(&kind), None, "an assertion is held without the opt-in");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn doctor_reports_whether_power_assertions_can_be_created() {
+    let home = Home::new("awake-doctor", "");
+    let out = home.output(&["doctor", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = v.to_string();
+    assert!(text.contains("keep-awake"), "{text}");
+}

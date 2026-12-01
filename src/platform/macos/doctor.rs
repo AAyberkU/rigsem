@@ -28,6 +28,7 @@ pub fn list_gpus() -> Result<Vec<GpuInfo>> {
 pub fn doctor() -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check(), gpu_check(), process_check(), priority_check()];
     checks.push(gpu_load_check());
+    checks.push(keep_awake_check());
     checks
 }
 
@@ -46,6 +47,15 @@ fn gpu_load_check() -> Check {
         None => "; per-process GPU time not available, a job's GPU load is unmeasured (set --gpu or rely on history)".into(),
     });
     Check { name: "gpu-load".into(), ok: true, detail }
+}
+
+/// Informational: can rigsem hold a power assertion (`macos.keep_awake`)? Creates one and drops it.
+fn keep_awake_check() -> Check {
+    let detail = match super::awake::KeepAwake::acquire("doctor") {
+        Ok(_) => "power assertions can be created (macos.keep_awake would work)".to_string(),
+        Err(e) => format!("power assertions cannot be created ({e:#}); macos.keep_awake would only warn"),
+    };
+    Check { name: "keep-awake".into(), ok: true, detail }
 }
 
 fn check(name: &str, result: Result<String>) -> Check {

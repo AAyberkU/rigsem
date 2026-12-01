@@ -5,17 +5,20 @@
 //! - `gpu`: GPU busy % and memory from IOKit (no root).
 //! - `probe`: machine snapshot (RAM, CPUs, the Apple GPU) and game detection.
 //! - `job`: spawning a child with soft background priorities and sampling its process tree.
+//! - `awake`: the power assertion that keeps the Mac awake while a job runs (opt-in).
 //! - `doctor`: `rigsem doctor` checks and the GPU entry.
 //!
 //! Apple Silicon has one pool of unified memory, so the GPU is reported as an integrated
 //! adapter: VRAM requests are charged to RAM by the admission rules.
 
+mod awake;
 mod doctor;
 mod gpu;
 mod job;
 mod probe;
 mod process;
 
+pub use awake::KeepAwake;
 pub use doctor::{doctor, list_gpus};
 pub use job::Job;
 pub use probe::Probe;

@@ -234,10 +234,21 @@ untested.
   resets SIGINT to the default between `fork` and `exec` (unless rigsem itself was started with
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
+- **Keep awake (opt-in).** `macos.keep_awake` or `rigsem run --keep-awake` (`src/platform/macos/awake.rs`).
+  After admission and before the spawn, the wrapper creates one IOKit power assertion of type
+  `PreventUserIdleSystemSleep` (`IOPMAssertionCreateWithName`, level on, name `rigsem: <kind>`),
+  linked directly against IOKit and CoreFoundation like the GPU reader. It is a guard value:
+  dropped when the job ends and on every early return, which calls `IOPMAssertionRelease`. A
+  rigsem that is killed cannot leak it, because the kernel drops the assertions of a dead process.
+  Only system idle sleep is prevented: the display may sleep, and sleep the user asks for (lid,
+  Apple menu) still happens. Failure to create it prints one warning line and the job runs anyway
+  (fail open). Off by default; nothing changes without the key or the flag. Ignored on Windows and
+  Linux (macOS only).
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
   measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
   GPU counters and the per-process GPU time are readable (informational: unavailable only means a
-  job's GPU load is unmeasured).
+  job's GPU load is unmeasured), and whether a power assertion can be created (informational,
+  `keep-awake`).
 
 ## Platform layer (Linux)
 
@@ -553,9 +564,10 @@ transaction while sleeping.
 All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-  [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]`.
+  [--override] [--session S] [--quiet] [--allow-breakaway] [--keep-awake] -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
-  Job::spawn).
+  Job::spawn). `--keep-awake` (macOS, ignored elsewhere) holds a power assertion for this job only
+  (see Keep awake).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```
