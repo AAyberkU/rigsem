@@ -112,7 +112,8 @@ pub struct Check {
 // /// While waiting on a child, let Ctrl+C reach the child but not end rigsem.
 // pub fn ignore_ctrl_c();
 // pub fn list_gpus() -> anyhow::Result<Vec<GpuInfo>>;
-// pub fn doctor() -> Vec<Check>;
+// /// Platform checks; the config decides which GPU is the default (`[vram] adapter`).
+// pub fn doctor(cfg: &crate::config::Config) -> Vec<Check>;
 
 #[allow(dead_code)]
 fn _signature_check() {
@@ -131,7 +132,7 @@ fn _signature_check() {
         let _: Option<PathBuf> = resolve_program("x");
         ignore_ctrl_c();
         let _: Vec<GpuInfo> = list_gpus()?;
-        let _: Vec<Check> = doctor();
+        let _: Vec<Check> = doctor(cfg);
         Ok(())
     }
 }

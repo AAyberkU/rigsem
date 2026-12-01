@@ -412,11 +412,13 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
     Check { name: name.to_string(), ok, detail: detail.into() }
 }
 
-fn rigsem_checks() -> Vec<Check> {
+/// The checks of rigsem itself, and the config they loaded (defaults when it is missing or
+/// broken), which the platform checks need to see the same GPU choice as a real run.
+fn rigsem_checks() -> (Vec<Check>, Config) {
     let mut checks = Vec::new();
     let paths = match Paths::resolve() {
         Ok(p) => p,
-        Err(e) => return vec![check("paths", false, format!("{e:#}"))],
+        Err(e) => return (vec![check("paths", false, format!("{e:#}"))], Config::default()),
     };
     let cfg = match Config::load(&paths.config_file) {
         Ok(cfg) => {
@@ -439,7 +441,7 @@ fn rigsem_checks() -> Vec<Check> {
         Some(p) => check("PATH", true, format!("rigsem found at {}", p.display())),
         None => check("PATH", false, "rigsem is not on PATH (the Claude Code hook calls it by name)"),
     });
-    checks
+    (checks, cfg)
 }
 
 /// Hook patterns are compiled the way the hook uses them (anchored; ignore patterns unanchored).
@@ -464,8 +466,9 @@ fn pattern_check(cfg: &Config) -> Check {
 }
 
 pub fn doctor(json: bool) -> Result<i32> {
-    let mut checks = platform::doctor();
-    checks.extend(rigsem_checks());
+    let (rigsem, cfg) = rigsem_checks();
+    let mut checks = platform::doctor(&cfg);
+    checks.extend(rigsem);
     let failed = checks.iter().filter(|c| !c.ok).count();
     if json {
         print_json(&json!({ "ok": failed == 0, "checks": checks }))?;

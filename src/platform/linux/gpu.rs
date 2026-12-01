@@ -21,7 +21,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Adapters reporting less dedicated memory than this are integrated (fallback when the APU
 /// ioctl is unavailable; same rule as on Windows).
@@ -460,11 +460,13 @@ impl Tracker {
         Usage { vram_mb: mib(bytes), busy_percent: busy }
     }
 
-    /// Busy % per process for every process on the adapter (game detection). None on the first
-    /// DRM call, which only takes the baseline.
+    /// Busy % per process for every process on the adapter (game detection). None when NVML
+    /// cannot tell. A DRM adapter always answers: the first call has no earlier counters, so it
+    /// takes a baseline and measures over a short window ([`FIRST_WINDOW`]); a one-off command
+    /// or a fresh `rigsem run` then sees a game that is already running.
     pub fn busy_by_pid(&mut self) -> Option<HashMap<u32, f32>> {
-        let wall_ns = self.tick();
         if self.adapter.vendor == Vendor::Nvidia {
+            self.tick();
             if suspended(&self.adapter.slot) {
                 self.nvml_since_us = now_us();
                 return Some(HashMap::new());
@@ -474,18 +476,46 @@ impl Tracker {
             self.nvml_since_us = newest;
             return Some(util.into_iter().map(|(pid, u)| (pid, u.busiest().min(100.0))).collect());
         }
-        let mut seen = HashSet::new();
-        let mut by_pid: HashMap<u32, Vec<DrmClient>> = HashMap::new();
-        for pid in super::process::entries().into_iter().filter(|e| !e.zombie).map(|e| e.pid) {
-            let clients: Vec<DrmClient> =
-                drm_clients(pid, &self.adapter.slot).into_iter().filter(|c| seen.insert(c.id)).collect();
-            if !clients.is_empty() {
-                by_pid.insert(pid, clients);
-            }
-        }
-        let prev = self.prev.replace(by_pid.values().flatten().map(|c| (c.id, c.engines.clone())).collect())?;
-        Some(by_pid.into_iter().map(|(pid, clients)| (pid, drm_busy(&clients, &prev, wall_ns))).collect())
+        let slot = self.adapter.slot.clone();
+        Some(self.drm_busy_by_pid(|| scan_drm_clients(&slot), std::thread::sleep))
     }
+
+    /// The DRM part of [`Tracker::busy_by_pid`]; `scan` and `pause` are injected for tests.
+    fn drm_busy_by_pid(
+        &mut self,
+        mut scan: impl FnMut() -> HashMap<u32, Vec<DrmClient>>,
+        pause: impl FnOnce(Duration),
+    ) -> HashMap<u32, f32> {
+        let baseline = |by_pid: &HashMap<u32, Vec<DrmClient>>| -> HashMap<u64, Vec<(String, u64)>> {
+            by_pid.values().flatten().map(|c| (c.id, c.engines.clone())).collect()
+        };
+        if self.prev.is_none() {
+            self.prev = Some(baseline(&scan()));
+            self.tick();
+            pause(FIRST_WINDOW);
+        }
+        let by_pid = scan();
+        let wall_ns = self.tick();
+        let prev = self.prev.replace(baseline(&by_pid)).unwrap_or_default();
+        by_pid.into_iter().map(|(pid, clients)| (pid, drm_busy(&clients, &prev, wall_ns))).collect()
+    }
+}
+
+/// How long the first DRM game check measures: the engine counters only tell a rate over a
+/// window, and a window this short costs a one-off command almost nothing.
+const FIRST_WINDOW: Duration = Duration::from_millis(200);
+
+/// Every process's DRM clients on the device in PCI slot `slot`, each client once.
+fn scan_drm_clients(slot: &str) -> HashMap<u32, Vec<DrmClient>> {
+    let mut seen = HashSet::new();
+    let mut by_pid = HashMap::new();
+    for pid in super::process::entries().into_iter().filter(|e| !e.zombie).map(|e| e.pid) {
+        let clients: Vec<DrmClient> = drm_clients(pid, slot).into_iter().filter(|c| seen.insert(c.id)).collect();
+        if !clients.is_empty() {
+            by_pid.insert(pid, clients);
+        }
+    }
+    by_pid
 }
 
 /// Busiest engine of `clients` since `prev`, summed over the clients, as % of `wall_ns`.
@@ -549,6 +579,30 @@ mod tests {
         assert_eq!(drm_busy(&now, &prev, 100), 100.0);
         assert_eq!(drm_busy(&[], &prev, 1000), 0.0);
         assert!(drm_busy(&[DrmClient { id: 3, ..DrmClient::default() }], &prev, 1000).is_nan());
+    }
+
+    #[test]
+    fn first_drm_check_measures_a_window() {
+        let adapter = Adapter {
+            slot: "0000:05:00.0".into(),
+            vendor: Vendor::Amd,
+            info: GpuInfo { name: "x".into(), adapter_id: "x".into(), dedicated_total_mb: 0, integrated: true },
+        };
+        let mut t = Tracker::new(adapter);
+        let client = |ns| DrmClient { id: 7, engines: vec![("gfx".into(), ns)], ..DrmClient::default() };
+        // A game whose gfx counter grows by one second between the two scans.
+        let mut ns = 0;
+        let scan = || {
+            ns += 1_000_000_000;
+            HashMap::from([(42, vec![client(ns)])])
+        };
+        let mut paused = Vec::new();
+        let busy = t.drm_busy_by_pid(scan, |d| paused.push(d));
+        assert_eq!(paused, vec![FIRST_WINDOW], "the first call waits for a measurement window");
+        assert!(busy[&42] > 90.0, "a game that is already running is seen at once: {busy:?}");
+        // Later calls reuse the previous counters and do not wait.
+        let busy = t.drm_busy_by_pid(|| HashMap::from([(42, vec![client(2_000_000_000)])]), |_| panic!("no wait"));
+        assert_eq!(busy[&42], 0.0);
     }
 
     #[test]

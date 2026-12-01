@@ -112,7 +112,7 @@ pub fn list_gpus() -> Result<Vec<GpuInfo>> {
     bail!(MSG)
 }
 
-pub fn doctor() -> Vec<Check> {
+pub fn doctor(_cfg: &crate::config::Config) -> Vec<Check> {
     vec![Check { name: "platform".into(), ok: false, detail: MSG.into() }]
 }
 

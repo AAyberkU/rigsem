@@ -25,7 +25,8 @@ pub fn list_gpus() -> Result<Vec<GpuInfo>> {
     Ok(apple_gpu().into_iter().collect())
 }
 
-pub fn doctor() -> Vec<Check> {
+/// Apple Silicon has one GPU, so `[vram] adapter` has nothing to choose.
+pub fn doctor(_cfg: &crate::config::Config) -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check(), gpu_check(), process_check(), priority_check()];
     checks.push(gpu_load_check());
     checks
