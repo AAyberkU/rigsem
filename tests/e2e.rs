@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -437,4 +437,117 @@ fn ctrl_c_reaches_the_job() {
         .collect();
     assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
     assert_eq!(results[1], results[0], "under rigsem");
+}
+
+/// A throwaway git repository with one empty commit and `counter.txt` ignored, so a job can
+/// log its runs there without making the tree dirty. None when git is not installed.
+fn clean_repo(name: &str) -> Option<PathBuf> {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("rigsem-e2e-repo-{name}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".gitignore"), "counter.txt\n").unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success())
+    };
+    (git(&["init", "-q"]) && git(&["add", ".gitignore"]) && git(&["commit", "-q", "-m", "init"])).then_some(dir)
+}
+
+/// `rigsem run <flags> -- cmd /c "<script>"` in `dir`, in the background. The script appends
+/// a line to `counter.txt`, sleeps about 3 seconds and exits with 7.
+fn spawn_counted(home: &Home, dir: &Path, flags: &[&str]) -> Child {
+    let mut args = vec!["run"];
+    args.extend_from_slice(flags);
+    args.extend_from_slice(&["--", "cmd", "/c", "echo x>> counter.txt & ping -n 4 127.0.0.1 >nul & exit 7"]);
+    home.cmd(&args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap()
+}
+
+fn runs_counted(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("counter.txt")).map_or(0, |t| t.lines().count())
+}
+
+#[test]
+fn dedupe_runs_an_identical_job_once() {
+    let Some(repo) = clean_repo("dedupe") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("dedupe", "");
+    let a = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dd"]);
+    home.wait_status("e2e:dd running", |s| kinds_in(s, "running").contains(&"e2e:dd".to_string()));
+    let b = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dd"]);
+    let b = b.wait_with_output().unwrap();
+    let a = a.wait_with_output().unwrap();
+
+    assert_eq!(a.status.code(), Some(7), "{}", text(&a.stderr));
+    assert_eq!(b.status.code(), Some(7), "{}", text(&b.stderr));
+    assert_eq!(runs_counted(&repo), 1, "the job must run once");
+    let err = text(&b.stderr);
+    assert!(err.contains("rigsem: same job already running (pid "), "{err}");
+    assert!(err.contains("), waiting for its result"), "{err}");
+    assert!(err.contains("rigsem: same job finished (exit 7)"), "{err}");
+    assert!(!err.contains("rigsem: done"), "the duplicate runs nothing: {err}");
+    assert!(text(&a.stderr).contains("rigsem: done e2e:dd"), "{}", text(&a.stderr));
+    eprintln!("duplicate stderr:\n{err}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn without_dedupe_both_jobs_run() {
+    let Some(repo) = clean_repo("nodedupe") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("nodedupe", "");
+    let a = spawn_counted(&home, &repo, &["--kind", "e2e:nd"]);
+    home.wait_status("e2e:nd running", |s| kinds_in(s, "running").contains(&"e2e:nd".to_string()));
+    let b = spawn_counted(&home, &repo, &["--kind", "e2e:nd"]);
+    let b = b.wait_with_output().unwrap();
+    let a = a.wait_with_output().unwrap();
+    assert_eq!((a.status.code(), b.status.code()), (Some(7), Some(7)));
+    assert_eq!(runs_counted(&repo), 2, "without --dedupe every run starts");
+    assert!(!text(&b.stderr).contains("same job"), "{}", text(&b.stderr));
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn dedupe_config_key_turns_it_on() {
+    let Some(repo) = clean_repo("dedupe-cfg") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("dedupe-cfg", "dedupe = true\n");
+    let a = spawn_counted(&home, &repo, &["--kind", "e2e:cfg"]);
+    home.wait_status("e2e:cfg running", |s| kinds_in(s, "running").contains(&"e2e:cfg".to_string()));
+    let b = spawn_counted(&home, &repo, &["--kind", "e2e:cfg"]);
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert_eq!((a.status.code(), b.status.code()), (Some(7), Some(7)));
+    assert_eq!(runs_counted(&repo), 1);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn dedupe_with_uncommitted_changes_runs_normally() {
+    let Some(repo) = clean_repo("dedupe-dirty") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    std::fs::write(repo.join("scratch.txt"), "work in progress").unwrap();
+    let home = Home::new("dedupe-dirty", "");
+    let a = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dirty"]);
+    home.wait_status("e2e:dirty running", |s| kinds_in(s, "running").contains(&"e2e:dirty".to_string()));
+    let b = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dirty"]);
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert_eq!((a.status.code(), b.status.code()), (Some(7), Some(7)));
+    assert_eq!(runs_counted(&repo), 2, "a dirty tree is never shared");
+    let err = text(&b.stderr);
+    assert!(err.contains("rigsem: dedupe off, running normally: the working tree has uncommitted changes"), "{err}");
+    assert!(!err.contains("same job"), "{err}");
+    let _ = std::fs::remove_dir_all(&repo);
 }

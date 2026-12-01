@@ -43,6 +43,15 @@ const MIGRATIONS: &[&str] = &[
         message TEXT    NOT NULL
     );
     CREATE INDEX events_at ON events (at DESC, id DESC);",
+    // 2: opt-in dedupe of identical concurrent runs (`rigsem run --dedupe`).
+    "ALTER TABLE tickets ADD COLUMN dedupe_key TEXT;
+    CREATE INDEX tickets_dedupe ON tickets (dedupe_key);
+
+    CREATE TABLE dedupe_results (
+        ticket_id   INTEGER PRIMARY KEY,
+        exit_code   INTEGER NOT NULL,
+        finished_at INTEGER NOT NULL
+    );",
 ];
 
 /// The schema version this build writes.

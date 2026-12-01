@@ -115,6 +115,10 @@ struct RunCmd {
     /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
     #[arg(long)]
     allow_breakaway: bool,
+    /// If an identical job (same command, directory and clean git commit) is already queued or
+    /// running, wait for it and exit with its exit code instead of running again.
+    #[arg(long)]
+    dedupe: bool,
     /// The program and its arguments, passed through untouched.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<OsString>,
@@ -122,7 +126,11 @@ struct RunCmd {
 
 impl RunCmd {
     fn into_run_args(self) -> RunArgs {
-        RunArgs { allow_breakaway: self.allow_breakaway, ..self.job.into_run_args(self.command, self.quiet) }
+        RunArgs {
+            allow_breakaway: self.allow_breakaway,
+            dedupe: self.dedupe,
+            ..self.job.into_run_args(self.command, self.quiet)
+        }
     }
 }
 
@@ -151,6 +159,7 @@ impl JobFlags {
             session: self.session,
             quiet,
             allow_breakaway: false,
+            dedupe: false,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
         }
@@ -236,6 +245,15 @@ mod tests {
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
         assert!(!a.allow_breakaway);
+        assert!(!a.dedupe);
+    }
+
+    #[test]
+    fn run_dedupe() {
+        let a = run_args(&["run", "--dedupe", "--", "cargo", "test", "--dedupe"]);
+        assert!(a.dedupe);
+        assert_eq!(a.program, "cargo");
+        assert_eq!(strs(&a.args), ["test", "--dedupe"]);
     }
 
     #[test]

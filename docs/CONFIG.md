@@ -82,6 +82,7 @@ The reservation for a job with no history and no estimate.
 | `starvation_s` | `300` | After the oldest waiting job has waited this long, younger jobs may no longer pass it. |
 | `notify_every_s` | `60` | While waiting, print a progress line this often. `0` prints only the first line. |
 | `idle_admit_s` | `600` | When no rigsem job runs and the oldest waiting job has waited this long, start it even though the machine reports less free RAM or VRAM than it reserved (memory held by programs outside rigsem). The CPU, heavy-GPU-slot and game rules still apply. The job prints a note when it starts this way. `0` disables. |
+| `dedupe` | `false` | Same as `rigsem run --dedupe` on every run: a run identical to one that is already queued or running waits for it and exits with its exit code instead of starting again. Identical means the same kind, program, arguments and directory in a git repository with a clean working tree on the same commit (see [DESIGN.md](DESIGN.md), "Dedupe"). Output is not replayed. With the config key alone a job that cannot be shared runs without a message; with the flag rigsem says why. |
 
 ## `[sampling]`
 

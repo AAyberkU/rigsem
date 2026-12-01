@@ -33,7 +33,7 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-           [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]
+           [--override] [--session S] [--quiet] [--allow-breakaway] [--dedupe] -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -48,6 +48,11 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- `--dedupe`: when several agents start the same long job (same command, same directory, same
+  clean git commit), only the first runs. The others print `rigsem: same job already running
+  (pid N, started X ago), waiting for its result` and exit with its exit code. Their output is
+  not replayed: read it where the first caller wrote it (its log or terminal). With uncommitted
+  changes or outside git the job runs normally. Without the flag every run starts.
 
 Examples:
 

@@ -147,11 +147,14 @@ pub struct QueueConfig {
     /// though the machine reports less free RAM/VRAM than it reserved (memory held by programs
     /// outside rigsem). The CPU, heavy-GPU-slot and game rules still apply. 0 disables.
     pub idle_admit_s: u64,
+    /// Same as `rigsem run --dedupe` on every run: a run identical to one that is queued or
+    /// running waits for that run's exit code instead of starting again.
+    pub dedupe: bool,
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
-        Self { poll_ms: 1000, starvation_s: 300, notify_every_s: 60, idle_admit_s: 600 }
+        Self { poll_ms: 1000, starvation_s: 300, notify_every_s: 60, idle_admit_s: 600, dedupe: false }
     }
 }
 
@@ -376,6 +379,13 @@ mod tests {
         assert_eq!(Config::default().queue.idle_admit_s, 600);
         assert!(Config::default_toml().contains("idle_admit_s = 600"));
         assert_eq!(Config::parse("[queue]\nidle_admit_s = 0\n").unwrap().queue.idle_admit_s, 0);
+    }
+
+    #[test]
+    fn dedupe_is_off_by_default() {
+        assert!(!Config::default().queue.dedupe);
+        assert!(Config::default_toml().contains("dedupe = false"));
+        assert!(Config::parse("[queue]\ndedupe = true\n").unwrap().queue.dedupe);
     }
 
     #[test]

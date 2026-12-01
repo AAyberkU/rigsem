@@ -7,6 +7,17 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- `rigsem run --dedupe` (and `[queue] dedupe = true` for every run), off by default: when an
+  identical job is already queued or running, rigsem does not start it again. It prints
+  `rigsem: same job already running (pid N, started 2m10s ago), waiting for its result`, waits
+  without a ticket or a reservation, and exits with the original's exit code. "Identical" means
+  the same kind, program, arguments and directory, in a git repository with a clean working tree
+  on the same commit; with uncommitted changes, untracked files or no git the job runs normally.
+  rigsem does not capture output, so the duplicate prints none: it goes to the first caller.
+  The ledger schema moves to version 2 (a `dedupe_key` column and a `dedupe_results` table).
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

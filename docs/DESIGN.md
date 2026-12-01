@@ -397,6 +397,9 @@ Schema version in `PRAGMA user_version`; migrations are forward-only. Tables (su
 - `runs(id, kind, finished_at, record_json)` with an index on `(kind, finished_at DESC)`; keep the
   newest 50 runs per kind.
 - `events(id, at, kind, ticket, message)`; keep the newest 200.
+- Schema 2 (dedupe): `tickets.dedupe_key TEXT` (indexed, NULL for ordinary jobs) and
+  `dedupe_results(ticket_id PRIMARY KEY, exit_code, finished_at)`; results older than one hour
+  are dropped whenever a new one is written.
 
 Liveness: a Waiting ticket is stale when its owner is dead. A Running ticket is stale when its
 owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lease while it runs).
@@ -462,6 +465,54 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
    `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`,
    `queue: 2 older jobs fit first`.
 
+## Dedupe
+
+Opt-in sharing of one run between identical concurrent jobs, for the case where several agents
+start the same long job (a full test suite on one commit) and the machine would run it N times.
+Off by default; `rigsem run --dedupe` or `queue.dedupe = true` turns it on. Nothing changes for a
+run without it.
+
+**Key** (`dedupe::job_key`): kind, current directory, git repository root, full HEAD hash,
+program as typed and every argument, each prefixed with its length so two different jobs can
+never produce one text. Environment variables and stdin are not part of the key. The tree
+identity (`dedupe::tree_identity`) comes from `git rev-parse --show-toplevel HEAD` and
+`git status --porcelain` (run with `GIT_OPTIONAL_LOCKS=0`). There is no key, and the job runs
+normally, when the directory is not in a git repository with a commit, git cannot be run, or
+the status is not empty (uncommitted changes and untracked files; ignored files do not count).
+A job without a key is never shared, because rigsem cannot tell whether two runs see the same
+files. With the flag rigsem prints `rigsem: dedupe off, running normally: <reason>`.
+
+**Flow** (`runner::follow_duplicate`), before the normal enqueue:
+
+1. `Ledger::enqueue_or_find(ticket, key)`: in one `BEGIN IMMEDIATE` transaction drop stale
+   tickets, then return the oldest live ticket with this key, waiting or running, or enqueue
+   this job's ticket with the key. Two callers can never both enqueue.
+2. Found: print `rigsem: same job already running (pid 1234, started 2m10s ago), waiting for its
+   result` (`already queued (pid N, queued X ago)` while the original still waits). The
+   duplicate has no ticket and reserves nothing. Every `queue.poll_ms` it asks
+   `Ledger::original_state(ticket)`: `Pending` while the ticket exists (after dropping stale
+   tickets), `Finished(code)` when the ticket is gone and a `dedupe_results` row exists,
+   `Lost` otherwise. It prints `still waiting` lines like a queued job.
+3. `Finished(code)`: print `rigsem: same job finished (exit 3) after 2m10s; its output went to
+   the first caller` and exit with `code`. No run is recorded.
+4. `Lost` (the original's wrapper and job died, or it failed to start): print `rigsem: same job
+   ended without a result; running <kind> here` and start again at step 1, which usually makes
+   this job the new original.
+5. The original, when its job ends, calls `Ledger::record_dedupe_result` before `release`, so
+   a duplicate never sees a missing ticket without a result.
+
+**Output.** rigsem does not capture the job's stdout and stderr; they belong to whoever started
+it. A duplicate therefore prints none of the job's output, only the lines above, and its caller
+should read the output where the first caller wrote it (a log file, its terminal). Teeing the
+output into a log under `RIGSEM_HOME` for duplicates to read would change how every platform
+starts a job, so it is not part of this feature.
+
+**Out of scope.** Caching a finished result across time (a repeat on the same commit after the
+first run ended starts again), sharing between different commits, and comparing environment
+variables.
+
+Failures fail open: when the ledger cannot be read, the job runs normally, as everywhere else.
+
 ## Kinds
 
 A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
@@ -512,7 +563,8 @@ almost zero. The rest of this section talks about the remaining runs.
 ## Run lifecycle (`rigsem run`)
 
 1. Load config and paths; open the ledger; resolve the program (exit 127 with a clear message if
-   not found); derive kind; plan.
+   not found); derive kind; plan. With `--dedupe` (or `queue.dedupe`): look for an identical
+   queued or running job first (see Dedupe); a duplicate waits for it and exits with its code.
 2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
@@ -553,9 +605,9 @@ transaction while sleeping.
 All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-  [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]`.
+  [--override] [--session S] [--quiet] [--allow-breakaway] [--dedupe] -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
-  Job::spawn).
+  Job::spawn). `--dedupe` shares one run between identical concurrent jobs (see Dedupe).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```

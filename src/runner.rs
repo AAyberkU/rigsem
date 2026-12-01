@@ -3,10 +3,10 @@
 
 use crate::config::{Config, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
-use crate::ledger::{AdmitOutcome, Event, Ledger, NewTicket, TicketId, TicketState};
+use crate::ledger::{AdmitOutcome, DedupeEnqueue, Event, Ledger, NewTicket, Original, OriginalState, TicketId, TicketState};
 use crate::platform::{self, Job, LaunchOptions, Probe};
 use crate::types::{Declared, GpuClass, JobSample, LiveUsage, Plan, ProcId, Resources, RunRecord};
-use crate::{format, planner, shell};
+use crate::{dedupe, format, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
@@ -33,6 +33,9 @@ pub struct RunArgs {
     /// Windows: let the job's programs start children outside its job object (also on with
     /// `windows.allow_breakaway`).
     pub allow_breakaway: bool,
+    /// Share a run with an identical job that is queued or running (also on with
+    /// `queue.dedupe`). See `follow_duplicate`.
+    pub dedupe: bool,
     pub program: OsString,
     pub args: Vec<OsString>,
 }
@@ -63,6 +66,16 @@ pub fn run(a: RunArgs) -> Result<i32> {
         request: plan.resources,
         session: a.session.clone(),
     };
+
+    if cfg.queue.dedupe || a.dedupe {
+        // With the flag the user asked for it, so say why a job cannot be shared; with the
+        // config key alone, run normally and quietly.
+        if let Some(key) = dedupe_key(&kind, &program_name, &args, a.dedupe)
+            && let Some(code) = follow_duplicate(&mut lease, &ticket, &key, &cfg)
+        {
+            return Ok(code);
+        }
+    }
 
     let enqueued = Instant::now();
     let gpu_present = match acquire(&mut lease, &ticket, &cfg) {
@@ -117,6 +130,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
     };
     let wall_ms = millis(started.elapsed()).max(1);
     let managed = lease.ticket.is_some();
+    lease.publish_result(code);
     lease.release();
 
     let record = run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code);
@@ -162,6 +176,8 @@ fn display_command(program: &str, args: &[String]) -> String {
 struct Lease {
     ledger: Option<Ledger>,
     ticket: Option<TicketId>,
+    /// The ticket carries a dedupe key, so duplicates wait for this job's exit code.
+    shared: bool,
 }
 
 impl Lease {
@@ -170,7 +186,7 @@ impl Lease {
         let ledger = Ledger::open(&paths.db_file)
             .map_err(|e| eprintln!("rigsem: warning: ledger unavailable ({e:#}); running without a reservation"))
             .ok();
-        Lease { ledger, ticket: None }
+        Lease { ledger, ticket: None, shared: false }
     }
 
     fn history(&self, kind: &str, window: u32) -> Vec<RunRecord> {
@@ -203,6 +219,17 @@ impl Lease {
         }
     }
 
+    /// Leave the exit code for the duplicates of a `--dedupe` job, before the ticket goes.
+    fn publish_result(&mut self, code: i32) {
+        if self.shared
+            && let (Some(ledger), Some(id)) = (self.ledger.as_mut(), self.ticket)
+            && let Err(e) = ledger.record_dedupe_result(id, code, now_ms())
+        {
+            // The duplicates then run the job themselves.
+            eprintln!("rigsem: warning: cannot share the result of ticket #{id}: {e:#}");
+        }
+    }
+
     fn release(&mut self) {
         if let (Some(ledger), Some(id)) = (self.ledger.as_mut(), self.ticket.take())
             && let Err(e) = ledger.release(id)
@@ -231,11 +258,15 @@ struct Admission {
 /// Enqueue the ticket and poll until the ledger admits it. Any error is returned so the
 /// caller can fail open. No transaction is held while sleeping: each call is its own.
 fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> {
-    let Lease { ledger, ticket } = lease;
+    let Lease { ledger, ticket, .. } = lease;
     let Some(ledger) = ledger.as_mut() else {
         return Ok(Admission { waited: false, gpu_present: None, idle_short: None });
     };
-    let id = ledger.enqueue(t)?;
+    // A `--dedupe` job was enqueued by `follow_duplicate` already.
+    let id = match *ticket {
+        Some(id) => id,
+        None => ledger.enqueue(t)?,
+    };
     *ticket = Some(id);
     let mut probe = Probe::new(cfg)?;
     let defer_for_games = cfg.gpu.defer_for_games && t.request.gpu == GpuClass::Heavy;
@@ -276,6 +307,82 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         }
         std::thread::sleep(poll);
     }
+}
+
+/// The dedupe key of this job, or None when it cannot be shared. `say` prints why (one line).
+fn dedupe_key(kind: &str, program: &str, args: &[String], say: bool) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    match dedupe::tree_identity(&cwd) {
+        Ok(tree) => Some(dedupe::job_key(kind, program, args, &cwd.to_string_lossy(), &tree)),
+        Err(why) => {
+            if say {
+                eprintln!("rigsem: dedupe off, running normally: {}", why.reason());
+            }
+            None
+        }
+    }
+}
+
+/// `--dedupe`: enqueue this job under its key, or, when an identical job is already queued or
+/// running, wait for it and return its exit code (the caller then exits with it). None means
+/// run the job here: the ticket is enqueued, or the ledger failed and the normal path decides.
+fn follow_duplicate(lease: &mut Lease, t: &NewTicket, key: &str, cfg: &Config) -> Option<i32> {
+    let poll = Duration::from_millis(cfg.queue.poll_ms.max(MIN_INTERVAL_MS));
+    let notify_every = Duration::from_secs(cfg.queue.notify_every_s);
+    loop {
+        let ledger = lease.ledger.as_mut()?;
+        match ledger.enqueue_or_find(t, key, now_ms(), &platform::is_alive) {
+            Err(e) => {
+                eprintln!("rigsem: warning: dedupe unavailable ({e:#}); running {} normally", t.kind);
+                return None;
+            }
+            Ok(DedupeEnqueue::Enqueued(id)) => {
+                lease.ticket = Some(id);
+                lease.shared = true;
+                return None;
+            }
+            Ok(DedupeEnqueue::Duplicate(original)) => {
+                eprintln!("{}", duplicate_notice(&original, now_ms()));
+                let start = Instant::now();
+                let mut last_note = start;
+                loop {
+                    match ledger.original_state(original.ticket, &platform::is_alive) {
+                        Ok(OriginalState::Pending) => {}
+                        Ok(OriginalState::Finished(code)) => {
+                            eprintln!(
+                                "rigsem: same job finished (exit {code}) after {}; its output went to the first caller",
+                                dur(millis(start.elapsed()))
+                            );
+                            return Some(code);
+                        }
+                        Ok(OriginalState::Lost) => {
+                            eprintln!("rigsem: same job ended without a result; running {} here", t.kind);
+                            break;
+                        }
+                        Err(e) => {
+                            eprintln!("rigsem: warning: cannot follow the same job ({e:#}); running {} here", t.kind);
+                            return None;
+                        }
+                    }
+                    if !notify_every.is_zero() && last_note.elapsed() >= notify_every {
+                        eprintln!("rigsem: still waiting ({}) for the same job", dur(millis(start.elapsed())));
+                        last_note = Instant::now();
+                    }
+                    std::thread::sleep(poll);
+                }
+            }
+        }
+    }
+}
+
+/// `rigsem: same job already running (pid 1234, started 2m10s ago), waiting for its result`.
+fn duplicate_notice(o: &Original, now_ms: i64) -> String {
+    let (state, verb) = match o.state {
+        TicketState::Running => ("running", "started"),
+        TicketState::Waiting => ("queued", "queued"),
+    };
+    let ago = dur(u64::try_from(now_ms.saturating_sub(o.since_ms)).unwrap_or(0));
+    format!("rigsem: same job already {state} (pid {}, {verb} {ago} ago), waiting for its result", o.owner.pid)
 }
 
 /// PIDs of running rigsem jobs and their wrappers (never counted as games).
@@ -527,6 +634,26 @@ mod tests {
             vram_shared_mb: shared,
             gpu_util_percent: util,
         }
+    }
+
+    #[test]
+    fn duplicate_notice_names_the_original() {
+        let owner = ProcId { pid: 1234, start_time: 1 };
+        let running = Original { ticket: 5, owner, state: TicketState::Running, since_ms: 1_000_000 };
+        assert_eq!(
+            duplicate_notice(&running, 1_130_000),
+            "rigsem: same job already running (pid 1234, started 2m10s ago), waiting for its result"
+        );
+        let waiting = Original { state: TicketState::Waiting, ..running };
+        assert_eq!(
+            duplicate_notice(&waiting, 1_042_000),
+            "rigsem: same job already queued (pid 1234, queued 42s ago), waiting for its result"
+        );
+        // A clock that went backwards never prints a huge number.
+        assert_eq!(
+            duplicate_notice(&running, 0),
+            "rigsem: same job already running (pid 1234, started 0.0s ago), waiting for its result"
+        );
     }
 
     fn plan(r: Resources) -> Plan {
