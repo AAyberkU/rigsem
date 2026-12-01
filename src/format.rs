@@ -7,6 +7,19 @@ pub fn gb(mb: u64) -> String {
     format!("{:.1}", mb as f64 / 1024.0)
 }
 
+/// The one-line warning when a job asks for more VRAM than the GPU can use on this Mac (the Metal
+/// working-set limit). Display only: the job still runs. None when nothing is wrong or unknown.
+pub fn vram_limit_warning(kind: &str, vram_mb: u64, limit_mb: Option<u64>) -> Option<String> {
+    let limit = limit_mb.filter(|&l| l > 0)?;
+    (vram_mb > limit).then(|| {
+        format!(
+            "rigsem: {kind} asks for {} GB VRAM, the GPU can use at most {} GB on this Mac (iogpu.wired_limit_mb)",
+            gb(vram_mb),
+            gb(limit)
+        )
+    })
+}
+
 /// `0.4s`, `42s`, `2m10s`, `1h05m`.
 pub fn dur(ms: u64) -> String {
     let s = ms / 1000;
@@ -95,6 +108,21 @@ mod tests {
         assert_eq!(gb(1024), "1.0");
         assert_eq!(gb(2355), "2.3");
         assert_eq!(gb(32358), "31.6");
+    }
+
+    #[test]
+    fn vram_limit_warning_decision() {
+        let w = vram_limit_warning("llama:serve", 20480, Some(16384)).unwrap();
+        assert_eq!(
+            w,
+            "rigsem: llama:serve asks for 20.0 GB VRAM, the GPU can use at most 16.0 GB on this Mac (iogpu.wired_limit_mb)"
+        );
+        // At the limit, below it, no VRAM asked, or an unknown limit: silent.
+        assert_eq!(vram_limit_warning("k", 16384, Some(16384)), None);
+        assert_eq!(vram_limit_warning("k", 4096, Some(16384)), None);
+        assert_eq!(vram_limit_warning("k", 0, Some(16384)), None);
+        assert_eq!(vram_limit_warning("k", 20480, None), None);
+        assert_eq!(vram_limit_warning("k", 20480, Some(0)), None);
     }
 
     #[test]

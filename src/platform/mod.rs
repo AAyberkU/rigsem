@@ -24,6 +24,13 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+/// How much memory the GPU may use, MiB, where the system caps it below the machine (Apple
+/// Silicon: the Metal working-set limit). None = unknown or no such cap.
+#[cfg(not(target_os = "macos"))]
+pub fn gpu_working_set_limit_mb() -> Option<u64> {
+    None
+}
+
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod unsupported;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

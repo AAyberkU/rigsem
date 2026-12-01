@@ -7,6 +7,14 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- macOS: the GPU working-set limit (the most unified memory the GPU can use) is shown in `rigsem status`
+  (`vram.working_set_limit_mb` in `--json`) and `rigsem doctor`. When a job's VRAM request is above it,
+  `rigsem run` and `rigsem plan` print one warning; the job still runs and RAM charging is unchanged. The
+  value is `iogpu.wired_limit_mb` when set, else Metal's `recommendedMaxWorkingSetSize`, read through the
+  Objective-C runtime (system `Metal` and `objc` libraries, no new crate).
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

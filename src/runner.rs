@@ -56,6 +56,12 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let mut lease = Lease::open(&paths);
     let history = lease.history(&kind, cfg.history.window);
     let plan = planner::plan(&kind, &a.declared, &history, &cfg);
+    if plan.resources.vram_mb > 0 {
+        let limit = platform::gpu_working_set_limit_mb();
+        if let Some(w) = format::vram_limit_warning(&kind, plan.resources.vram_mb, limit) {
+            eprintln!("{w}");
+        }
+    }
     let ticket = NewTicket {
         owner: platform::current_process(),
         kind: kind.clone(),

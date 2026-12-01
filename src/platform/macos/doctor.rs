@@ -2,7 +2,7 @@
 
 use super::probe::physical_memory_mb;
 use super::process::{current_process, usage};
-use super::{logical_cpus, sysctl_string};
+use super::{logical_cpus, sysctl_string, sysctl_u64};
 use crate::platform::Check;
 use crate::types::GpuInfo;
 use anyhow::{Context, Result};
@@ -27,6 +27,7 @@ pub fn list_gpus() -> Result<Vec<GpuInfo>> {
 
 pub fn doctor() -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check(), gpu_check(), process_check(), priority_check()];
+    checks.push(gpu_limit_check());
     checks.push(gpu_load_check());
     checks
 }
@@ -46,6 +47,19 @@ fn gpu_load_check() -> Check {
         None => "; per-process GPU time not available, a job's GPU load is unmeasured (set --gpu or rely on history)".into(),
     });
     Check { name: "gpu-load".into(), ok: true, detail }
+}
+
+/// The most unified memory the GPU may use. Informational: unknown is not a failure.
+fn gpu_limit_check() -> Check {
+    let detail = match super::gpu_limit::working_set_limit_mb() {
+        Some(mb) => {
+            let source =
+                if sysctl_u64("iogpu.wired_limit_mb").unwrap_or(0) > 0 { "iogpu.wired_limit_mb" } else { "Metal default" };
+            format!("GPU working set limit {} ({source}); a larger VRAM request still runs, with a warning", gb(mb))
+        }
+        None => "GPU working set limit unknown (no Metal device); no VRAM warning".to_string(),
+    };
+    Check { name: "gpu-limit".into(), ok: true, detail }
 }
 
 fn check(name: &str, result: Result<String>) -> Check {
