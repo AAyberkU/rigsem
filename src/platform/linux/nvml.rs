@@ -219,7 +219,9 @@ fn sysfs_slot(bus_id: &str) -> Option<String> {
 }
 
 fn text(buf: &[c_char]) -> String {
-    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    // `c_char` is `i8` on x86_64 and `u8` on aarch64; `to_ne_bytes` gives the byte on both
+    // (`c as u8` is an unnecessary cast there, which clippy rejects).
+    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c.to_ne_bytes()[0]).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -395,6 +397,14 @@ mod tests {
         assert_eq!(sysfs_slot("00010000:E1:00.0").as_deref(), Some("10000:e1:00.0"));
         assert_eq!(sysfs_slot(""), None);
         assert_eq!(sysfs_slot("zz:01:00.0"), None);
+    }
+
+    #[test]
+    fn c_strings_stop_at_nul_and_keep_high_bytes() {
+        // "Gö" in UTF-8 is 47 C3 B6: bytes above 0x7f are negative where c_char is i8.
+        let buf: Vec<c_char> = [0x47u8, 0xC3, 0xB6, 0, 0x41].iter().map(|&b| c_char::from_ne_bytes([b])).collect();
+        assert_eq!(text(&buf), "Gö");
+        assert_eq!(text(&[]), "");
     }
 
     #[test]
