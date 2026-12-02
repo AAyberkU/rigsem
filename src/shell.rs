@@ -304,7 +304,8 @@ pub fn strip_prefixes(w: &[String]) -> &[String] {
                 j += 1;
                 break;
             }
-            if !a.starts_with('-') || a == "-" {
+            // A lone `-` is an option too (`env -` is `env -i`).
+            if !a.starts_with('-') {
                 break;
             }
             j += if wrapper.value_options.contains(&a.as_str()) { 2 } else { 1 };
@@ -466,6 +467,7 @@ mod tests {
         assert_eq!(s("stdbuf -o L -e 0 cargo test"), ["cargo", "test"]);
         assert_eq!(s("caffeinate -i -t 3600 make"), ["make"]);
         assert_eq!(s("sudo timeout 600 nice -n 5 make"), ["make"]);
+        assert_eq!(s("env - PATH=/usr/bin make -j8"), ["make", "-j8"]);
         assert_eq!(s("xargs -P4 -I{} ffmpeg -i {} {}.webm"), ["ffmpeg", "-i", "{}", "{}.webm"]);
         assert_eq!(s("xargs -0 -n 1 -P 8 cargo build -p"), ["cargo", "build", "-p"]);
         // Not the wrapper form: the word stays the program.
