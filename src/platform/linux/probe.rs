@@ -131,21 +131,41 @@ fn name_matches(name: &str, wanted: &str) -> bool {
     n == w || (name.len() == 15 && wanted.to_ascii_lowercase().starts_with(&name.to_ascii_lowercase()))
 }
 
-/// Total and available physical memory in MiB: `/proc/meminfo` (`MemTotal`, `MemAvailable`),
-/// lowered to rigsem's cgroup memory limit when one is set (a container or a systemd unit with
-/// `MemoryMax`), because jobs start inside that cgroup.
+/// Total and available physical memory in MiB: `/proc/meminfo` (`MemTotal` without the huge page
+/// pool, `MemAvailable`), lowered to rigsem's cgroup memory limit when one is set (a container or
+/// a systemd unit with `MemoryMax`), because jobs start inside that cgroup.
 pub(super) fn physical_memory_mb() -> Result<(u64, u64)> {
     let Some(text) = read("/proc/meminfo") else { bail!("cannot read /proc/meminfo") };
-    let Some(total_kib) = kib_field(&text, "MemTotal:") else { bail!("no MemTotal in /proc/meminfo") };
+    memory_mb(&text, cgroup_limit())
+}
+
+/// `physical_memory_mb` from the text of `/proc/meminfo` and the cgroup limit.
+fn memory_mb(meminfo: &str, limit: Option<CgroupLimit>) -> Result<(u64, u64)> {
+    let Some(total_kib) = kib_field(meminfo, "MemTotal:") else { bail!("no MemTotal in /proc/meminfo") };
     // Kernels before 3.14 have no MemAvailable; free + page cache is the old estimate.
-    let available_kib = kib_field(&text, "MemAvailable:")
-        .unwrap_or_else(|| kib_field(&text, "MemFree:").unwrap_or(0) + kib_field(&text, "Cached:").unwrap_or(0));
+    let available_kib = kib_field(meminfo, "MemAvailable:")
+        .unwrap_or_else(|| kib_field(meminfo, "MemFree:").unwrap_or(0) + kib_field(meminfo, "Cached:").unwrap_or(0));
+    // MemAvailable already leaves the huge page pool out; MemTotal does not.
+    let total_kib = total_kib.saturating_sub(hugetlb_kib(meminfo));
     let (mut total, mut available) = (total_kib * 1024, available_kib * 1024);
-    if let Some(limit) = cgroup_limit() {
+    // The memory controller does not charge hugetlb pages (by default), so the limit caps what
+    // is left for ordinary memory: the smaller of the two.
+    if let Some(limit) = limit {
         total = total.min(limit.limit_bytes);
         available = available.min(limit.available_bytes);
     }
     Ok((total >> 20, available.min(total) >> 20))
+}
+
+/// Memory held by huge pages for hugetlbfs (`vm.nr_hugepages`, `hugepages=` at boot), KiB.
+/// `MemTotal` counts it, but ordinary allocations cannot use it, so a job cannot either.
+/// `Hugetlb:` (Linux 4.16 and later) covers every page size; older kernels only give the pool of
+/// the default size, `HugePages_Total` pages of `Hugepagesize` KiB. Transparent huge pages
+/// (`AnonHugePages`) are ordinary memory and stay in.
+fn hugetlb_kib(meminfo: &str) -> u64 {
+    kib_field(meminfo, "Hugetlb:").unwrap_or_else(|| {
+        kib_field(meminfo, "HugePages_Total:").unwrap_or(0).saturating_mul(kib_field(meminfo, "Hugepagesize:").unwrap_or(0))
+    })
 }
 
 /// The tightest memory limit on rigsem's cgroup v2 path.
@@ -223,6 +243,38 @@ mod tests {
         if let Some(gpu) = snap.gpu {
             assert_eq!(gpu.info.dedicated_total_mb, 1000);
         }
+    }
+
+    #[test]
+    fn huge_page_pool_is_not_usable_memory() {
+        const GIB: u64 = 1 << 20; // in KiB
+        let meminfo = |hugetlb: Option<u64>, pages: u64| {
+            let mut s = format!(
+                "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nAnonHugePages:  {} kB\n\
+                 HugePages_Total:    {pages}\nHugePages_Free:     {pages}\nHugepagesize:       2048 kB\n",
+                16 * GIB,
+                4 * GIB,
+                6 * GIB,
+                GIB
+            );
+            if let Some(h) = hugetlb {
+                s.push_str(&format!("Hugetlb:        {h} kB\n"));
+            }
+            s
+        };
+        // No pool: as before. Transparent huge pages are ordinary memory.
+        assert_eq!(memory_mb(&meminfo(Some(0), 0), None).unwrap(), (16 << 10, 6 << 10));
+        // A 4 GiB pool of 2 MiB pages plus a 1 GiB page: Hugetlb holds all sizes.
+        assert_eq!(memory_mb(&meminfo(Some(5 * GIB), 2048), None).unwrap(), (11 << 10, 6 << 10));
+        // Before Linux 4.16 there is no Hugetlb line: the default-size pool only.
+        assert_eq!(memory_mb(&meminfo(None, 2048), None).unwrap(), (12 << 10, 6 << 10));
+        // A cgroup limit caps what is left; a looser one changes nothing.
+        let limit = |gib: u64, avail: u64| Some(CgroupLimit { limit_bytes: gib << 30, available_bytes: avail << 30 });
+        assert_eq!(memory_mb(&meminfo(Some(5 * GIB), 2048), limit(8, 5)).unwrap(), (8 << 10, 5 << 10));
+        assert_eq!(memory_mb(&meminfo(Some(5 * GIB), 2048), limit(14, 10)).unwrap(), (11 << 10, 6 << 10));
+        // A pool larger than MemTotal (cannot happen) does not underflow.
+        assert_eq!(memory_mb(&meminfo(Some(32 * GIB), 0), None).unwrap(), (0, 0));
+        assert!(memory_mb("MemFree: 1 kB\n", None).is_err());
     }
 
     #[test]

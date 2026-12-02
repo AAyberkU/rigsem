@@ -333,13 +333,16 @@ AMD Radeon 780M APU).
   character, and such a process must not drop out of sampling.
 - **Snapshot.**
   - RAM: `MemTotal` and `MemAvailable` from `/proc/meminfo` (the kernel's own estimate of what a
-    new program can take without swapping). When rigsem runs inside a cgroup v2 with a limit (a
-    container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`), total and available are
-    lowered to the tightest limit on its cgroup path, the root of the cgroup mount included
+    new program can take without swapping). The huge page pool for hugetlbfs is taken out of
+    `MemTotal` (`Hugetlb`, or `HugePages_Total × Hugepagesize` before Linux 4.16): ordinary
+    allocations cannot use it, and `MemAvailable` already leaves it out. When rigsem runs inside
+    a cgroup v2 with a limit (a container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`),
+    total and available are lowered to the tightest limit on its cgroup path, the root of the cgroup mount included
     (inside a container with its own cgroup namespace the path is `/` and the container's limit
     is in that root; a host's real root has no limit file), available being the limit minus
     `memory.current` minus inactive file cache. Jobs start in that cgroup, so that is their room.
-    `ram.total_override_mb` works as on Windows.
+    The limit applies after the pool is taken out (the memory controller does not charge hugetlb
+    pages by default). `ram.total_override_mb` works as on Windows: it replaces the total as given.
   - CPUs: `available_parallelism` (rigsem's affinity mask and cgroup CPU quota).
   - GPU: NVIDIA GPUs through NVML, AMD and Intel through DRM sysfs (`/sys/class/drm/card*`).
     `adapter_id` is `pci-<slot>`. The default is a discrete adapter before an integrated one,
@@ -453,13 +456,21 @@ AMD Radeon 780M APU).
   inside the tree count once; RSS from `statm` when smaps is unreadable), its running peak is
   `peak_commit_mb`. CPU time counts every member that ever lived (`utime + stime` and the reaped
   children's `cutime + cstime` from `/proc/<pid>/stat`) without counting a child twice once its
-  parent has reaped it, and the root's `wait4` resource usage when it exited. With `with_gpu`:
+  parent has reaped it, and the root's `wait4` resource usage when it exited. A process that
+  vanishes in the same sampling interval as its parent is folded too when that parent folds
+  (a chain like make → sh → gcc → as ending between two samples reaches the surviving ancestor's
+  children time in full); an orphan reaped by init in that same interval cannot be told apart and
+  is left out. With `with_gpu`:
   NVIDIA per-process memory from the compute and graphics process lists
-  (`nvmlDeviceGetComputeRunningProcesses_v3`, `..GraphicsRunningProcesses_v3`) and per-process
+  (`nvmlDeviceGetComputeRunningProcesses_v3`, `..GraphicsRunningProcesses_v3`; drivers before
+  R510, such as the 470 legacy branch, only have `_v2`, which fills the same
+  `nvmlProcessInfo_v2_t`) and per-process
   utilisation (`nvmlDeviceGetProcessUtilization`, busiest of SM, encoder and decoder); AMD and
   Intel from DRM fdinfo of the members' open `/dev/dri` files (`drm-resident-vram`, plus GTT on
   an integrated GPU; busiest `drm-engine-*` time over the wall time). Busy % is NaN when it
-  cannot be measured.
+  cannot be measured. When the members' GPU memory cannot be read (NVML does not start, or has
+  neither process list), the sample sets `vram_unmeasured` instead of reporting 0 VRAM; a
+  runtime-suspended GPU is used by nobody and reads a measured 0.
 - **Job::wait_timeout.** Non-blocking `wait4(WNOHANG)` every 20 ms. A normal exit gives its code,
   a death by signal gives 128 + signal.
 - **resolve_program.** As on macOS: a name with a `/` is used as given, else `PATH` in order for a
@@ -700,7 +711,8 @@ section talks about the remaining runs.
 - `--override`: use declared values; missing ones fall back to history, then defaults.
   Source `override`.
 - History present (≥ 1 run): `ram = p90(peak_ram_mb) * headroom`,
-  `vram = p90(peak_vram_mb) * headroom` (0 when the p90 is below 64 MiB),
+  `vram = p90(peak_vram_mb) * headroom` (0 when the p90 is below 64 MiB; a run with
+  `vram_measured = false` counts with `max(peak_vram_mb, planned.vram_mb)`),
   `cpu = ceil(p90(avg_cores) * headroom)` clamped to 1..logical (use 1..=1024 here; the admission
   clamps exclusive), `gpu = Heavy if most runs were gpu_heavy, else Light if p90 vram > 0 or any
   avg_gpu_util >= 5, else None`. A run with `gpu_measured = false` votes with its `planned.gpu`
@@ -759,7 +771,8 @@ section talks about the remaining runs.
    `... spilled 0.9 GB of VRAM into system RAM (runs slower)`.
 7. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
    gpu_heavy = avg_gpu_util >= heavy_threshold_percent, gpu_measured = at least one finite GPU
-   sample, overuse flag), and unless `--quiet` or
+   sample, vram_measured = no GPU sample with `vram_unmeasured` (stored only when false), overuse
+   flag), and unless `--quiet` or
    `output.summary = false` print one line:
    `rigsem: done <kind> in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB, GPU 71% heavy;
    reserved RAM 2.0 GB, CPU 4, VRAM 2.0 GB (from history)`. Omit GPU parts when unused. When the

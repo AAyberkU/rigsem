@@ -101,6 +101,7 @@ fn record(kind: &str, finished_at_ms: i64) -> RunRecord {
         avg_gpu_util: 71.0,
         gpu_heavy: true,
         gpu_measured: true,
+        vram_measured: true,
         overuse: false,
         limit_hit: None,
         timed_out: false,
@@ -452,6 +453,19 @@ fn runs_recorded_before_gpu_measured_read_as_measured() {
     let mut ledger = db.open();
     ledger.record_run(&RunRecord { gpu_measured: false, ..record("a", NOW) }).unwrap();
     assert!(!ledger.runs_for_kind("a", 1).unwrap()[0].gpu_measured);
+}
+
+#[test]
+fn vram_measured_is_written_only_when_false() {
+    // Records stay as they were where VRAM is always measured (Windows, macOS, most Linux).
+    let measured = serde_json::to_value(record("a", NOW)).unwrap();
+    assert!(measured.get("vram_measured").is_none());
+    let back: RunRecord = serde_json::from_value(measured).unwrap();
+    assert!(back.vram_measured);
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    ledger.record_run(&RunRecord { vram_measured: false, ..record("a", NOW) }).unwrap();
+    assert!(!ledger.runs_for_kind("a", 1).unwrap()[0].vram_measured);
 }
 
 #[test]
