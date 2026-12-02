@@ -13,9 +13,11 @@ may change between minor versions; every such change is listed here.
   `cat > NOTES.md <<'EOF'` whose text had a line `cargo build --release` got the heavy advice,
   and with `bypassPermissions` the file write ran through `rigsem run --kind cargo:build`, could
   wait in the queue, and taught `cargo:build` a run of almost nothing. The lines after a `<<`,
-  `<<'EOF'` or `<<-EOF` operator, up to the delimiter, are now skipped, unless a shell on that
-  line reads them (`bash <<'EOF'`, `cat <<EOF | sh`): then they are commands as before. A
-  here-string `<<<` and a shift inside `((...))` (`$((1<<n))`) are not here-documents.
+  `<<'EOF'` or `<<-EOF` operator, up to the delimiter, are now skipped when no shell appears on
+  that line (`cat > file`, `tee`, `python3 -`). With any shell on it (`bash <<'EOF'`,
+  `cat <<EOF | sh`, `timeout 600 bash`, `ssh host sh -s`, `sudo -i`) the body is still read as
+  commands, as before. A here-string `<<<` and a shift inside `((...))` (`$((1<<n))`) are not
+  here-documents.
 
 ## [0.3.1] - 2026-11-30
 

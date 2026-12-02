@@ -78,7 +78,7 @@ pub fn split_commands(cmd: &str) -> Vec<String> {
                     flush(&mut cur, &mut out);
                     let line: String = chars[line_start..i].iter().collect();
                     let (end, bodies) = skip_heredoc_bodies(&chars, i + 1, &mut heredocs);
-                    if line_feeds_a_shell(&line) {
+                    if line_may_feed_a_shell(&line) {
                         for (a, b) in bodies {
                             out.extend(split_commands(&chars[a..b].iter().collect::<String>()));
                         }
@@ -194,37 +194,22 @@ fn skip_heredoc_bodies(chars: &[char], start: usize, heredocs: &mut Vec<(String,
     (pos, bodies)
 }
 
-/// Does a simple command of this line run a shell that reads its script from standard input
-/// (`bash`, `sh -s`, `... | sh`; not `bash -c ...` or `bash script.sh`)? Then a here-document
-/// on the line is its script.
-fn line_feeds_a_shell(line: &str) -> bool {
+/// Could a shell on this line read a here-document of the line as its script? Any shell word
+/// on the line counts (`bash <<EOF`, `cat <<EOF | sh`, `timeout 600 bash`, `/usr/bin/env bash`,
+/// `docker exec -i c bash`, `ssh host sh -s`, `su user`, `sudo -i`, `"$SHELL"`), so the body is
+/// skipped only when the line clearly feeds it to something else (`cat > file`, `tee`,
+/// `python3 -`): for anything else rigsem keeps reading the body as commands, as it always did.
+fn line_may_feed_a_shell(line: &str) -> bool {
     split_commands(line).iter().any(|seg| {
-        let all: Vec<String> = words(seg).into_iter().filter(|w| !w.starts_with('<')).collect();
-        let ws = strip_prefixes(&all);
-        let Some((first, args)) = ws.split_first() else { return false };
-        if !matches!(program_stem(first).as_str(), "bash" | "sh" | "zsh" | "dash" | "ksh") {
-            return false;
-        }
-        // Options up to the first other word: `-c` takes the script from the arguments, `-s`
-        // reads standard input even with arguments, a first other word is a script file.
-        let (mut stdin, mut i) = (false, 0);
-        while let Some(a) = args.get(i) {
-            if a == "--" {
-                i += 1;
-                break;
-            }
-            if a.starts_with("--") {
-                i += 1;
-                continue;
-            }
-            let Some(cluster) = a.strip_prefix('-').or_else(|| a.strip_prefix('+')) else { break };
-            if a.starts_with('-') && cluster.contains('c') {
-                return false;
-            }
-            stdin |= a.starts_with('-') && cluster.contains('s');
-            i += if cluster.contains(['o', 'O']) { 2 } else { 1 };
-        }
-        stdin || i >= args.len()
+        let ws = words(seg);
+        let sudo_shell = ws.first().is_some_and(|w| program_stem(w) == "sudo")
+            && ws.iter().any(|w| matches!(w.as_str(), "-i" | "-s" | "--login" | "--shell"));
+        sudo_shell
+            || ws.iter().any(|w| {
+                matches!(program_stem(w).as_str(), "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" | "su")
+                    || w.contains("$SHELL")
+                    || w.contains("${SHELL}")
+            })
     })
 }
 
@@ -491,10 +476,18 @@ mod tests {
         assert_eq!(sp("bash <<'EOF'\nset -e\ncargo build\nEOF\nls"), ["bash <<'EOF'", "set -e", "cargo build", "ls"]);
         assert_eq!(sp("cat <<EOF | sh\ncargo test\nEOF"), ["cat <<EOF", "sh", "cargo test"]);
         assert_eq!(sp("sh -s -- x <<EOF\nmake\nEOF"), ["sh -s -- x <<EOF", "make"]);
-        // Not read by a local shell: a script file, `-c`, a remote shell, an interpreter.
-        assert_eq!(sp("bash run.sh <<EOF\nmake\nEOF"), ["bash run.sh <<EOF"]);
-        assert_eq!(sp("bash -c 'cat' <<EOF\nmake\nEOF"), ["bash -c 'cat' <<EOF"]);
-        assert_eq!(sp("ssh pi sh -s <<EOF\nmake -j4\nEOF"), ["ssh pi sh -s <<EOF"]);
+        // Any shell on the line may read it: kept as commands (as before this change).
+        assert_eq!(sp("timeout 600 bash <<'EOF'\ncargo build\nEOF"), ["timeout 600 bash <<'EOF'", "cargo build"]);
+        assert_eq!(sp("sudo -u bob bash <<EOF\nmake -j8\nEOF"), ["sudo -u bob bash <<EOF", "make -j8"]);
+        assert_eq!(sp("/usr/bin/env bash <<EOF\nmake\nEOF"), ["/usr/bin/env bash <<EOF", "make"]);
+        assert_eq!(sp("zsh --emulate sh <<EOF\nmake\nEOF"), ["zsh --emulate sh <<EOF", "make"]);
+        assert_eq!(sp("docker exec -i c bash <<EOF\nmake\nEOF"), ["docker exec -i c bash <<EOF", "make"]);
+        assert_eq!(sp("ssh pi sh -s <<EOF\nmake\nEOF"), ["ssh pi sh -s <<EOF", "make"]);
+        assert_eq!(sp("sudo -i <<EOF\nmake\nEOF"), ["sudo -i <<EOF", "make"]);
+        assert_eq!(sp("\"$SHELL\" <<EOF\nmake\nEOF"), ["\"$SHELL\" <<EOF", "make"]);
+        // No shell on the line: input to a file or another program, skipped.
+        assert_eq!(sp("cat > build.sh <<EOF\nmake\nEOF"), ["cat > build.sh <<EOF"]);
+        assert_eq!(sp("tee run.sh <<EOF\nmake\nEOF"), ["tee run.sh <<EOF"]);
         assert_eq!(sp("python3 - <<EOF\nmake = 1\nEOF"), ["python3 - <<EOF"]);
     }
 
