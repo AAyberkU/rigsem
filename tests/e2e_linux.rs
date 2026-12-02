@@ -104,11 +104,38 @@ fn run_passes_through_stdout_and_exit_code() {
     assert!(err.contains("oops") && err.contains("rigsem: done") && err.contains("exit 7"), "{err}");
 }
 
+/// The Windows window flags and config key are accepted and change nothing here.
+#[test]
+fn windows_focus_flags_are_no_ops() {
+    let home = Home::new("focus", "[windows]\nbackground_windows = false\n");
+    for flag in ["--focus", "--no-focus"] {
+        let out = home.output(&["run", "--quiet", flag, "--", "sh", "-c", "echo hi; exit 4"]);
+        assert_eq!(out.status.code(), Some(4), "{flag}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "hi\n", "{flag}");
+    }
+}
+
 #[test]
 fn run_missing_program_exits_127() {
     let home = Home::new("missing", "");
     let out = home.output(&["run", "--", "rigsem-no-such-program"]);
     assert_eq!(out.status.code(), Some(127));
+    // A directory is not a program either.
+    let out = home.output(&["run", "--", home.dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(127), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("rigsem: error: program not found"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn run_of_a_file_without_execute_bit_says_why_once() {
+    let home = Home::new("noexec", "");
+    let file = home.dir.join("notes.txt");
+    std::fs::write(&file, "x").unwrap();
+    let out = home.output(&["run", "--", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert_eq!(err.matches("cannot start").count(), 1, "{err}");
+    assert!(err.contains("Permission denied"), "{err}");
 }
 
 #[test]

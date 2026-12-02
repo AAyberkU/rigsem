@@ -5,19 +5,24 @@
 //! - `gpu`: GPU busy % and memory from IOKit (no root).
 //! - `gpu_limit`: the GPU working-set limit (sysctl, else Metal through the Objective-C runtime).
 //! - `probe`: machine snapshot (RAM, CPUs, the Apple GPU) and game detection.
+//! - `power`: thermal pressure, power source, battery charge and Low Power Mode (for `[power]`).
 //! - `job`: spawning a child with soft background priorities and sampling its process tree.
+//! - `awake`: the power assertion that keeps the Mac awake while a job runs (on by default).
 //! - `doctor`: `rigsem doctor` checks and the GPU entry.
 //!
 //! Apple Silicon has one pool of unified memory, so the GPU is reported as an integrated
 //! adapter: VRAM requests are charged to RAM by the admission rules.
 
+mod awake;
 mod doctor;
 mod gpu;
 mod gpu_limit;
 mod job;
+mod power;
 mod probe;
 mod process;
 
+pub use awake::KeepAwake;
 pub use doctor::{doctor, list_gpus};
 pub use gpu_limit::working_set_limit_mb as gpu_working_set_limit_mb;
 pub use job::{Job, plain_command};

@@ -25,6 +25,10 @@ CPU, RAM and VRAM instead of freezing the machine.
   information only.
 - A job may wait or run longer than your tool timeout (often 10 minutes). Start long jobs in the
   background and poll their output.
+- Windows: job windows open minimised and unfocused by default. Pass `--focus` when the window
+  must be visible or focused: showing an app or game to the user, a headed browser or game that
+  must render on screen for screenshots or tests, anything that relies on being the foreground
+  window. Minimised windows may not render (browsers throttle hidden windows).
 - `rigsem status` shows what runs and waits. `rigsem plan -- <cmd>` shows what a run would
   reserve. `rigsem history` shows what kinds of jobs were measured.
 ````

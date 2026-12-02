@@ -350,6 +350,8 @@ mod tests {
         let c = cfg();
         for cmd in [
             "rigsem run -- cargo build",
+            "rigsem run --focus -- cargo run",
+            "rigsem run --no-focus --kind k -- npm test",
             "C:\\tools\\rigsem.exe run -- make",
             "& 'C:\\Program Files\\rigsem\\rigsem.exe' run -- cargo build",
             "bash -c 'rigsem run -- make'",
