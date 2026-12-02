@@ -6,35 +6,54 @@ use super::probe::{cgroup_limit, physical_memory_mb};
 use super::process::memory_bytes;
 use super::scope;
 use super::{logical_cpus, nvml, read};
+use crate::config::Config;
 use crate::platform::Check;
 use anyhow::{Context, Result};
 
-pub fn doctor() -> Vec<Check> {
+pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check()];
     let adapters = gpu::adapters();
-    let selected = gpu::select(adapters.clone(), None).map(|a| a.slot);
-    if adapters.is_empty() {
-        checks.push(check("gpu", Ok("no supported GPU found; VRAM requests count as RAM".into())));
-    }
-    for a in &adapters {
-        let kind = if a.info.integrated { "integrated" } else { "discrete" };
-        let mark = if selected.as_deref() == Some(a.slot.as_str()) { ", default" } else { "" };
-        let memory = if a.vendor == Vendor::Nvidia && a.info.dedicated_total_mb == 0 {
-            "memory unknown while it sleeps".to_string()
-        } else {
-            format!("{} dedicated", gb(a.info.dedicated_total_mb))
-        };
-        let detail = format!("{}: {memory}, {kind}{mark} ({})", a.info.name, a.info.adapter_id);
-        checks.push(check("gpu", Ok(detail)));
-    }
+    let (gpu_lines, selected) = gpu_section(&adapters, cfg.vram.adapter.as_deref());
+    checks.extend(gpu_lines);
     if let Some(c) = nvml_check(&adapters) {
         checks.push(c);
     }
     checks.push(gpu_load_check(adapters.iter().find(|a| selected.as_deref() == Some(a.slot.as_str()))));
     checks.push(process_check());
     checks.push(priority_check());
-    checks.push(scope_check());
+    checks.push(scope_check(&cfg.linux));
     checks
+}
+
+/// The GPU lines of `doctor` and the slot of the adapter rigsem manages: the choice `Probe::new`
+/// makes from `[vram] adapter`, with a warning when that setting matches nothing.
+fn gpu_section(adapters: &[gpu::Adapter], wanted: Option<&str>) -> (Vec<Check>, Option<String>) {
+    let chosen = gpu::select(adapters.to_vec(), wanted);
+    let selected = chosen.as_ref().map(|a| a.slot.clone());
+    let mut lines = gpu_checks(adapters, selected.as_deref());
+    let names = adapters.iter().map(|a| a.info.name.as_str());
+    lines.extend(crate::platform::adapter_warning(wanted, names, chosen.as_ref().map(|a| a.info.name.as_str())));
+    (lines, selected)
+}
+
+/// One check per adapter, the selected one marked `default`.
+fn gpu_checks(adapters: &[gpu::Adapter], selected: Option<&str>) -> Vec<Check> {
+    if adapters.is_empty() {
+        return vec![check("gpu", Ok("no supported GPU found; VRAM requests count as RAM".into()))];
+    }
+    adapters
+        .iter()
+        .map(|a| {
+            let kind = if a.info.integrated { "integrated" } else { "discrete" };
+            let mark = if selected == Some(a.slot.as_str()) { ", default" } else { "" };
+            let memory = if a.vendor == Vendor::Nvidia && a.info.dedicated_total_mb == 0 {
+                "memory unknown while it sleeps".to_string()
+            } else {
+                format!("{} dedicated", gb(a.info.dedicated_total_mb))
+            };
+            check("gpu", Ok(format!("{}: {memory}, {kind}{mark} ({})", a.info.name, a.info.adapter_id)))
+        })
+        .collect()
 }
 
 fn check(name: &str, result: Result<String>) -> Check {
@@ -97,7 +116,7 @@ fn nvml_check(adapters: &[gpu::Adapter]) -> Option<Check> {
     Some(check("nvml", Ok(format!("driver {driver}, {procs}"))))
 }
 
-/// How a job's GPU memory and busy % are measured on the default adapter (informational).
+/// How a job's GPU memory and busy % are measured on the selected adapter (informational).
 fn gpu_load_check(selected: Option<&gpu::Adapter>) -> Check {
     let Some(a) = selected else { return check("gpu-load", Ok("skipped (no GPU)".into())) };
     let detail = match a.vendor {
@@ -145,12 +164,7 @@ fn priority_check() -> Check {
 
 /// The optional systemd scope (`linux.systemd_scope`): whether it can be used here, and on a
 /// systemd desktop with it off, a hint to turn it on. Never a failure: without it jobs use nice.
-fn scope_check() -> Check {
-    let cfg = crate::config::Paths::resolve()
-        .ok()
-        .and_then(|p| crate::config::Config::load(&p.config_file).ok())
-        .unwrap_or_default()
-        .linux;
+fn scope_check(cfg: &crate::config::LinuxConfig) -> Check {
     let on = cfg.systemd_scope;
     let unused = |why: String| {
         let prefix = if on { "linux.systemd_scope is on but not used here" } else { "not available" };
@@ -281,9 +295,41 @@ mod tests {
         assert_eq!(dev_major_minor(0x10_082c), (8, 300));
     }
 
+    fn adapter(slot: &str, vendor: Vendor, name: &str, mb: u64, integrated: bool) -> gpu::Adapter {
+        gpu::Adapter {
+            slot: slot.into(),
+            vendor,
+            info: crate::types::GpuInfo { name: name.into(), adapter_id: slot.into(), dedicated_total_mb: mb, integrated },
+        }
+    }
+
+    #[test]
+    fn doctor_marks_the_configured_adapter() {
+        let list = vec![
+            adapter("0000:01:00.0", Vendor::Nvidia, "NVIDIA RTX", 8188, false),
+            adapter("0000:05:00.0", Vendor::Amd, "AMD Radeon 780M", 512, true),
+        ];
+        let defaults = |lines: &[Check]| -> Vec<String> {
+            lines.iter().filter(|c| c.detail.contains(", default")).map(|c| c.detail.clone()).collect()
+        };
+        let (lines, slot) = gpu_section(&list, None);
+        assert!(defaults(&lines).len() == 1 && defaults(&lines)[0].starts_with("NVIDIA RTX"));
+        assert_eq!(slot.as_deref(), Some("0000:01:00.0"));
+        assert!(lines.iter().all(|c| c.name == "gpu"), "no warning without a setting: {lines:?}");
+        let (lines, slot) = gpu_section(&list, Some("radeon"));
+        assert!(defaults(&lines).len() == 1 && defaults(&lines)[0].starts_with("AMD Radeon"), "{lines:?}");
+        assert_eq!(slot.as_deref(), Some("0000:05:00.0"));
+        assert!(lines.iter().all(|c| c.name == "gpu"));
+        // A setting that matches nothing falls back to the default and says so.
+        let (lines, slot) = gpu_section(&list, Some("yok"));
+        assert_eq!(slot.as_deref(), Some("0000:01:00.0"));
+        let warn = lines.iter().find(|c| c.name == "vram adapter").expect("a warning line");
+        assert!(warn.detail.contains("\"yok\" matches no GPU") && warn.detail.contains("NVIDIA RTX"), "{warn:?}");
+    }
+
     #[test]
     fn doctor_reports() {
-        let checks = super::doctor();
+        let checks = super::doctor(&Config::default());
         for c in &checks {
             eprintln!("{} {}: {}", if c.ok { "ok  " } else { "FAIL" }, c.name, c.detail);
         }

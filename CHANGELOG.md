@@ -213,6 +213,14 @@ may change between minor versions; every such change is listed here.
   container tool). Before, any extra line read as "PID 1 is not the host's systemd" and jobs got
   nice only. A real hybrid host (`name=systemd`, or cpu, memory, io, cpuset or pids on v1) still
   falls back to nice.
+### Fixed
+
+- Linux, Windows: `rigsem doctor` ignored `[vram] adapter` when marking the default GPU and
+  describing how its load is measured; it now follows the config like a real run, and warns
+  when the setting matches no GPU.
+- Linux (AMD, Intel): the first game check of a process (a fresh `rigsem run`, `status`, `plan`)
+  only took a baseline and saw no game, so a job could start next to a busy game. It now
+  measures over about half a second.
 
 ## [0.3.1] - 2026-11-30
 
