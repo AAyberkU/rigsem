@@ -307,13 +307,34 @@ impl Paths {
                 db_file: PathBuf::from(local).join("rigsem").join("rigsem.db"),
             })
         } else {
-            let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-            let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-            let data =
-                std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local").join("share"));
-            Ok(Paths { config_file: cfg.join("rigsem").join("config.toml"), db_file: data.join("rigsem").join("rigsem.db") })
+            let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+            xdg_paths(var("XDG_CONFIG_HOME"), var("XDG_DATA_HOME"), || {
+                // `home_dir` reads HOME and, without it, the user database (getpwuid_r).
+                var("HOME").filter(|h| h.is_absolute()).or_else(std::env::home_dir)
+            })
         }
     }
+}
+
+/// macOS and Linux: `$XDG_CONFIG_HOME/rigsem/config.toml` and `$XDG_DATA_HOME/rigsem/rigsem.db`,
+/// else under `~/.config` and `~/.local/share`. The XDG spec says to ignore an empty or relative
+/// value; taking it would put the database in whatever directory rigsem runs in, a different
+/// one per project. The home directory is only needed when an XDG variable is not usable.
+fn xdg_paths(config: Option<PathBuf>, data: Option<PathBuf>, home: impl Fn() -> Option<PathBuf>) -> Result<Paths> {
+    let usable = |p: Option<PathBuf>| p.filter(|p| p.is_absolute());
+    let under_home = |rel: &[&str]| -> Result<PathBuf> {
+        let home = home().filter(|h| h.is_absolute()).context("HOME is not set and no home directory was found")?;
+        Ok(rel.iter().fold(home, |p, part| p.join(part)))
+    };
+    let config = match usable(config) {
+        Some(p) => p,
+        None => under_home(&[".config"])?,
+    };
+    let data = match usable(data) {
+        Some(p) => p,
+        None => under_home(&[".local", "share"])?,
+    };
+    Ok(Paths { config_file: config.join("rigsem").join("config.toml"), db_file: data.join("rigsem").join("rigsem.db") })
 }
 
 impl Config {
@@ -348,6 +369,25 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_paths_ignore_empty_and_relative_values() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let home = || p("/home/u");
+        let both = xdg_paths(p("/x/cfg"), p("/x/data"), home).unwrap();
+        assert_eq!(both.config_file, PathBuf::from("/x/cfg/rigsem/config.toml"));
+        assert_eq!(both.db_file, PathBuf::from("/x/data/rigsem/rigsem.db"));
+        // XDG_CONFIG_HOME= and XDG_DATA_HOME=rel: the defaults under the home directory.
+        let bad = xdg_paths(p(""), p("rel"), home).unwrap();
+        assert_eq!(bad.config_file, PathBuf::from("/home/u/.config/rigsem/config.toml"));
+        assert_eq!(bad.db_file, PathBuf::from("/home/u/.local/share/rigsem/rigsem.db"));
+        // Without a home directory, usable XDG variables are enough...
+        assert_eq!(xdg_paths(p("/x/cfg"), p("/x/data"), || None).unwrap(), both);
+        // ...and without them it is an error, also for a relative home.
+        assert!(xdg_paths(None, p("/x/data"), || None).is_err());
+        assert!(xdg_paths(None, None, || p("rel")).is_err());
+    }
 
     #[test]
     fn empty_file_is_defaults() {

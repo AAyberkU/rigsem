@@ -7,6 +7,15 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- macOS and Linux: an empty or relative `XDG_CONFIG_HOME`/`XDG_DATA_HOME` was used as given, so
+  with `XDG_DATA_HOME=` the database was `./rigsem/rigsem.db` in whatever directory rigsem ran
+  in, a separate queue per project. Such values are now ignored, as the XDG spec says.
+- macOS and Linux: without `HOME`, `rigsem run` did not start the job ("HOME is not set") even
+  with both XDG variables set. `HOME` is now only needed when an XDG variable is not usable, and
+  without it the home directory comes from the user database.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).
