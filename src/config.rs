@@ -392,6 +392,29 @@ impl WindowsConfig {
     }
 }
 
+/// How a macOS job is scheduled beyond nice +10 (`macos.qos`, `rigsem run --qos`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MacosQos {
+    /// nice +10 and the utility I/O policy only.
+    #[default]
+    Default,
+    /// Also put the job in the system's background band (`setpriority(PRIO_DARWIN_PROCESS, 0,
+    /// PRIO_DARWIN_BG)`, what `taskpolicy -b` does): the job leaves the CPU to everything else
+    /// and its disk and network I/O is throttled hard.
+    Background,
+}
+
+impl MacosQos {
+    pub fn parse(s: &str) -> Result<MacosQos, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "default" => Ok(MacosQos::Default),
+            "background" => Ok(MacosQos::Background),
+            _ => Err(format!("unknown QoS `{s}`: use default or background")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MacosConfig {
@@ -399,11 +422,15 @@ pub struct MacosConfig {
     /// idle-sleep in the middle of it. On by default. The display may still sleep. `rigsem run
     /// --no-keep-awake` turns it off for one job, `--keep-awake` on. Ignored on Windows and Linux.
     pub keep_awake: bool,
+    /// `default` (nice +10, utility I/O) or `background` (also the system background band: the
+    /// job runs about 10 to 20 times slower, and its I/O is throttled). `rigsem run --qos` sets it
+    /// for one job. Ignored on Windows and Linux.
+    pub qos: MacosQos,
 }
 
 impl Default for MacosConfig {
     fn default() -> Self {
-        Self { keep_awake: true }
+        Self { keep_awake: true, qos: MacosQos::Default }
     }
 }
 
@@ -627,6 +654,20 @@ max_run_s = 1800
     }
 
     #[test]
+    fn macos_qos_is_default_and_parses() {
+        let c = Config::default();
+        assert_eq!(c.macos.qos, MacosQos::Default);
+        let text = Config::default_toml();
+        assert!(text.contains("[macos]\nkeep_awake = true\nqos = \"default\"\n"), "{text}");
+        assert_eq!(Config::parse("[macos]\nqos = \"background\"\n").unwrap().macos.qos, MacosQos::Background);
+        assert!(Config::parse("[macos]\nqos = \"utility\"\n").is_err());
+        assert!(Config::parse("[macos]\nbackground = true\n").is_err());
+        assert_eq!(MacosQos::parse("Background"), Ok(MacosQos::Background));
+        assert_eq!(MacosQos::parse("default"), Ok(MacosQos::Default));
+        assert!(MacosQos::parse("fast").is_err());
+    }
+
+    #[test]
     fn power_rules_are_off_by_default() {
         let c = Config::default();
         assert_eq!(c.power, PowerConfig::default());
@@ -676,7 +717,7 @@ max_run_s = 1800
         assert_eq!(c.macos.wants_keep_awake(None), on);
         assert_eq!(c.macos.wants_keep_awake(Some(true)), on);
         assert!(!c.macos.wants_keep_awake(Some(false)));
-        let cfg_off = MacosConfig { keep_awake: false };
+        let cfg_off = MacosConfig { keep_awake: false, ..MacosConfig::default() };
         assert!(!cfg_off.wants_keep_awake(None));
         assert_eq!(cfg_off.wants_keep_awake(Some(true)), on);
         assert!(!cfg_off.wants_keep_awake(Some(false)));

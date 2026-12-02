@@ -5,6 +5,9 @@
 //! the child between `fork` and `exec` and are inherited by everything it starts:
 //! - CPU: nice +10 (`setpriority`), the Below Normal equivalent.
 //! - Disk: the utility I/O policy (`setiopolicy_np`), which only yields to other work under load.
+//! - Opt-in (`LaunchOptions::background_qos`): the system background band
+//!   (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`, what `taskpolicy -b` does). The job
+//!   then gets the CPU only when nothing else wants it and its I/O is throttled hard.
 //!
 //! The child stays in rigsem's process group, so a Ctrl+C at the terminal reaches it directly.
 //! Nothing here kills, suspends or caps the job, except `kill_tree` at its maximum run time
@@ -34,6 +37,9 @@ unsafe extern "C" {
     fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
 }
 
+/// Base priority of a process in the background band (`MAXPRI_THROTTLE` in the kernel).
+const BACKGROUND_BAND_PRIORITY: i32 = 4;
+
 /// How often `wait_timeout` checks whether the child has exited.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -54,6 +60,7 @@ impl Job {
     /// Start `program args` with inherited stdio, cwd and environment, applying `opts`.
     pub fn spawn(program: &Path, args: &[OsString], opts: &LaunchOptions) -> Result<Job> {
         let (nice, low_io, reset_sigint) = (opts.below_normal, opts.low_io_priority, child_should_reset_sigint());
+        let background = opts.background_qos;
         // Raising the nice value is always allowed, lowering it is not: never go below our own.
         let target = own_nice().max(BACKGROUND_NICE);
         let mut cmd = Command::new(program);
@@ -73,6 +80,10 @@ impl Job {
                 if low_io {
                     setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY);
                 }
+                if background {
+                    // Inherited by every descendant and kept across exec.
+                    libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG);
+                }
                 Ok(())
             });
         }
@@ -82,6 +93,9 @@ impl Job {
         let pid = child.id();
         if nice && !priority_applied(pid, target) {
             eprintln!("rigsem: warning: could not lower the job's priority; it runs at normal priority");
+        }
+        if background && !background_applied(pid) {
+            eprintln!("rigsem: warning: could not move the job to the background band; it runs at its normal priority");
         }
         let root = ProcId { pid, start_time: entry(pid).map_or(0, |e| e.start_time) };
         Ok(Job {
@@ -312,6 +326,24 @@ fn priority_applied(pid: u32, target: libc::c_int) -> bool {
     nice_of(pid).is_none_or(|nice| nice >= target)
 }
 
+/// The base priority of a process (0 = the caller), or None when it cannot be read. A process
+/// in the background band reports `BACKGROUND_BAND_PRIORITY`.
+fn task_priority(pid: u32) -> Option<i32> {
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let pid = if pid == 0 { std::process::id() } else { pid };
+    // SAFETY: the buffer is `size` bytes of writable memory.
+    let got = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTASKINFO, 0, task.as_mut_ptr().cast(), size) };
+    // SAFETY: proc_pidinfo filled the whole struct when it returned its size.
+    (got == size).then(|| unsafe { task.assume_init() }.pti_priority)
+}
+
+/// Is the child in the background band? A child that already exited cannot be read; that is not
+/// a failure either.
+fn background_applied(pid: u32) -> bool {
+    task_priority(pid).is_none_or(|p| p <= BACKGROUND_BAND_PRIORITY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +413,34 @@ mod tests {
     fn child_runs_at_lower_priority() {
         let mut job = sh("sleep 2");
         assert_eq!(nice_of(job.root().pid), Some(own_nice().max(BACKGROUND_NICE)));
+        assert_eq!(wait_exit(&mut job), 0);
+    }
+
+    /// The band is set between fork and exec and inherited: the job and its child are in it.
+    #[test]
+    fn background_qos_puts_the_job_tree_in_the_background_band() {
+        let opts = LaunchOptions { background_qos: true, ..LaunchOptions::default() };
+        let mut job = Job::spawn(Path::new("/bin/sh"), &["-c".into(), "sleep 3 & wait".into()], &opts).unwrap();
+        assert_eq!(task_priority(job.root().pid), Some(BACKGROUND_BAND_PRIORITY));
+        let mut child = None;
+        for _ in 0..50 {
+            child = entries().into_iter().find(|e| e.ppid == job.root().pid);
+            if child.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let child = child.expect("the job's child shows up");
+        assert_eq!(task_priority(child.pid), Some(BACKGROUND_BAND_PRIORITY));
+        assert_eq!(wait_exit(&mut job), 0);
+    }
+
+    /// Without the option the job is not moved into the band (unless rigsem itself runs in it).
+    #[test]
+    fn default_qos_keeps_the_normal_band() {
+        let own = task_priority(0).unwrap();
+        let mut job = sh("sleep 1");
+        assert_eq!(task_priority(job.root().pid), Some(own));
         assert_eq!(wait_exit(&mut job), 0);
     }
 

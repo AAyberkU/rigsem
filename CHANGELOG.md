@@ -117,6 +117,13 @@ may change between minor versions; every such change is listed here.
   still runs and RAM charging is unchanged. The value is `iogpu.wired_limit_mb` when set, else
   Metal's `recommendedMaxWorkingSetSize`, read through the Objective-C runtime (system `Metal` and
   `objc` libraries, no new crate).
+- macOS: opt-in background band, by @Bilaxten in #23: `[macos] qos = "background"` (default
+  `"default"`) and `rigsem run --qos background|default` put a job and everything it starts in the
+  system background band (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`), the closest macOS
+  has to `cpu.reserve_threads`. The job then only gets CPU that nothing else wants and its I/O is
+  throttled hard, so it runs much slower: about 10 to 20 times slower in measurements (5 to 9 % of
+  its normal speed on a mostly idle Mac); use it only for work nobody waits for. `rigsem doctor`
+  shows the setting.
 ### Fixed
 
 - macOS and Linux: an empty or relative `XDG_CONFIG_HOME`/`XDG_DATA_HOME` was used as given, so

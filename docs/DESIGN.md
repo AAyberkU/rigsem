@@ -268,8 +268,20 @@ untested.
   the child calls `setpriority(PRIO_PROCESS, 0, 10)` when `below_normal` and
   `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY)` when `low_io_priority`.
   Both are inherited by everything the job starts. The utility I/O policy only yields to other
-  work under load. Failures are ignored (fail open); if the nice value did not stick, rigsem
-  prints one warning line. `low_memory_priority` and `reserve_threads` are ignored: macOS has no
+  work under load. With `background_qos` (`macos.qos = "background"`, `rigsem run --qos
+  background`; off by default) it also calls `setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`,
+  what `taskpolicy -b` does: the job and everything it starts join the system background band
+  (base priority 4, readable with `proc_pidinfo(PROC_PIDTASKINFO)`), which survives `exec`. It
+  gets the CPU only when nothing else wants it, so it runs about 10 to 20 times slower than at
+  nice +10 (measured even on a mostly idle Mac), and its disk and network I/O is throttled hard.
+  It is a trade for a machine you work on; leave it off for a job you wait for. Admission is unchanged: a background job still
+  reserves its threads. An inline nested run inherits the band from its parent job (its own
+  `--qos` is ignored), and at the maximum run time a job in the band gets the same SIGTERM grace
+  period, though with little CPU on a busy Mac it may not finish cleaning up before the SIGKILL.
+  There is no pre-`exec` equivalent of a QoS clamp (`taskpolicy -c`; the
+  `posix_spawn` attribute is private and `Command` cannot set it), so no `utility` level exists.
+  Failures are ignored (fail open); if the nice value or the band did not stick, rigsem
+  prints one warning line each. `low_memory_priority` and `reserve_threads` are ignored: macOS has no
   per-process memory priority an unprivileged process may set, and no thread affinity. There are
   no job objects and no cgroups; the child stays in rigsem's process group. A `SIGCHLD` that
   rigsem inherited as ignored is reset to the default before the spawn: with it ignored, exited
@@ -786,7 +798,8 @@ section talks about the remaining runs.
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
    --allow-breakaway || cfg.windows.allow_breakaway, background_windows: --focus/--no-focus
    else cfg.windows.background_windows, memory_limit_mb, active_process_limit, env:
-   [RIGSEM_JOB], .. }` (see "Nested runs" and "Runaway limits").
+   [RIGSEM_JOB], background_qos: (--qos or cfg.macos.qos) == background, .. }` (see "Nested
+   runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists: in the last queue
    snapshot; on Linux also when `list_gpus` lists one the snapshot left out). Track peaks: working

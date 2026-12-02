@@ -1,7 +1,7 @@
 //! `rigsem run`: plan, queue, start, measure, release, record.
 //! See docs/DESIGN.md "Run lifecycle".
 
-use crate::config::{Config, Paths, SamplingConfig};
+use crate::config::{Config, MacosQos, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, DedupeEnqueue, Event, Ledger, NewTicket, Original, OriginalState, TicketId, TicketState};
 use crate::platform::{self, Job, LIMIT_EXIT_CODE, LaunchOptions, Probe};
@@ -47,6 +47,8 @@ pub struct RunArgs {
     /// Windows: let the job's programs start children outside its job object (also on with
     /// `windows.allow_breakaway`).
     pub allow_breakaway: bool,
+    /// macOS: scheduling of the job; overrides `macos.qos` for this job when set.
+    pub qos: Option<MacosQos>,
     /// macOS: hold a power assertion while the job runs. `None` = `macos.keep_awake` (on by
     /// default); `Some(_)` = `--keep-awake` / `--no-keep-awake`, which wins over the config.
     pub keep_awake: Option<bool>,
@@ -158,6 +160,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        background_qos: a.qos.unwrap_or(cfg.macos.qos) == MacosQos::Background,
         background_windows: a.background_windows.unwrap_or(cfg.windows.background_windows),
         memory_limit_mb: cfg.windows.memory_limit_mb(plan.resources.ram_mb),
         active_process_limit: cfg.windows.process_limit(),

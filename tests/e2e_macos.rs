@@ -266,6 +266,66 @@ fn hook_wraps_heavy_commands_with_a_posix_shell_command() {
     assert!(home.hook("pretooluse", &light).is_empty());
 }
 
+/// Base priority of a process (`proc_pidinfo(PROC_PIDTASKINFO)`, readable for any process of the
+/// same user). A process in the system background band reports 4.
+fn task_priority(pid: u32) -> i32 {
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    // SAFETY: the buffer is `size` bytes of writable memory.
+    let got = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTASKINFO, 0, task.as_mut_ptr().cast(), size) };
+    assert_eq!(got, size, "proc_pidinfo({pid}) failed");
+    // SAFETY: proc_pidinfo filled the whole struct.
+    unsafe { task.assume_init() }.pti_priority
+}
+
+fn children_of(pid: u32) -> Vec<u32> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().unwrap();
+    text(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace().map(|n| n.parse::<u32>().ok());
+            Some((f.next()??, f.next()??))
+        })
+        .filter(|&(_, ppid)| ppid == pid)
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Run a job that is a shell, which starts a shell, which runs `sleep` (job, child, grandchild)
+/// and return the base priority of the three while they run.
+fn job_tree_priorities(home: &Home, run_flags: &[&str]) -> [i32; 3] {
+    let script = "sh -c 'echo ready; exec sleep 30'; exit 0";
+    let mut args = vec!["run"];
+    args.extend_from_slice(run_flags);
+    args.extend_from_slice(&["--", "sh", "-c", script]);
+    let mut child = home.spawn_in_group(&args);
+    wait_ready(&mut child);
+    let job = *children_of(child.id()).first().expect("the job process");
+    let inner = *children_of(job).first().expect("the job's child");
+    let prios = [job, inner, *children_of(inner).first().unwrap_or(&inner)].map(task_priority);
+    // SAFETY: signals the child's own process group, which holds rigsem and the job.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGINT) };
+    finish(child);
+    prios
+}
+
+/// `--qos background` and `macos.qos = "background"` put the job and its descendants in the
+/// background band (base priority 4); `--qos default` overrides the config. The negative checks
+/// only mean something when this test itself does not run in the background band.
+#[test]
+fn background_qos_covers_the_whole_job_tree() {
+    let own = task_priority(std::process::id());
+    let off = Home::new("qos-off", "");
+    let flag = job_tree_priorities(&off, &["--qos", "background"]);
+    assert_eq!(flag, [4, 4, 4], "--qos background");
+    let on = Home::new("qos-on", "[macos]\nqos = \"background\"\n");
+    assert_eq!(job_tree_priorities(&on, &[]), [4, 4, 4], "macos.qos = background");
+    if own > 4 {
+        assert_eq!(job_tree_priorities(&off, &[]), [own; 3], "default");
+        assert_eq!(job_tree_priorities(&on, &["--qos", "default"]), [own; 3], "--qos default over config");
+    }
+}
+
 /// The `pmset -g assertions` line of a rigsem power assertion for `kind`, if one is held.
 fn awake_assertion(kind: &str) -> Option<String> {
     let out = Command::new("pmset").args(["-g", "assertions"]).output().ok()?;

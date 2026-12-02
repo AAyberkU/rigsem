@@ -156,10 +156,19 @@ fn process_check() -> Check {
 fn priority_check() -> Check {
     // SAFETY: plain syscall without pointers.
     let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    let qos = crate::config::Paths::resolve()
+        .ok()
+        .and_then(|p| crate::config::Config::load(&p.config_file).ok())
+        .map(|c| c.macos.qos)
+        .unwrap_or_default();
+    let band = match qos {
+        crate::config::MacosQos::Default => "macos.qos = default (set background to also use the system background band)",
+        crate::config::MacosQos::Background => "macos.qos = background: jobs also run in the system background band",
+    };
     check(
         "priority",
         Ok(format!(
-            "jobs run at nice +10 (or rigsem's own, if higher) with the utility I/O policy (rigsem itself: nice {nice})"
+            "jobs run at nice +10 (or rigsem's own, if higher) with the utility I/O policy (rigsem itself: nice {nice}); {band}"
         )),
     )
 }

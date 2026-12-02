@@ -35,7 +35,7 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
            [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION]
            [--dedupe] [--focus|--no-focus] [--keep-awake|--no-keep-awake]
-           -- <program> [args...]
+           [--qos default|background] -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -65,6 +65,10 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   that hangs keeps an open Mac awake, also on battery, until it ends, which is one more reason
   for `--max-time` on a job that may hang. `--no-keep-awake` lets the Mac sleep during one job,
   `--keep-awake` forces it on when the user set `keep_awake = false`.
+- `--qos background` (macOS): runs the job in the system background band so it leaves the CPU to
+  the user's apps; it then runs about 10 to 20 times slower and its disk I/O is throttled.
+  Use it only when the user asked for it or the job is not time-critical (`macos.qos` sets it for
+  all jobs).
 - `--dedupe`: when several agents start the same long job (same command, same directory, same
   clean git commit), only the first runs. The others print `rigsem: same job already running
   (pid N, started X ago), waiting for its result` and exit with its exit code.

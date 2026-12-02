@@ -1,7 +1,7 @@
 //! Command-line interface (clap). See docs/DESIGN.md "Commands".
 
 use crate::commands;
-use crate::config::{Config, Paths};
+use crate::config::{Config, MacosQos, Paths};
 use crate::hook;
 use crate::planner::{parse_duration_s, parse_gpu_class, parse_size_mb};
 use crate::runner::{self, RunArgs};
@@ -130,6 +130,10 @@ struct RunCmd {
     /// `windows.background_windows = false`). No effect on macOS and Linux.
     #[arg(long, overrides_with = "focus")]
     no_focus: bool,
+    /// macOS: `default` (nice +10) or `background` (also the system background band: yields the CPU
+    /// to everything else, throttled I/O). Overrides `macos.qos` for this job.
+    #[arg(long, value_name = "QOS", value_parser = MacosQos::parse)]
+    qos: Option<MacosQos>,
     /// If an identical job (same command, directory and clean git commit) is already queued or
     /// running, wait for it and exit with its exit code instead of running again.
     #[arg(long)]
@@ -161,6 +165,7 @@ impl RunCmd {
             },
             dedupe: self.dedupe,
             max_time_s: self.max_time,
+            qos: self.qos,
             ..self.job.into_run_args(self.command, self.quiet)
         }
     }
@@ -195,6 +200,7 @@ impl JobFlags {
             background_windows: None,
             dedupe: false,
             max_time_s: None,
+            qos: None,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
         }
@@ -326,6 +332,16 @@ mod tests {
         assert!(a.allow_breakaway);
         assert_eq!(a.program, "setup.exe");
         assert_eq!(strs(&a.args), ["--allow-breakaway"]);
+    }
+
+    #[test]
+    fn run_qos() {
+        assert_eq!(run_args(&["run", "--", "x"]).qos, None);
+        let a = run_args(&["run", "--qos", "background", "--", "make", "--qos", "default"]);
+        assert_eq!(a.qos, Some(MacosQos::Background));
+        assert_eq!(strs(&a.args), ["--qos", "default"]);
+        assert_eq!(run_args(&["run", "--qos=default", "--", "x"]).qos, Some(MacosQos::Default));
+        assert!(parse(&["run", "--qos", "utility", "--", "x"]).is_err());
     }
 
     #[test]
