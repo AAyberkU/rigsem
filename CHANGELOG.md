@@ -128,6 +128,12 @@ may change between minor versions; every such change is listed here.
   not a program.
 - A program that cannot start printed its reason twice:
   `rigsem: error: cannot start ./x: cannot start ./x: Permission denied`. Now once.
+### Fixed
+
+- A job shorter than `sampling.interval_ms` (1 s by default) was only sampled after it exited,
+  when none of its processes were left, so it was learned as 0 MB of RAM and the next run of its
+  kind reserved 64 MiB, however much it really used. Its memory is now also read at 50, 150, 350
+  and 750 ms. Example: a 0.4 s job holding a 200 MB buffer was learned as 0 MB, now 200 MB.
 
 ## [0.3.1] - 2026-11-30
 

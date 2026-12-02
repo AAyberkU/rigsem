@@ -714,7 +714,11 @@ section talks about the remaining runs.
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
-   utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`.
+   utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`. Before the first
+   full sample, memory-only samples (`sample(false)`, peaks of working set and commit) at 50,
+   150, 350 and 750 ms after the start, those that come before `interval_ms`: a job shorter than
+   the interval would otherwise be sampled only after its exit, with no live process, and be
+   learned as 0 MB. They leave CPU and GPU alone (windows that short would be noise).
 5. Runaway limit (Windows, only when configured): after the job ended, `Job::limit_hit` says
    whether a limit stopped it. If so, print `rigsem: stopped <kind>: its processes reached the job
    memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
