@@ -118,6 +118,9 @@ may change between minor versions; every such change is listed here.
   64-bit kernel reports `aarch64`. The script now runs the downloaded binary before it replaces
   anything; when it does not run, nothing is installed, the script exits 1 and says so (and
   names a 32-bit userland when that is the reason).
+- A very large `history.headroom` (for example `1e30`) made the RAM plan wrap around to 64 MiB
+  (and panicked in debug builds) instead of staying very large. Plans now saturate at 1 EiB,
+  which the existing "larger than the machine, runs alone" rule handles.
 ### Fixed
 
 - Linux: `rigsem run -- ./some-directory` exited 1 with "Permission denied" instead of 127
