@@ -252,6 +252,27 @@ const WRAPPERS: &[Wrapper] = &[
     Wrapper { name: "taskset", value_options: &[], positional: Some(is_cpu_list) },
     Wrapper { name: "stdbuf", value_options: &["-i", "--input", "-o", "--output", "-e", "--error"], positional: None },
     Wrapper { name: "caffeinate", value_options: &["-t", "-w"], positional: None },
+    Wrapper {
+        name: "xargs",
+        value_options: &[
+            "-a",
+            "--arg-file",
+            "-d",
+            "--delimiter",
+            "-E",
+            "-I",
+            "-L",
+            "--max-lines",
+            "-n",
+            "--max-args",
+            "-P",
+            "--max-procs",
+            "-s",
+            "--max-chars",
+            "--process-slot-var",
+        ],
+        positional: None,
+    },
 ];
 
 /// `600`, `1.5`, `10m`, `2h` (coreutils `timeout`).
@@ -267,7 +288,7 @@ fn is_cpu_list(w: &str) -> bool {
 
 /// Drop leading assignments, shell keywords and wrapper commands with their options
 /// (`sudo -u bob`, `env -i`, `time -p`, `nice -n 5`, `timeout -k 5 600`, `ionice -c3`,
-/// `taskset -c 0-3`, `stdbuf -oL`, `caffeinate -i`).
+/// `taskset -c 0-3`, `stdbuf -oL`, `caffeinate -i`, `xargs -P4 -I{}`).
 pub fn strip_prefixes(w: &[String]) -> &[String] {
     let mut i = 0;
     while let Some(word) = w.get(i) {
@@ -445,6 +466,8 @@ mod tests {
         assert_eq!(s("stdbuf -o L -e 0 cargo test"), ["cargo", "test"]);
         assert_eq!(s("caffeinate -i -t 3600 make"), ["make"]);
         assert_eq!(s("sudo timeout 600 nice -n 5 make"), ["make"]);
+        assert_eq!(s("xargs -P4 -I{} ffmpeg -i {} {}.webm"), ["ffmpeg", "-i", "{}", "{}.webm"]);
+        assert_eq!(s("xargs -0 -n 1 -P 8 cargo build -p"), ["cargo", "build", "-p"]);
         // Not the wrapper form: the word stays the program.
         assert_eq!(s("timeout /t 5 /nobreak"), ["timeout", "/t", "5", "/nobreak"]);
         assert_eq!(s("timeout --help"), ["timeout", "--help"]);

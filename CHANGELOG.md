@@ -10,8 +10,8 @@ may change between minor versions; every such change is listed here.
 ### Fixed
 
 - The hook missed heavy commands behind a wrapper other than `sudo`, `env`, `time` and `nice`:
-  `timeout 600 cargo build`, `ionice -c3 make`, `taskset -c 0-3 make`, `stdbuf -oL cargo test`
-  and `caffeinate -i make` were not seen as heavy and their kind was the wrapper's name
+  `timeout 600 cargo build`, `ionice -c3 make`, `taskset -c 0-3 make`, `stdbuf -oL cargo test`,
+  `caffeinate -i make` and `ls *.mp4 | xargs -P4 -I{} ffmpeg -i {} {}.webm` were not seen as heavy and their kind was the wrapper's name
   (`timeout`). These wrappers are now passed over with their options, as `sudo` was.
 - Wrapper options that take a value were read as the program: `sudo -u bob cargo build` gave
   kind `bob` and was not seen as heavy, `env -u VAR make` gave `var`, `time -o t.txt make` gave
