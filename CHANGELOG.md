@@ -198,6 +198,15 @@ may change between minor versions; every such change is listed here.
   options (configured `hook.patterns` too), and the kind leaves them out the same way:
   `npm --prefix web run build` is `npm:run:build` (was `npm:web:run`), as after `cd web`;
   `make -C build` is `make` (was `make:build`), `git -C repo status` is `git:status`.
+- Linux: a GPU job started while the laptop's NVIDIA dGPU was runtime-suspended woke the GPU, but
+  rigsem never measured its VRAM or GPU use. The queue snapshot leaves a sleeping NVIDIA GPU out
+  (its memory size is unknown), so the runner did not sample the GPU at all; and while the GPU
+  slept, a sample read as a measured 0 %. Now the job's GPU use counts as not measured until
+  rigsem measures it with the GPU awake, and is measured from then on: the GPU mean is weighted
+  only by the time after the GPU woke, not by the time it slept. A job during which the GPU never
+  wakes is recorded as `gpu_measured: false`. rigsem still never wakes a sleeping GPU itself.
+- Linux: a GPU that is `suspending`, `resuming` or in `error` (`power/runtime_status`) now counts
+  as asleep like a `suspended` one, so NVML is not called on it mid-transition.
 ### Fixed
 - Linux: `systemd_scope` works on a unified-cgroup host whose `/proc/1/cgroup` also lists a v1
   hierarchy with only network or perf controllers (for example `1:net_cls:/`, mounted by a VPN or
