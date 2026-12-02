@@ -154,7 +154,8 @@ pub fn run(a: RunArgs) -> Result<i32> {
         Ok(job) => job,
         Err(e) => {
             lease.release();
-            eprintln!("rigsem: error: cannot start {program_name}: {e:#}");
+            // The platform's error already starts with "cannot start <program>".
+            eprintln!("rigsem: error: {e:#}");
             return Ok(1);
         }
     };

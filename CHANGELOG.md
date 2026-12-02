@@ -121,6 +121,13 @@ may change between minor versions; every such change is listed here.
 - A very large `history.headroom` (for example `1e30`) made the RAM plan wrap around to 64 MiB
   (and panicked in debug builds) instead of staying very large. Plans now saturate at 1 EiB,
   which the existing "larger than the machine, runs alone" rule handles.
+### Fixed
+
+- Linux: `rigsem run -- ./some-directory` exited 1 with "Permission denied" instead of 127
+  "program not found", which DESIGN describes and macOS does. A path that is a directory is now
+  not a program.
+- A program that cannot start printed its reason twice:
+  `rigsem: error: cannot start ./x: cannot start ./x: Permission denied`. Now once.
 
 ## [0.3.1] - 2026-11-30
 
