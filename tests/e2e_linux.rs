@@ -109,6 +109,22 @@ fn run_missing_program_exits_127() {
     let home = Home::new("missing", "");
     let out = home.output(&["run", "--", "rigsem-no-such-program"]);
     assert_eq!(out.status.code(), Some(127));
+    // A directory is not a program either.
+    let out = home.output(&["run", "--", home.dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(127), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("rigsem: error: program not found"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn run_of_a_file_without_execute_bit_says_why_once() {
+    let home = Home::new("noexec", "");
+    let file = home.dir.join("notes.txt");
+    std::fs::write(&file, "x").unwrap();
+    let out = home.output(&["run", "--", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert_eq!(err.matches("cannot start").count(), 1, "{err}");
+    assert!(err.contains("Permission denied"), "{err}");
 }
 
 #[test]
