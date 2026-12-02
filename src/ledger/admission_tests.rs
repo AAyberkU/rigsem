@@ -5,6 +5,7 @@
 //! usable RAM and VRAM.
 
 use super::*;
+use crate::config::ThermalDefer;
 use crate::ledger::{Ticket, TicketState, WaitInfo};
 use crate::types::{GpuInfo, GpuSnapshot, LiveUsage, ProcId};
 
@@ -17,6 +18,7 @@ fn machine(ram_available: u64, vram_used: u64) -> SystemSnapshot {
         ram_available_mb: ram_available,
         logical_cpus: 16,
         gpu: Some(gpu(10 * GB, vram_used, false)),
+        power: Default::default(),
     }
 }
 
@@ -1083,4 +1085,117 @@ fn fits_first_counts_an_old_job_the_idle_rule_would_start() {
         c.queue.idle_admit_s = 0;
     });
     assert_eq!(go(NOW - IDLE_LIMIT_MS - 1, &off), Decision::Admit { exclusive: false });
+}
+
+// ---------------------------------------------------------------------------------------------
+// power rules ([power])
+
+fn with_power(power: PowerState) -> SystemSnapshot {
+    SystemSnapshot { power, ..idle() }
+}
+
+fn thermal(level: u8) -> PowerState {
+    PowerState { thermal_level: Some(level), ..Default::default() }
+}
+
+fn battery(percent: u8, on_battery: bool) -> PowerState {
+    PowerState { on_battery: Some(on_battery), battery_percent: Some(percent), ..Default::default() }
+}
+
+fn thermal_cfg(level: ThermalDefer) -> PowerConfig {
+    PowerConfig { defer_on_thermal: level, ..Default::default() }
+}
+
+#[test]
+fn power_hold_thermal_levels() {
+    let heavy = thermal_cfg(ThermalDefer::Heavy);
+    assert!(power_hold(&thermal(0), &heavy).is_empty());
+    assert!(power_hold(&thermal(1), &heavy).is_empty());
+    assert_eq!(power_hold(&thermal(2), &heavy), ["power: thermal pressure heavy"]);
+    assert_eq!(power_hold(&thermal(3), &heavy), ["power: thermal pressure trapping"]);
+    assert_eq!(power_hold(&thermal(4), &heavy), ["power: thermal pressure sleeping"]);
+    assert_eq!(power_hold(&thermal(1), &thermal_cfg(ThermalDefer::Moderate)), ["power: thermal pressure moderate"]);
+    assert!(power_hold(&thermal(2), &thermal_cfg(ThermalDefer::Trapping)).is_empty());
+    // Off never holds, and an unknown level never holds.
+    assert!(power_hold(&thermal(4), &thermal_cfg(ThermalDefer::Off)).is_empty());
+    assert!(power_hold(&PowerState::default(), &heavy).is_empty());
+}
+
+#[test]
+fn power_hold_battery() {
+    let cfg = PowerConfig { min_battery_percent: 20, ..Default::default() };
+    assert_eq!(power_hold(&battery(18, true), &cfg), ["power: on battery 18 % (below 20 %)"]);
+    assert!(power_hold(&battery(20, true), &cfg).is_empty());
+    assert!(power_hold(&battery(90, true), &cfg).is_empty());
+    // On AC power a low charge does not hold: the battery is charging.
+    assert!(power_hold(&battery(5, false), &cfg).is_empty());
+    // Unknown source or charge fails open; 0 turns the rule off.
+    assert!(power_hold(&PowerState { battery_percent: Some(5), ..Default::default() }, &cfg).is_empty());
+    assert!(power_hold(&PowerState { on_battery: Some(true), ..Default::default() }, &cfg).is_empty());
+    assert!(power_hold(&battery(5, true), &PowerConfig::default()).is_empty());
+}
+
+#[test]
+fn power_hold_low_power_mode_and_several_reasons() {
+    let lpm = PowerState { low_power_mode: Some(true), ..Default::default() };
+    let on = PowerConfig { defer_in_low_power_mode: true, ..Default::default() };
+    assert_eq!(power_hold(&lpm, &on), ["power: Low Power Mode is on"]);
+    assert!(power_hold(&lpm, &PowerConfig::default()).is_empty());
+    assert!(power_hold(&PowerState { low_power_mode: Some(false), ..Default::default() }, &on).is_empty());
+
+    let all =
+        PowerConfig { defer_on_thermal: ThermalDefer::Moderate, min_battery_percent: 50, defer_in_low_power_mode: true };
+    let state =
+        PowerState { thermal_level: Some(2), on_battery: Some(true), battery_percent: Some(30), low_power_mode: Some(true) };
+    assert_eq!(
+        power_hold(&state, &all),
+        ["power: thermal pressure heavy", "power: on battery 30 % (below 50 %)", "power: Low Power Mode is on"]
+    );
+}
+
+#[test]
+fn power_rules_hold_a_new_job_that_would_otherwise_start() {
+    let job = waiting(1, small(), NOW);
+    let queue = [job.clone()];
+    let snap = with_power(thermal(2));
+
+    // Nothing is on: the job starts whatever the machine reports.
+    assert_eq!(decide(&job, &queue, &[], &snap, None, &Config::default(), NOW), Decision::Admit { exclusive: false });
+
+    let cfg = cfg_with(|c| c.power.defer_on_thermal = ThermalDefer::Heavy);
+    assert_eq!(
+        decide(&job, &queue, &[], &snap, None, &cfg, NOW),
+        Decision::Wait(WaitInfo { position: 1, waiting_total: 1, reasons: vec!["power: thermal pressure heavy".into()] })
+    );
+    // The condition clears: the same job starts.
+    assert_eq!(decide(&job, &queue, &[], &with_power(thermal(1)), None, &cfg, NOW), Decision::Admit { exclusive: false });
+}
+
+#[test]
+fn power_hold_keeps_position_and_never_touches_running_jobs() {
+    let cfg = cfg_with(|c| c.power.min_battery_percent = 20);
+    let snap = with_power(battery(15, true));
+    let running = [running(1, "build", small())];
+    let queue = [waiting(2, small(), NOW - 10), waiting(3, small(), NOW)];
+    for (i, t) in queue.iter().enumerate() {
+        assert_eq!(
+            decide(t, &queue, &running, &snap, None, &cfg, NOW),
+            Decision::Wait(WaitInfo {
+                position: i as u32 + 1,
+                waiting_total: 2,
+                reasons: vec!["power: on battery 15 % (below 20 %)".into()]
+            })
+        );
+    }
+}
+
+#[test]
+fn power_hold_beats_the_idle_rule() {
+    let cfg = cfg_with(|c| c.power.defer_in_low_power_mode = true);
+    let job = waiting(1, res(4 * GB, 0, 1, GpuClass::None), NOW - IDLE_LIMIT_MS - 1);
+    let queue = [job.clone()];
+    let snap = SystemSnapshot { power: PowerState { low_power_mode: Some(true), ..Default::default() }, ..crowded() };
+    assert!(matches!(decide(&job, &queue, &[], &snap, None, &cfg, NOW), Decision::Wait(_)));
+    let calm = SystemSnapshot { power: PowerState::default(), ..snap };
+    assert!(matches!(decide(&job, &queue, &[], &calm, None, &cfg, NOW), Decision::AdmitIdle { .. }));
 }

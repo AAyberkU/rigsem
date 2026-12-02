@@ -39,8 +39,17 @@ jobs:
       - run: cargo test
 
   linux:
-    name: Linux (fmt, clippy, test)
-    runs-on: ubuntu-latest
+    name: Linux ${{ matrix.arch }} (fmt, clippy, test)
+    # Release archives are built for both; aarch64 is tested on a native ARM runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

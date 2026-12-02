@@ -23,6 +23,9 @@ pub type TicketId = i64;
 pub const MAX_RUNS_PER_KIND: u32 = 50;
 /// Events kept in total (newest win).
 pub const MAX_EVENTS: u32 = 200;
+/// How long the exit code of a `--dedupe` job stays readable for its duplicates. A duplicate
+/// reads it within one poll after the ticket goes, so this only has to outlast that.
+pub const DEDUPE_RESULT_KEEP_MS: i64 = 3_600_000;
 /// Stored command lines are cut to this many characters.
 pub const MAX_COMMAND_CHARS: usize = 200;
 
@@ -88,6 +91,35 @@ pub enum AdmitOutcome {
     Waiting(WaitInfo),
 }
 
+/// The job a duplicate waits for (`Ledger::enqueue_or_find`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Original {
+    pub ticket: TicketId,
+    /// The `rigsem run` process that owns the original's ticket.
+    pub owner: ProcId,
+    pub state: TicketState,
+    /// When the original started, or was enqueued while it still waits.
+    pub since_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DedupeEnqueue {
+    /// No identical job is queued or running: this caller's ticket was added.
+    Enqueued(TicketId),
+    /// An identical job is queued or running: nothing was added.
+    Duplicate(Original),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OriginalState {
+    /// Still queued or running.
+    Pending,
+    /// Finished and left this exit code.
+    Finished(i32),
+    /// Gone without a result (its wrapper died, or the ledger failed); run the job yourself.
+    Lost,
+}
+
 /// A stored warning (overuse, spill, ...), shown by `rigsem status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -130,25 +162,61 @@ impl Ledger {
     /// `enqueue` with an explicit enqueue time (the queue order is still insertion order;
     /// the time only feeds the starvation rule and the "waited" display).
     pub fn enqueue_at(&mut self, t: &NewTicket, enqueued_at_ms: i64) -> Result<TicketId> {
-        let command = truncate_chars(&t.command, MAX_COMMAND_CHARS);
-        self.conn
-            .execute(
-                "INSERT INTO tickets
-                     (owner_pid, owner_start, kind, command, request_json, session, state, enqueued_at, usage_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7, ?8)",
-                params![
-                    t.owner.pid,
-                    rows::start_to_sql(t.owner.start_time),
-                    t.kind,
-                    command,
-                    rows::to_json(&t.request)?,
-                    t.session,
-                    enqueued_at_ms,
-                    rows::to_json(&LiveUsage::default())?,
-                ],
-            )
-            .with_context(|| format!("cannot enqueue ticket for {}", t.kind))?;
-        Ok(self.conn.last_insert_rowid())
+        rows::insert_ticket(&self.conn, t, None, enqueued_at_ms)
+    }
+
+    /// `enqueue` for `--dedupe`: in one immediate transaction, drop stale tickets, then either
+    /// report the live ticket that carries the same `key` (and add nothing) or add this
+    /// caller's ticket with that key. Two callers with one key can never both enqueue.
+    pub fn enqueue_or_find(
+        &mut self,
+        t: &NewTicket,
+        key: &str,
+        now_ms: i64,
+        alive: &dyn Fn(&ProcId) -> bool,
+    ) -> Result<DedupeEnqueue> {
+        let tx = self.write_tx()?;
+        rows::delete_stale(&tx, alive)?;
+        if let Some(original) = rows::find_by_key(&tx, key)? {
+            tx.commit().context("cannot commit ledger cleanup")?;
+            return Ok(DedupeEnqueue::Duplicate(original));
+        }
+        let id = rows::insert_ticket(&tx, t, Some(key), now_ms)?;
+        tx.commit().context("cannot commit enqueue")?;
+        Ok(DedupeEnqueue::Enqueued(id))
+    }
+
+    /// What became of the job a duplicate waits for. Drops stale tickets first, so an original
+    /// whose wrapper and job are dead reads as `Lost`, not as `Pending` forever.
+    pub fn original_state(&mut self, ticket: TicketId, alive: &dyn Fn(&ProcId) -> bool) -> Result<OriginalState> {
+        let tx = self.write_tx()?;
+        rows::delete_stale(&tx, alive)?;
+        let state = if rows::ticket_exists(&tx, ticket)? {
+            OriginalState::Pending
+        } else {
+            match rows::dedupe_result(&tx, ticket)? {
+                Some(code) => OriginalState::Finished(code),
+                None => OriginalState::Lost,
+            }
+        };
+        tx.commit().context("cannot commit ledger cleanup")?;
+        Ok(state)
+    }
+
+    /// Leave the exit code of a `--dedupe` job for its duplicates. Call it before `release`,
+    /// so there is no moment where the ticket is gone and the result is not there yet.
+    /// Results older than `DEDUPE_RESULT_KEEP_MS` are dropped.
+    pub fn record_dedupe_result(&mut self, ticket: TicketId, exit_code: i32, now_ms: i64) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO dedupe_results (ticket_id, exit_code, finished_at) VALUES (?1, ?2, ?3)",
+            params![ticket, exit_code, now_ms],
+        )
+        .context("cannot record the dedupe result")?;
+        tx.execute("DELETE FROM dedupe_results WHERE finished_at < ?1", [now_ms - DEDUPE_RESULT_KEEP_MS])
+            .context("cannot trim dedupe results")?;
+        tx.commit().context("cannot commit the dedupe result")?;
+        Ok(())
     }
 
     /// In one immediate transaction: drop stale tickets (see `cleanup_stale`), then decide
@@ -317,6 +385,12 @@ impl Ledger {
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("cannot read events")?;
         Ok(events)
+    }
+
+    /// Is this error from another process holding the ledger lock past the busy timeout
+    /// (SQLITE_BUSY or SQLITE_LOCKED)? Such an error usually goes away on its own.
+    pub fn is_busy(e: &anyhow::Error) -> bool {
+        e.chain().any(|cause| cause.downcast_ref::<rusqlite::Error>().is_some_and(schema::is_busy))
     }
 
     /// A write transaction that takes the lock up front, so it waits on the busy timeout
