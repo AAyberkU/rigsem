@@ -17,6 +17,8 @@ pub struct Probe {
     vram_total_override_mb: Option<u64>,
     gpu: Option<GpuInfo>,
     games: Vec<String>,
+    /// The `[power]` rules; the power state is read only for the ones that are on.
+    power: crate::config::PowerConfig,
     /// Swap in use at the last `SWAP_SNAPSHOTS` snapshots, bytes, oldest first.
     swap_seen: VecDeque<u64>,
     threshold_percent: f32,
@@ -47,6 +49,7 @@ impl Probe {
             threshold_percent: cfg.gpu.game_gpu_threshold_percent,
             gpu_seen: None,
             gpu_game: None,
+            power: cfg.power.clone(),
             games: cfg.gpu.game_processes.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect(),
         })
     }
@@ -72,7 +75,13 @@ impl Probe {
             // ignores it for integrated GPUs, so it is not counted twice against RAM.
             GpuSnapshot { info, dedicated_used_mb: gpu::read().map_or(0, |g| g.memory_mb) }
         });
-        Ok(SystemSnapshot { ram_total_mb, ram_available_mb, logical_cpus: logical_cpus(), gpu })
+        let p = &self.power;
+        let power = super::power::read(
+            p.defer_on_thermal.threshold_level().is_some(),
+            p.min_battery_percent > 0,
+            p.defer_in_low_power_mode,
+        );
+        Ok(SystemSnapshot { ram_total_mb, ram_available_mb, logical_cpus: logical_cpus(), gpu, power })
     }
 
     /// Name of a running game, or None. `exclude` = PIDs of rigsem jobs (never a game). A process

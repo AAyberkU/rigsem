@@ -2,8 +2,8 @@
 //! The rules are specified in docs/DESIGN.md "Admission".
 
 use super::{Ticket, TicketState, WaitInfo};
-use crate::config::Config;
-use crate::types::{GpuClass, LiveUsage, Resources, SystemSnapshot};
+use crate::config::{Config, PowerConfig};
+use crate::types::{GpuClass, LiveUsage, PowerState, Resources, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,6 +138,11 @@ pub fn decide(
     let place = QueuePlace::of(candidate, queue, now_ms, cfg.queue.starvation_s, |older| {
         blocked_only_by_gpu(older, running, &cap, game, cfg)
     });
+    // Opt-in power rules hold every new job, whatever it needs; nothing else is worth saying then.
+    let hold = power_hold(&snap.power, &cfg.power);
+    if !hold.is_empty() {
+        return Decision::Wait(WaitInfo { position: place.position, waiting_total: place.waiting_total, reasons: hold });
+    }
     if place.held {
         reasons.push(format!("queue: {} first", count(place.older, "older job", "older jobs")));
     } else if reasons.is_empty() && place.older > 0 {
@@ -164,6 +169,26 @@ pub fn decide(
     } else {
         Decision::Wait(WaitInfo { position: place.position, waiting_total: place.waiting_total, reasons })
     }
+}
+
+/// Why the power rules (`[power]`) hold new jobs now, one reason per rule that applies. Empty
+/// when none is on or the machine reports nothing: an unknown value never holds a job.
+pub fn power_hold(power: &PowerState, cfg: &PowerConfig) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let hot = cfg.defer_on_thermal.threshold_level().zip(power.thermal_level).filter(|(min, level)| level >= min);
+    if let Some((_, level)) = hot {
+        reasons.push(format!("power: thermal pressure {}", PowerState::thermal_name(level)));
+    }
+    let low = power
+        .battery_percent
+        .filter(|p| cfg.min_battery_percent > 0 && power.on_battery == Some(true) && *p < cfg.min_battery_percent);
+    if let Some(pct) = low {
+        reasons.push(format!("power: on battery {pct} % (below {} %)", cfg.min_battery_percent));
+    }
+    if cfg.defer_in_low_power_mode && power.low_power_mode == Some(true) {
+        reasons.push("power: Low Power Mode is on".to_string());
+    }
+    reasons
 }
 
 /// The idle rule: no rigsem job runs, the candidate is the oldest waiting ticket and it has
