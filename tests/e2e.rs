@@ -418,23 +418,101 @@ fn ctrl_c_reaches_the_job() {
          sys.exit(code)\n",
     )
     .unwrap();
-    let results: Vec<(String, Option<i32>)> = [false, true]
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    // Direct, under rigsem, and inline in a nested run (rigsem inside a rigsem job).
+    let results: Vec<(String, Option<i32>)> = [&[][..], &["run", "-q", "--"], &["run", "-q", "--", rigsem, "run", "--"]]
         .into_iter()
-        .map(|wrapped| {
-            let result = home.dir.join(format!("result-{wrapped}.txt"));
-            let mut cmd = if wrapped {
-                let mut c = home.cmd(&["run", "-q", "--", python]);
-                c.arg(&child);
-                c
+        .enumerate()
+        .map(|(i, prefix)| {
+            let result = home.dir.join(format!("result-{i}.txt"));
+            let mut cmd = if prefix.is_empty() {
+                Command::new(python)
             } else {
-                let mut c = Command::new(python);
-                c.arg(&child);
+                let mut c = home.cmd(prefix);
+                c.arg(python);
                 c
             };
-            let status = cmd.arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
+            let status = cmd.arg(&child).arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
             (std::fs::read_to_string(&result).unwrap_or_default(), status.code())
         })
         .collect();
     assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
     assert_eq!(results[1], results[0], "under rigsem");
+    assert_eq!(results[2], results[0], "nested run, inline");
+}
+
+/// A run inside a job on a full machine: the inner run must not queue behind its own parent.
+#[test]
+fn nested_run_runs_inline_on_a_full_machine() {
+    // 2 GiB usable RAM: the outer job holds 1.5 GiB, so a second reservation could never start.
+    let home = Home::new(
+        "nested",
+        "[ram]
+margin_percent = 0.0
+total_override_mb = 2048
+",
+    );
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child = home
+        .cmd(&[
+            "run",
+            "--kind",
+            "e2e:outer",
+            "--ram",
+            "1536M",
+            "--",
+            rigsem,
+            "run",
+            "--kind",
+            "e2e:inner",
+            "--ram",
+            "1536M",
+            "--",
+            "cmd",
+            "/c",
+            "exit",
+            "7",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > WAIT_LIMIT {
+            let _ = child.kill();
+            panic!("nested run did not finish: the inner job queued behind its parent");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert!(err.contains("rigsem: inside job e2e:outer, running inline under its reservation"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+    assert!(err.contains("rigsem: done e2e:outer in "), "{err}");
+
+    let all = home.json(&["history", "--json"]);
+    let kinds = all["kinds"].as_array().unwrap();
+    assert!(kinds.iter().any(|k| k["kind"] == "e2e:outer" && k["runs"] == 1), "{all}");
+    assert!(!kinds.iter().any(|k| k["kind"] == "e2e:inner"), "{all}");
+}
+
+/// A copied or made-up variable is not a parent job: the run reserves like any other.
+#[test]
+fn forged_job_variable_is_ignored() {
+    let home = Home::new("forged", "");
+    let out = home
+        .cmd(&["run", "--kind", "e2e:forged", "--", "cmd", "/c", "exit", "0"])
+        .env("RIGSEM_JOB", format!("{}:1:1:e2e:fake", std::process::id()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("running inline"), "{err}");
+    assert!(err.contains("rigsem: done e2e:forged in "), "{err}");
+    let all = home.json(&["history", "--json"]);
+    assert!(all["kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "e2e:forged"), "{all}");
 }

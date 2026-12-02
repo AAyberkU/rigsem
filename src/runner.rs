@@ -6,7 +6,7 @@ use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, Event, Ledger, NewTicket, TicketId, TicketState};
 use crate::platform::{self, Job, LaunchOptions, Probe};
 use crate::types::{Declared, GpuClass, JobSample, LiveUsage, Plan, ProcId, Resources, RunRecord};
-use crate::{format, planner, shell};
+use crate::{format, nested, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
@@ -47,6 +47,10 @@ pub fn run(a: RunArgs) -> Result<i32> {
         eprintln!("rigsem: error: program not found: {program_name}");
         return Ok(127);
     };
+    // Inside a running job: no second reservation, the parent already holds one.
+    if let Some(parent) = nested::current(&paths) {
+        return run_inline(&parent, &program, &a);
+    }
     let args: Vec<String> = a.args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
     let kind = match &a.kind {
         Some(k) => planner::normalize_kind(k),
@@ -88,11 +92,17 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let waited_ms = millis(enqueued.elapsed());
     let gpu_present = gpu_present.unwrap_or_else(|| platform::list_gpus().is_ok_and(|g| !g.is_empty()));
 
+    // Every process of the job knows which job it is inside (see `nested`). Passed to the child
+    // only: rigsem's own environment stays untouched (other threads may read it).
+    let env = lease
+        .ticket
+        .map(|id| nested::ParentJob { owner: platform::current_process(), ticket: id, kind: kind.clone() }.env());
     platform::ignore_ctrl_c();
     let opts = LaunchOptions {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        env: env.into_iter().collect(),
         ..LaunchOptions::default()
     };
     let mut job = match Job::spawn(&program, &a.args, &opts) {
@@ -130,6 +140,36 @@ pub fn run(a: RunArgs) -> Result<i32> {
         lease.event(&kind, &message);
     }
     Ok(code)
+}
+
+/// A run inside a running job: start the program as a plain child of this process, under the
+/// parent's reservation. No ticket, no lock, no history row (the parent's measurement already
+/// covers this work), no priority changes (the job's own are inherited). Exit code passes through.
+/// Ctrl+C reaches the child as in a normal run: rigsem survives it and reports the child's exit.
+fn run_inline(parent: &nested::ParentJob, program: &std::path::Path, a: &RunArgs) -> Result<i32> {
+    eprintln!("rigsem: inside job {}, running inline under its reservation", parent.kind);
+    platform::ignore_ctrl_c();
+    let (key, value) = parent.env();
+    let status = match platform::plain_command(program, &a.args).env(key, value).status() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rigsem: error: cannot start {}: {e}", a.program.to_string_lossy());
+            return Ok(1);
+        }
+    };
+    Ok(exit_code(status))
+}
+
+/// The exit code of a finished child; a signal death is 128 + the signal, like a shell reports it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    status.code().unwrap_or(1)
 }
 
 /// The warning for a run the planner will not learn from (`planner::measured_almost_nothing`).
