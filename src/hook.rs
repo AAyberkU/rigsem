@@ -24,6 +24,11 @@ pub fn pre_tool_use(input_json: &str, cfg: &Config) -> Option<String> {
     if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return None;
     }
+    // Already inside a rigsem job (e.g. Claude Code started through `rigsem run`): that job holds
+    // the reservation, wrapping again would only add a second, nested run.
+    if crate::nested::inside_job() {
+        return None;
+    }
     rewrite(input_json, cfg)
 }
 
@@ -345,6 +350,8 @@ mod tests {
         let c = cfg();
         for cmd in [
             "rigsem run -- cargo build",
+            "rigsem run --focus -- cargo run",
+            "rigsem run --no-focus --kind k -- npm test",
             "C:\\tools\\rigsem.exe run -- make",
             "& 'C:\\Program Files\\rigsem\\rigsem.exe' run -- cargo build",
             "bash -c 'rigsem run -- make'",

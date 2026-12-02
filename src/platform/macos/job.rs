@@ -7,11 +7,12 @@
 //! - Disk: the utility I/O policy (`setiopolicy_np`), which only yields to other work under load.
 //!
 //! The child stays in rigsem's process group, so a Ctrl+C at the terminal reaches it directly.
-//! Nothing here kills, suspends or caps the job.
+//! Nothing here kills, suspends or caps the job, except `kill_tree` at its maximum run time
+//! (`rigsem run --max-time`).
 
 use super::gpu;
-use super::process::{child_should_reset_sigint, entries, entry, usage};
-use crate::platform::LaunchOptions;
+use super::process::{ProcessEntry, child_should_reset_sigint, entries, entry, usage};
+use crate::platform::{LaunchOptions, stop};
 use crate::types::{JobSample, ProcId};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -56,7 +57,7 @@ impl Job {
         // Raising the nice value is always allowed, lowering it is not: never go below our own.
         let target = own_nice().max(BACKGROUND_NICE);
         let mut cmd = Command::new(program);
-        cmd.args(args);
+        cmd.args(args).envs(opts.env.iter().map(|(k, v)| (k, v)));
         // SAFETY: the closure runs between fork and exec and only makes plain syscalls
         // (signal, setpriority, setiopolicy_np); it allocates nothing. Failures are ignored on
         // purpose: a job without a lowered priority still runs (fail open).
@@ -114,6 +115,40 @@ impl Job {
             }
             std::thread::sleep(POLL.min(deadline - now));
         }
+    }
+
+    /// Stop the whole tree at the job's maximum run time: SIGTERM to the root, its descendants
+    /// found now and every earlier member still alive (also after it was reparented), up to
+    /// `stop::GRACE` for them to exit, then SIGKILL to whatever is left (see `stop`). Every
+    /// process signalled once stays a victim, so a TERM-ignoring child whose parent exited is
+    /// still killed. A process that detached before any scan saw it is not found.
+    pub fn kill_tree(&mut self) -> Result<()> {
+        stop::stop_tree(stop::GRACE, |known| self.live_tree(&entries(), known), stop::send)
+    }
+
+    /// The root, every earlier member and every process in `known` that is still alive, and all
+    /// their live descendants, without zombies (nothing to signal).
+    fn live_tree(&self, all: &[ProcessEntry], known: &HashSet<ProcId>) -> HashSet<ProcId> {
+        let by_pid: HashMap<u32, &ProcessEntry> = all.iter().map(|e| (e.pid, e)).collect();
+        let mut members: HashSet<ProcId> = HashSet::new();
+        if self.exit_code.is_none()
+            && by_pid.get(&self.root.pid).is_some_and(|e| self.root.start_time == 0 || e.id() == self.root)
+        {
+            members.insert(by_pid[&self.root.pid].id());
+        }
+        let alive = |id: &&ProcId| by_pid.get(&id.pid).is_some_and(|e| e.id() == **id);
+        members.extend(self.tracked.keys().chain(known).filter(alive).copied());
+        loop {
+            let pids: HashSet<u32> = members.iter().map(|m| m.pid).collect();
+            let new: Vec<ProcId> =
+                all.iter().filter(|e| pids.contains(&e.ppid) && !pids.contains(&e.pid)).map(|e| e.id()).collect();
+            if new.is_empty() {
+                break;
+            }
+            members.extend(new);
+        }
+        members.retain(|id| !by_pid[&id.pid].zombie);
+        members
     }
 
     /// Non-blocking `wait4`: the exit code, and the CPU time of the root and its waited-for children.
@@ -221,6 +256,26 @@ impl Job {
             ..JobSample::default()
         })
     }
+}
+
+/// A plain child for a nested run (see `platform::plain_command`). rigsem ignores SIGINT while it
+/// waits (`ignore_ctrl_c`) and an ignored signal survives `exec`, so the child gets the default
+/// back, as in `Job::spawn`; the exit status is read by `Command::status`, which needs SIGCHLD.
+pub fn plain_command(program: &Path, args: &[OsString]) -> Command {
+    reset_ignored_sigchld();
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    // SAFETY: the closure runs between fork and exec; it reads an atomic and calls signal, both
+    // async-signal-safe, and allocates nothing.
+    unsafe {
+        cmd.pre_exec(|| {
+            if child_should_reset_sigint() {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// With `SIGCHLD` ignored (inherited from whoever started rigsem) exited children are reaped
