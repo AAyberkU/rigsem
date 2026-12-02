@@ -1,8 +1,18 @@
 //! A job: one child process tree inside a job object, with soft background priorities.
 //!
-//! The job object only carries a Below Normal priority-class limit and, optionally, an
-//! affinity limit. It never sets kill-on-close, silent breakaway, memory, CPU-rate or
-//! process-count limits: closing rigsem (or this handle) leaves the job running.
+//! The job object carries a Below Normal priority-class limit and, optionally, an affinity
+//! limit. It never sets kill-on-close, silent breakaway or a CPU-rate limit: closing rigsem (or
+//! this handle) leaves the job running. Two things can end a job, both off by default:
+//! - `kill_tree` (`TerminateJobObject`) at its maximum run time (`rigsem run --max-time`);
+//! - two runaway limits, a job-wide memory (commit) ceiling and an active process ceiling
+//!   (`LaunchOptions::memory_limit_mb`, `active_process_limit`). The system enforces them (a
+//!   commit past the ceiling fails, a process past the ceiling is not started). They also arrive
+//!   on a completion port that the job is associated with, and then `Job::limit_hit` reports
+//!   which one was hit and rigsem ends the job.
+//!
+//! Whichever fires first is the one reported: `kill_tree` reads the port before it ends the job
+//! and stops watching it afterwards, so a limit hit queued before the deadline wins and nothing
+//! the dying tree reports later is counted as a limit hit.
 //!
 //! Breakaway is not allowed by default, so every descendant stays in the job and job
 //! accounting covers the whole tree. When a job allows it, Git Bash (MSYS) starts every program
@@ -24,7 +34,7 @@ use super::process::{
     self, apply_background_priorities, cpu_time_ms, creation_time, is_running, memory_counters, open_process, own,
     process_entries, raw,
 };
-use crate::types::{JobSample, ProcId};
+use crate::types::{JobSample, LimitKind, ProcId};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -34,26 +44,36 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, HANDLE};
+use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_AFFINITY,
-    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
+    JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetExitCodeProcess,
-    GetProcessAffinityMask, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, STARTF_USESHOWWINDOW,
-    STARTF_USESTDHANDLES, STARTUPINFOW, STARTUPINFOW_FLAGS, SetPriorityClass, TerminateProcess,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
+    GetExitCodeProcess, GetProcessAffinityMask, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
+    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW, STARTUPINFOW_FLAGS, SetPriorityClass, TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
 use windows::core::{BOOL, HRESULT, PCWSTR};
 
 /// How often sampling looks for descendants that escaped the job object.
 const ESCAPE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// While runaway limits are on, `wait_timeout` looks at the completion port this often.
+const LIMIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` and `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT`: the windows crate
+/// does not export the message codes.
+const MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
+const MSG_JOB_MEMORY_LIMIT: u32 = 10;
 
 const MEMBER_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(
     PROCESS_QUERY_LIMITED_INFORMATION.0 | PROCESS_SYNCHRONIZE.0 | PROCESS_VM_READ.0 | PROCESS_SET_INFORMATION.0,
@@ -66,6 +86,10 @@ pub struct Job {
     root: ProcId,
     /// None when the job object could not be created or assigned; sampling then covers the root.
     job: Option<OwnedHandle>,
+    /// Completion port the job reports limit hits to; only when a runaway limit is on.
+    port: Option<OwnedHandle>,
+    /// The first runaway limit that was hit (the job is ended when it is set).
+    limit_hit: Option<LimitKind>,
     opts: LaunchOptions,
     /// Open handles of the job's members (or just the root without a job), by PID. Holding a
     /// handle keeps its PID from being reused, so a PID that stays listed is the same process.
@@ -108,6 +132,15 @@ impl Totals {
     }
 }
 
+/// A plain child for a nested run (see `platform::plain_command`). `ignore_ctrl_c` installs a
+/// handler routine, which children do not inherit: the child shares the console and gets Ctrl+C
+/// and Ctrl+Break as usual.
+pub fn plain_command(program: &Path, args: &[OsString]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
 enum GpuState {
     NotOpened,
     Open { counters: ProcessGpuCounters, adapter: Option<String> },
@@ -122,13 +155,15 @@ impl Job {
         if opts.below_normal {
             flags |= BELOW_NORMAL_PRIORITY_CLASS.0;
         }
-        let mut child = match opts.background_windows.then(|| spawn_background(program, args, flags)) {
-            Some(Ok(Some(raw))) => RootProcess::Raw(raw),
-            // Not applicable (a batch file, an argument with a NUL) or the call failed: the
+        let background = if opts.background_windows { spawn_background(program, args, flags, opts) } else { Ok(None) };
+        let mut child = match background {
+            Ok(Some(raw)) => RootProcess::Raw(raw),
+            // Not applicable (a batch file, an argument with a NUL, ...) or the call failed: the
             // normal launch below still works, only without the window hint.
-            _ => RootProcess::Std(
+            Ok(None) | Err(_) => RootProcess::Std(
                 Command::new(program)
                     .args(args)
+                    .envs(opts.env.iter().map(|(k, v)| (k, v)))
                     .creation_flags(flags)
                     .spawn()
                     .with_context(|| format!("cannot start {}", program.display()))?,
@@ -140,11 +175,12 @@ impl Job {
         // leaves no half-started process behind.
         let started = creation_time(process).and_then(|start_time| {
             let job = create_job(opts).ok().filter(|job| assign(job, process).is_ok());
+            let port = job.as_ref().filter(|_| runaway_limits(opts)).and_then(|job| watch_limits(job).ok());
             apply_background_priorities(process, opts);
             process::resume(process)?;
-            Ok((start_time, job))
+            Ok((start_time, job, port))
         });
-        let (start_time, job) = match started {
+        let (start_time, job, port) = match started {
             Ok(v) => v,
             Err(e) => {
                 abandon_suspended(&mut child, process);
@@ -156,6 +192,8 @@ impl Job {
             child,
             root,
             job,
+            port,
+            limit_hit: None,
             opts: opts.clone(),
             members: HashMap::new(),
             adopted: HashMap::new(),
@@ -176,10 +214,22 @@ impl Job {
             return Ok(self.exit_code);
         }
         // u32::MAX would mean INFINITE; the longest finite wait is one less.
-        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).min(u32::MAX - 1);
         let process = self.root_handle();
-        if !process::wait(process, ms)? {
-            return Ok(None);
+        let deadline = Instant::now() + timeout;
+        loop {
+            // With a runaway limit on, wait in short slices to notice a limit hit promptly.
+            let mut slice = deadline.saturating_duration_since(Instant::now());
+            if self.port.is_some() {
+                slice = slice.min(LIMIT_POLL_INTERVAL);
+            }
+            let ms = u32::try_from(slice.as_millis()).unwrap_or(u32::MAX).min(u32::MAX - 1);
+            if process::wait(process, ms)? {
+                break;
+            }
+            self.poll_limits();
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
         let mut code = 0u32;
         // SAFETY: valid process handle and out pointer.
@@ -189,9 +239,50 @@ impl Job {
         Ok(self.exit_code)
     }
 
+    /// Kill the whole tree: `TerminateJobObject` ends every process in the job object, and the
+    /// descendants that left it (adopted ones, found by a fresh scan first) are terminated one
+    /// by one. Used only at a job's maximum run time; a runaway limit ends the job by itself
+    /// (`poll_limits`).
+    pub fn kill_tree(&mut self) -> Result<()> {
+        // A runaway limit that fired before the deadline is the reason the job ends (see the
+        // module docs); after this, nothing on the port is counted as a limit hit.
+        self.poll_limits();
+        self.port = None;
+        // Find descendants outside the job before the job dies and their parents vanish.
+        let pids = self.member_pids().unwrap_or_default();
+        self.sync_members(&pids);
+        self.last_escape_scan = None;
+        self.track_escaped();
+        let mut failed = None;
+        match &self.job {
+            Some(job) => {
+                // SAFETY: valid job handle owned by `self`.
+                if let Err(e) = unsafe { TerminateJobObject(raw(job), 1) } {
+                    failed = Some(anyhow::Error::new(e).context("TerminateJobObject"));
+                }
+            }
+            None => {
+                // SAFETY: valid process handle with PROCESS_TERMINATE access (std and CreateProcessW give all access).
+                let _ = unsafe { TerminateProcess(self.root_handle(), 1) };
+            }
+        }
+        for m in self.adopted.values() {
+            // The tracked handle has no terminate right; open the same process again, and only
+            // when it is still the one we adopted (PIDs are reused).
+            if let Ok(h) = open_process(m.id.pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+                && creation_time(raw(&h)).is_ok_and(|t| t == m.id.start_time)
+            {
+                // SAFETY: valid handle with PROCESS_TERMINATE access.
+                let _ = unsafe { TerminateProcess(raw(&h), 1) };
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).
     /// Also applies memory/IO priority to members that joined since the last call.
     pub fn sample(&mut self, with_gpu: bool) -> Result<JobSample> {
+        self.poll_limits();
         let pids = self.member_pids()?;
         self.sync_members(&pids);
         self.track_escaped();
@@ -216,6 +307,37 @@ impl Job {
             sample.gpu_util_percent = usage.util_percent;
         }
         Ok(sample)
+    }
+
+    /// The runaway limit that stopped the job, if any. Reads the completion port once more, so
+    /// a hit queued just before the job ended is not missed.
+    pub fn limit_hit(&mut self) -> Option<LimitKind> {
+        self.poll_limits();
+        self.limit_hit
+    }
+
+    /// Read the completion port; on the first limit message end the job. The system already made
+    /// the allocation or the process start fail; ending the job stops a program that keeps going
+    /// or retries (a fork bomb, a leak that catches the failed allocation).
+    fn poll_limits(&mut self) {
+        let (Some(port), Some(job)) = (&self.port, &self.job) else { return };
+        if self.limit_hit.is_some() {
+            return;
+        }
+        while let Some(message) = next_message(raw(port)) {
+            let hit = if message == MSG_JOB_MEMORY_LIMIT {
+                LimitKind::Memory
+            } else if message == MSG_ACTIVE_PROCESS_LIMIT {
+                LimitKind::Processes
+            } else {
+                continue;
+            };
+            self.limit_hit = Some(hit);
+            // SAFETY: valid job handle. Ending the job is the point of the limit; if it fails the
+            // job runs on and the exit code still reports the hit.
+            let _ = unsafe { TerminateJobObject(raw(job), super::super::LIMIT_EXIT_CODE as u32) };
+            return;
+        }
     }
 
     fn root_handle(&self) -> HANDLE {
@@ -365,6 +487,15 @@ pub(super) fn create_job(opts: &LaunchOptions) -> Result<OwnedHandle> {
     // SAFETY: default security, no name; the returned handle is owned by `job`.
     let job = own(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.context("CreateJobObjectW")?);
     let mut limits = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    let mut memory_bytes = 0usize;
+    if let Some(mb) = opts.memory_limit_mb {
+        limits.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        memory_bytes = usize::try_from(mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = opts.active_process_limit {
+        limits.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.ActiveProcessLimit = n.max(1);
+    }
     if opts.allow_breakaway {
         limits.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     }
@@ -376,19 +507,52 @@ pub(super) fn create_job(opts: &LaunchOptions) -> Result<OwnedHandle> {
         limits.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
         limits.Affinity = mask;
     }
-    if set_basic_limits(&job, &limits).is_err() && limits.LimitFlags.0 & JOB_OBJECT_LIMIT_AFFINITY.0 != 0 {
+    if set_limits(&job, &limits, memory_bytes).is_err() && limits.LimitFlags.0 & JOB_OBJECT_LIMIT_AFFINITY.0 != 0 {
         // An enclosing job may forbid our affinity; the other limits are still worth having.
         limits.LimitFlags = JOB_OBJECT_LIMIT(limits.LimitFlags.0 & !JOB_OBJECT_LIMIT_AFFINITY.0);
         limits.Affinity = 0;
-        set_basic_limits(&job, &limits)?;
+        set_limits(&job, &limits, memory_bytes)?;
     }
     Ok(job)
 }
 
-/// Set the basic limits through the extended structure: the breakaway flag is accepted only
-/// there (the basic class rejects it with "invalid parameter").
-fn set_basic_limits(job: &OwnedHandle, limits: &JOBOBJECT_BASIC_LIMIT_INFORMATION) -> Result<()> {
-    let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { BasicLimitInformation: *limits, ..Default::default() };
+fn runaway_limits(opts: &LaunchOptions) -> bool {
+    opts.memory_limit_mb.is_some() || opts.active_process_limit.is_some()
+}
+
+/// Make the job report limit hits to a new completion port.
+fn watch_limits(job: &OwnedHandle) -> Result<OwnedHandle> {
+    // SAFETY: a port that is not bound to a file handle; the returned handle is owned by us.
+    let port = own(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }.context("CreateIoCompletionPort")?);
+    let info = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: std::ptr::null_mut(), CompletionPort: raw(&port) };
+    // SAFETY: `info` is a valid JOBOBJECT_ASSOCIATE_COMPLETION_PORT of the size passed.
+    unsafe {
+        SetInformationJobObject(
+            raw(job),
+            JobObjectAssociateCompletionPortInformation,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+        )
+    }
+    .context("SetInformationJobObject(completion port)")?;
+    Ok(port)
+}
+
+/// The next job message on the port (a `JOB_OBJECT_MSG_*` code), or None when it is empty.
+fn next_message(port: HANDLE) -> Option<u32> {
+    let (mut code, mut key, mut overlapped) = (0u32, 0usize, std::ptr::null_mut::<OVERLAPPED>());
+    // SAFETY: valid port handle and out pointers; a zero timeout never blocks.
+    unsafe { GetQueuedCompletionStatus(port, &mut code, &mut key, &mut overlapped, 0) }.ok().map(|()| code)
+}
+
+/// Set the limits through the extended structure: the breakaway flag is accepted only there
+/// (the basic class rejects it with "invalid parameter"), and so is the memory limit.
+fn set_limits(job: &OwnedHandle, limits: &JOBOBJECT_BASIC_LIMIT_INFORMATION, job_memory_bytes: usize) -> Result<()> {
+    let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: *limits,
+        JobMemoryLimit: job_memory_bytes,
+        ..Default::default()
+    };
     // SAFETY: `info` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
     unsafe {
         SetInformationJobObject(
@@ -537,44 +701,46 @@ fn show_window(opts: &LaunchOptions) -> u16 {
     if opts.background_windows { SW_SHOWMINNOACTIVE.0 as u16 } else { 0 }
 }
 
-/// A command line in the form the MSVC runtime (and std) parse back into the same arguments.
-/// None when an argument holds a NUL.
+const QUOTE: u16 = b'"' as u16;
+const BACKSLASH: u16 = b'\\' as u16;
+const SPACE: u16 = b' ' as u16;
+const TAB: u16 = b'\t' as u16;
+
+/// The command line std's `Command` builds for `program args` (not a batch file), unit for unit,
+/// so a program that reads its raw command line (cmd.exe, MSYS bash) sees no difference: the
+/// program is always quoted; an argument is quoted when it is empty or holds a space or tab; a
+/// quote is escaped with a backslash and the backslashes before it are doubled; backslashes
+/// before a closing quote are doubled. None when anything holds a NUL.
 fn command_line(program: &Path, args: &[OsString]) -> Option<Vec<u16>> {
-    const QUOTE: u16 = b'"' as u16;
-    const BACKSLASH: u16 = b'\\' as u16;
     fn push_arg(out: &mut Vec<u16>, arg: &std::ffi::OsStr) {
         let units: Vec<u16> = arg.encode_wide().collect();
-        let quote = units.is_empty() || units.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == QUOTE);
-        if !quote {
-            out.extend(units);
-            return;
+        let quote = units.is_empty() || units.iter().any(|&c| c == SPACE || c == TAB);
+        if quote {
+            out.push(QUOTE);
         }
-        out.push(QUOTE);
         let mut backslashes = 0usize;
         for c in units {
             if c == BACKSLASH {
                 backslashes += 1;
-                continue;
+            } else {
+                if c == QUOTE {
+                    out.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+                }
+                backslashes = 0;
             }
-            // Backslashes before a quote are doubled and the quote is escaped.
-            let n = if c == QUOTE { backslashes * 2 + 1 } else { backslashes };
-            out.extend(std::iter::repeat_n(BACKSLASH, n));
-            backslashes = 0;
             out.push(c);
         }
-        // Backslashes before the closing quote are doubled.
-        out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
-        out.push(QUOTE);
+        if quote {
+            out.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+            out.push(QUOTE);
+        }
     }
-    let mut line = Vec::new();
-    push_arg(&mut line, program.as_os_str());
-    // The program is always quoted, so a path with spaces cannot be split.
-    if line.first() != Some(&QUOTE) {
-        line.insert(0, QUOTE);
-        line.push(QUOTE);
-    }
+    // Like std: the program is quoted as it is (a Windows path cannot hold a quote).
+    let mut line = vec![QUOTE];
+    line.extend(program.as_os_str().encode_wide());
+    line.push(QUOTE);
     for a in args {
-        line.push(b' ' as u16);
+        line.push(SPACE);
         push_arg(&mut line, a);
     }
     if line.contains(&0) {
@@ -584,35 +750,95 @@ fn command_line(program: &Path, args: &[OsString]) -> Option<Vec<u16>> {
     Some(line)
 }
 
-fn is_batch_file(program: &Path) -> bool {
-    program
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+/// Whether `CreateProcessW` with `program` as the application name starts the same file that
+/// std's `Command::new(program)` does. Batch files do not: std runs them through `cmd.exe` with
+/// its own quoting. Nor does a bare file name (std searches PATH for it) or, for a name that
+/// does not end in `.exe`, one where std finds `<program>.exe` and runs that instead. rigsem
+/// passes a resolved path, so in practice only batch files take the normal launch.
+fn same_program_as_std(program: &Path) -> bool {
+    let name = program.as_os_str().to_string_lossy();
+    // Windows ignores trailing dots and spaces in file names ("x.bat." is x.bat).
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let ext = Path::new(trimmed).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if ext == "bat" || ext == "cmd" || !name.contains(['\\', '/']) {
+        return false;
+    }
+    if ext != "exe" {
+        let mut with_exe = program.as_os_str().to_owned();
+        with_exe.push(".exe");
+        if Path::new(&with_exe).exists() {
+            return false;
+        }
+    }
+    true
 }
 
-/// An inheritable copy of one of our standard handles, closed when dropped; None when the
-/// handle is not set (the child then gets none either, like with std).
-fn inheritable_std_handle(which: STD_HANDLE) -> Option<OwnedHandle> {
+/// The upper case of one UTF-16 unit where it maps to one unit, to compare variable names
+/// without regard to case (as Windows does).
+fn upper_unit(u: u16) -> u16 {
+    let Some(c) = char::from_u32(u32::from(u)) else { return u };
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(x), None) => u16::try_from(u32::from(x)).unwrap_or(u),
+        _ => u,
+    }
+}
+
+/// The environment block std builds for a `Command` with `envs`: `base` (our environment) with
+/// `extra` set on top, names compared without regard to case and sorted that way, each entry
+/// `name=value` NUL-terminated and the block ended by one more NUL. None when a name or value
+/// holds a NUL (std refuses those).
+fn environment_block(base: impl Iterator<Item = (OsString, OsString)>, extra: &[(OsString, OsString)]) -> Option<Vec<u16>> {
+    let mut vars: std::collections::BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)> = std::collections::BTreeMap::new();
+    for (k, v) in base.chain(extra.iter().cloned()) {
+        let name: Vec<u16> = k.encode_wide().collect();
+        let value: Vec<u16> = v.encode_wide().collect();
+        if name.contains(&0) || value.contains(&0) {
+            return None;
+        }
+        vars.insert(name.iter().copied().map(upper_unit).collect(), (name, value));
+    }
+    let mut block = Vec::new();
+    if vars.is_empty() {
+        block.push(0);
+    }
+    for (name, value) in vars.into_values() {
+        block.extend(name);
+        block.push(b'=' as u16);
+        block.extend(value);
+        block.push(0);
+    }
+    block.push(0);
+    Some(block)
+}
+
+/// An inheritable copy of one of our standard handles, closed when dropped. Ok(None) when the
+/// handle is not set (the child then gets none either, like with std); Err when it cannot be
+/// copied (std would fail there too; the caller falls back to std rather than drop the stream).
+fn inheritable_std_handle(which: STD_HANDLE) -> Result<Option<OwnedHandle>> {
     // SAFETY: plain FFI; the value is only duplicated, never closed here.
-    let h = unsafe { GetStdHandle(which) }.ok().filter(|h| !h.is_invalid() && !h.0.is_null())?;
+    let Some(h) = unsafe { GetStdHandle(which) }.ok().filter(|h| !h.is_invalid() && !h.0.is_null()) else {
+        return Ok(None);
+    };
     let mut dup = HANDLE::default();
     // SAFETY: both process handles are our own pseudo handle, `h` is valid, `dup` is a valid out pointer.
     unsafe {
         let me = GetCurrentProcess();
-        DuplicateHandle(me, h, me, &mut dup, 0, true, DUPLICATE_SAME_ACCESS).ok()?;
+        DuplicateHandle(me, h, me, &mut dup, 0, true, DUPLICATE_SAME_ACCESS).context("DuplicateHandle")?;
     }
-    Some(own(dup))
+    Ok(Some(own(dup)))
 }
 
-/// Start `program` suspended with `CreateProcessW` so that `STARTUPINFO` can carry
-/// `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE`. Stdio, working directory and environment are
-/// inherited exactly like with std, and the console is shared (no new console), so console
-/// programs behave the same. Ok(None) means "not applicable, use the normal launch": batch files
-/// (std runs those through `cmd.exe` with its own quoting) and arguments that cannot be quoted.
-fn spawn_background(program: &Path, args: &[OsString], flags: u32) -> Result<Option<RawChild>> {
-    let opts = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
-    if is_batch_file(program) {
+/// Start `program` with `CreateProcessW` so that `STARTUPINFO` can carry `STARTF_USESHOWWINDOW`
+/// and `SW_SHOWMINNOACTIVE` (std cannot set `wShowWindow`). Everything else is what std does for
+/// the normal launch: the same application name and command line, `flags` (suspended, Below
+/// Normal) plus `CREATE_UNICODE_ENVIRONMENT`, inheritable copies of our standard handles (closed
+/// here once the child holds its own), handle inheritance on, our working directory, our
+/// environment plus `opts.env`, and our console (no new console). Ok(None) means "not
+/// applicable, use the normal launch": see `same_program_as_std`, a NUL in an argument or
+/// variable, a standard handle that cannot be copied.
+fn spawn_background(program: &Path, args: &[OsString], flags: u32, opts: &LaunchOptions) -> Result<Option<RawChild>> {
+    if !same_program_as_std(program) {
         return Ok(None);
     }
     let Some(mut line) = command_line(program, args) else { return Ok(None) };
@@ -620,21 +846,34 @@ fn spawn_background(program: &Path, args: &[OsString], flags: u32) -> Result<Opt
     if application[..application.len() - 1].contains(&0) {
         return Ok(None);
     }
-    let stdin = inheritable_std_handle(STD_INPUT_HANDLE);
-    let stdout = inheritable_std_handle(STD_OUTPUT_HANDLE);
-    let stderr = inheritable_std_handle(STD_ERROR_HANDLE);
+    let environment = if opts.env.is_empty() {
+        None
+    } else {
+        match environment_block(std::env::vars_os(), &opts.env) {
+            Some(block) => Some(block),
+            None => return Ok(None),
+        }
+    };
+    let (Ok(stdin), Ok(stdout), Ok(stderr)) = (
+        inheritable_std_handle(STD_INPUT_HANDLE),
+        inheritable_std_handle(STD_OUTPUT_HANDLE),
+        inheritable_std_handle(STD_ERROR_HANDLE),
+    ) else {
+        return Ok(None);
+    };
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        dwFlags: startup_flags(&opts),
-        wShowWindow: show_window(&opts),
+        dwFlags: startup_flags(opts),
+        wShowWindow: show_window(opts),
         hStdInput: stdin.as_ref().map(raw).unwrap_or_default(),
         hStdOutput: stdout.as_ref().map(raw).unwrap_or_default(),
         hStdError: stderr.as_ref().map(raw).unwrap_or_default(),
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
-    // SAFETY: `application` and `line` are NUL-terminated and outlive the call (CreateProcessW may
-    // write into `line`, which is why it is mutable); `startup` and `info` are valid for the call.
+    // SAFETY: `application`, `line` and `environment` are NUL-terminated and outlive the call
+    // (CreateProcessW may write into `line`, which is why it is mutable); the environment block
+    // is UTF-16 as CREATE_UNICODE_ENVIRONMENT says; `startup` and `info` are valid for the call.
     unsafe {
         CreateProcessW(
             PCWSTR(application.as_ptr()),
@@ -642,8 +881,8 @@ fn spawn_background(program: &Path, args: &[OsString], flags: u32) -> Result<Opt
             None,
             None,
             true,
-            PROCESS_CREATION_FLAGS(flags),
-            None,
+            PROCESS_CREATION_FLAGS(flags | CREATE_UNICODE_ENVIRONMENT.0),
+            environment.as_ref().map(|b| b.as_ptr().cast()),
             PCWSTR::null(),
             &startup,
             &mut info,
@@ -669,22 +908,24 @@ mod tests {
         job.wait_timeout(Duration::from_secs(30)).unwrap().expect("job did not exit in 30 s")
     }
 
-    /// The window hint is only set when asked for, and the standard handles always travel.
+    /// The window hint is on by default and off on request; the standard handles always travel.
     #[test]
-    fn startup_info_carries_the_window_hint_only_on_request() {
-        let off = LaunchOptions::default();
-        assert_eq!(startup_flags(&off).0, STARTF_USESTDHANDLES.0);
-        assert_eq!(show_window(&off), 0);
-        let on = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
+    fn startup_info_carries_the_window_hint_by_default() {
+        let on = LaunchOptions::default();
+        assert!(on.background_windows);
         assert_eq!(startup_flags(&on).0, STARTF_USESTDHANDLES.0 | STARTF_USESHOWWINDOW.0);
         assert_eq!(show_window(&on), 7, "SW_SHOWMINNOACTIVE");
+        let off = LaunchOptions { background_windows: false, ..LaunchOptions::default() };
+        assert_eq!(startup_flags(&off).0, STARTF_USESTDHANDLES.0);
+        assert_eq!(show_window(&off), 0);
         // Independent of the other options.
-        let quiet = LaunchOptions { below_normal: false, background_windows: true, ..LaunchOptions::default() };
+        let quiet = LaunchOptions { below_normal: false, ..LaunchOptions::default() };
         assert_eq!(startup_flags(&quiet), startup_flags(&on));
     }
 
+    /// The same text std's `make_command_line` produces.
     #[test]
-    fn command_line_quotes_like_the_runtime_expects() {
+    fn command_line_quotes_like_std() {
         let line = |program: &str, args: &[&str]| {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             let mut l = command_line(Path::new(program), &args).unwrap();
@@ -693,28 +934,104 @@ mod tests {
         };
         assert_eq!(line(r"C:\a\p.exe", &["x", "-y"]), r#""C:\a\p.exe" x -y"#);
         assert_eq!(line(r"C:\Program Files\p.exe", &[]), r#""C:\Program Files\p.exe""#);
-        assert_eq!(line("p", &["a b", "", "c\"d"]), r#""p" "a b" "" "c\"d""#);
-        // Backslashes only matter in front of a quote.
-        assert_eq!(line("p", &[r"C:\dir\", r"C:\my dir\", r#"a\"b"#]), r#""p" C:\dir\ "C:\my dir\\" "a\\\"b""#);
+        // Quoted only for an empty argument or a space or tab; a quote alone is escaped, not quoted.
+        assert_eq!(line("p", &["a b", "", "c\"d", "t\tu"]), "\"p\" \"a b\" \"\" c\\\"d \"t\tu\"");
+        // Backslashes only matter in front of a quote, including the closing one.
+        assert_eq!(line("p", &[r"C:\dir\", r"C:\my dir\", r#"a\"b"#]), r#""p" C:\dir\ "C:\my dir\\" a\\\"b"#);
+        assert_eq!(line("p", &["\u{e7}\u{f6}k \u{1f600}"]), "\"p\" \"\u{e7}\u{f6}k \u{1f600}\"");
         assert!(command_line(Path::new("p"), &[OsString::from("a\0b")]).is_none());
     }
 
+    /// cmd.exe echoes its raw command line, so the two launches must give byte-identical output.
     #[test]
-    fn batch_files_use_the_normal_launch() {
-        assert!(is_batch_file(Path::new(r"C:\x\npm.CMD")));
-        assert!(is_batch_file(Path::new("run.bat")));
-        assert!(!is_batch_file(Path::new("run.exe")));
-        assert!(!is_batch_file(Path::new("run")));
-        assert!(spawn_background(Path::new("run.bat"), &[], 0).unwrap().is_none());
+    fn command_line_is_the_one_std_builds() {
+        let dir = std::env::temp_dir().join(format!("rigsem-job-cmdline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut outputs = Vec::new();
+        for background_windows in [true, false] {
+            let out = dir.join(format!("out-{background_windows}.txt"));
+            // An even number of quotes in the line, so the redirect is outside any quotes.
+            let words = ["/c", "echo", r#"a"b"c"#, "x y", "", r"C:\my dir\", r"tail\", r#"p\"q""#, ">"];
+            let (program, mut args) = cmd(&words);
+            args.push(out.clone().into_os_string());
+            let opts = LaunchOptions { background_windows, ..LaunchOptions::default() };
+            let mut job = Job::spawn(&program, &args, &opts).unwrap();
+            assert_eq!(matches!(job.child, RootProcess::Raw(_)), background_windows);
+            assert_eq!(wait_exit(&mut job), 0);
+            outputs.push(std::fs::read(&out).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(String::from_utf8_lossy(&outputs[0]).starts_with(r#"a\"b\"c "x y" "" "C:\my dir\\" tail\ p\\\"q\""#));
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    #[test]
+    fn only_programs_std_would_start_as_given_use_create_process() {
+        assert!(!same_program_as_std(Path::new(r"C:\x\npm.CMD")));
+        assert!(!same_program_as_std(Path::new(r"C:\x\run.bat")));
+        assert!(!same_program_as_std(Path::new(r"C:\x\run.bat. ")));
+        assert!(!same_program_as_std(Path::new("run.exe")), "bare names are searched by std");
+        assert!(same_program_as_std(Path::new(r"C:\x\run.exe")));
+        assert!(same_program_as_std(Path::new(r".\run.EXE")));
+        let cmd = resolve_program("cmd").unwrap();
+        assert!(same_program_as_std(&cmd));
+        // std runs `<name>.exe` when it exists next to a name without the .exe extension.
+        let dir = std::env::temp_dir().join(format!("rigsem-job-stdname-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tool.exe"), b"").unwrap();
+        std::fs::write(dir.join("tool"), b"").unwrap();
+        std::fs::write(dir.join("other.com"), b"").unwrap();
+        let tool = same_program_as_std(&dir.join("tool"));
+        let other = same_program_as_std(&dir.join("other.com"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!tool);
+        assert!(other);
+        let opts = LaunchOptions::default();
+        assert!(spawn_background(Path::new(r"C:\x\run.bat"), &[], 0, &opts).unwrap().is_none());
+    }
+
+    #[test]
+    fn environment_block_sets_variables_like_std() {
+        let os = |s: &str| OsString::from(s);
+        let base =
+            vec![(os("Path"), os(r"C:\bin")), (os("=C:"), os(r"C:\x")), (os("rigsem_job"), os("old")), (os("b"), os("2"))];
+        let extra = [(os("RIGSEM_JOB"), os("new")), (os("A"), os("\u{fc}"))];
+        let block = environment_block(base.into_iter(), &extra).unwrap();
+        let text = String::from_utf16(&block).unwrap();
+        // Sorted without regard to case; the later name replaces the earlier one of any case.
+        assert_eq!(text, "=C:=C:\\x\0A=\u{fc}\0b=2\0Path=C:\\bin\0RIGSEM_JOB=new\0\0");
+        assert_eq!(environment_block(std::iter::empty(), &[]).unwrap(), [0, 0]);
+        assert!(environment_block(std::iter::empty(), &[(os("X"), os("a\0b"))]).is_none());
+    }
+
+    /// Both launches pass `opts.env` on top of the inherited environment, and the
+    /// CreateProcessW one also gets the job object, its completion port and Below Normal.
+    #[test]
+    fn both_launches_pass_the_environment_and_the_job_limits() {
+        let words = ["/c", "if", "%RIGSEM_TEST_ENV%==v\u{fc}1", "if", "defined", "SystemRoot", "exit", "7"];
+        for background_windows in [true, false] {
+            let (program, args) = cmd(&words);
+            let opts = LaunchOptions {
+                background_windows,
+                memory_limit_mb: Some(4096),
+                active_process_limit: Some(50),
+                env: vec![(OsString::from("RIGSEM_TEST_ENV"), OsString::from("v\u{fc}1"))],
+                ..LaunchOptions::default()
+            };
+            let mut job = Job::spawn(&program, &args, &opts).unwrap();
+            assert_eq!(matches!(job.child, RootProcess::Raw(_)), background_windows);
+            assert!(job.job.is_some() && job.port.is_some());
+            assert_eq!(wait_exit(&mut job), 7, "background_windows = {background_windows}");
+            assert_eq!(job.limit_hit(), None);
+        }
     }
 
     /// A console program started through the CreateProcessW path still runs in the job, below
-    /// normal, with its exit code and arguments intact.
+    /// normal, with its exit code and arguments intact, and `kill_tree` ends its whole tree.
     #[test]
     fn background_windows_job_runs_and_is_measured() {
         let (program, args) = cmd(&["/c", "ping -n 2 127.0.0.1 >nul & exit 4"]);
-        let opts = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
-        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        let mut job = Job::spawn(&program, &args, &LaunchOptions::default()).unwrap();
         assert!(matches!(job.child, RootProcess::Raw(_)), "must use the CreateProcessW path");
         let sample = job.sample(false).unwrap();
         assert!(sample.procs.contains(&job.root()), "{sample:?}");
@@ -724,12 +1041,40 @@ mod tests {
         assert_eq!(unsafe { GetPriorityClass(raw(&h)) }, BELOW_NORMAL_PRIORITY_CLASS.0);
         assert_eq!(wait_exit(&mut job), 4);
         assert!(!is_alive(&job.root()));
+
+        let (program, args) = cmd(&["/c", "ping -n 30 127.0.0.1 >nul"]);
+        let mut job = Job::spawn(&program, &args, &LaunchOptions::default()).unwrap();
+        assert!(matches!(job.child, RootProcess::Raw(_)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while job.sample(false).unwrap().procs.len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        job.kill_tree().unwrap();
+        assert_eq!(wait_exit(&mut job), 1);
+        assert!(job.sample(false).unwrap().procs.is_empty());
+    }
+
+    /// A batch file takes the normal launch even with the window hint on.
+    #[test]
+    fn batch_file_takes_the_normal_launch() {
+        let dir = std::env::temp_dir().join(format!("rigsem-job-bat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("five.cmd");
+        std::fs::write(&script, "@exit /b 5\r\n").unwrap();
+        let mut job = Job::spawn(&script, &[], &LaunchOptions::default()).unwrap();
+        let std_launch = matches!(job.child, RootProcess::Std(_));
+        let code = wait_exit(&mut job);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std_launch);
+        assert_eq!(code, 5);
     }
 
     #[test]
-    fn missing_program_with_background_windows_is_an_error() {
-        let opts = LaunchOptions { background_windows: true, ..LaunchOptions::default() };
-        assert!(Job::spawn(Path::new(r"C:\no\such\program.exe"), &[], &opts).is_err());
+    fn missing_program_is_an_error_on_both_launches() {
+        for background_windows in [true, false] {
+            let opts = LaunchOptions { background_windows, ..LaunchOptions::default() };
+            assert!(Job::spawn(Path::new(r"C:\no\such\program.exe"), &[], &opts).is_err());
+        }
     }
 
     #[test]
@@ -980,5 +1325,123 @@ mod tests {
         assert_eq!(job.wait_timeout(Duration::ZERO).unwrap(), Some(0));
         assert!(peak_vram >= 2048, "peak dedicated {peak_vram} MiB");
         assert!(peak_util >= 30.0, "peak util {peak_util}");
+    }
+
+    /// A program for the limit tests below: this test binary, run with the filter `hog_helper`
+    /// plus a `hog=<MiB>` word (libtest takes extra words as filters that match nothing). Run
+    /// as an ordinary test it does nothing. With the word it commits and touches that much
+    /// memory in 10 MiB steps, then idles, like a leak that never ends.
+    #[test]
+    fn hog_helper() {
+        let Some(mb) = std::env::args().find_map(|a| a.strip_prefix("hog=").and_then(|n| n.parse::<usize>().ok())) else {
+            return;
+        };
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..mb / 10 {
+            chunks.push(vec![1u8; 10 << 20]);
+        }
+        std::thread::sleep(Duration::from_secs(60));
+        drop(chunks);
+    }
+
+    fn helper(mb: usize) -> (std::path::PathBuf, Vec<OsString>) {
+        let args = ["--exact", "platform::windows::job::tests::hog_helper", &format!("hog={mb}")];
+        (std::env::current_exe().unwrap(), args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn memory_limit_stops_a_job_that_commits_too_much() {
+        let (program, args) = helper(600);
+        let opts = LaunchOptions { memory_limit_mb: Some(200), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        let started = Instant::now();
+        let code = wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), Some(LimitKind::Memory));
+        assert!(started.elapsed() < Duration::from_secs(25), "stopped by the limit, not by the 60 s idle");
+        let after = job.sample(false).unwrap();
+        assert!(after.procs.is_empty(), "{after:?}");
+        assert!(after.peak_commit_mb <= 201, "{after:?}");
+        eprintln!("memory limit: exit code {code}, peak commit {} MiB", after.peak_commit_mb);
+    }
+
+    #[test]
+    fn memory_below_the_limit_is_left_alone() {
+        let (program, args) = helper(40);
+        let opts = LaunchOptions { memory_limit_mb: Some(400), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        // Idle for 60 s once the 40 MiB are committed: it must not be stopped meanwhile.
+        assert_eq!(job.wait_timeout(Duration::from_secs(4)).unwrap(), None);
+        assert_eq!(job.limit_hit(), None);
+        // SAFETY: valid job handle; ends the idle helper (a test cleanup, not a limit).
+        unsafe { TerminateJobObject(raw(job.job.as_ref().unwrap()), 1) }.unwrap();
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), None);
+    }
+
+    #[test]
+    fn process_limit_stops_a_job_that_starts_too_many_processes() {
+        // cmd.exe plus five pings, each running 20 s: the limit of 3 is passed at the third ping.
+        let ping = "start /b ping -n 20 127.0.0.1 >nul";
+        let script = format!("{ping} & {ping} & {ping} & {ping} & ping -n 20 127.0.0.1 >nul");
+        let (program, args) = cmd(&["/c", &script]);
+        let opts = LaunchOptions { active_process_limit: Some(3), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        let started = Instant::now();
+        // cmd.exe may give up on its own ("start" fails, exit 1) before the job is ended.
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), Some(LimitKind::Processes));
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(job.sample(false).unwrap().procs.is_empty());
+    }
+
+    /// `kill_tree` (maximum run time) and a runaway limit: the one that fired first is reported.
+    #[test]
+    fn kill_tree_reports_a_limit_hit_that_came_first_and_ignores_later_ones() {
+        // The limit fires while nobody reads the port; the deadline comes after it.
+        let (program, args) = helper(600);
+        let opts = LaunchOptions { memory_limit_mb: Some(200), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        let queued = Instant::now();
+        while job.port.as_ref().is_some_and(|p| next_message_peek(raw(p)).is_none()) {
+            assert!(queued.elapsed() < Duration::from_secs(20), "no limit message");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        job.kill_tree().unwrap();
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), Some(LimitKind::Memory));
+
+        // The deadline comes first: nothing on the port afterwards counts as a limit hit.
+        let (program, args) = helper(40);
+        let opts = LaunchOptions { memory_limit_mb: Some(400), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        assert_eq!(job.wait_timeout(Duration::from_secs(2)).unwrap(), None);
+        job.kill_tree().unwrap();
+        assert!(job.port.is_none());
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), None);
+    }
+
+    /// Whether a limit message is waiting, without taking it off the port for good: a message
+    /// that is not a limit hit is dropped, one that is goes back for `poll_limits`.
+    fn next_message_peek(port: HANDLE) -> Option<u32> {
+        loop {
+            let code = next_message(port)?;
+            if code == MSG_JOB_MEMORY_LIMIT || code == MSG_ACTIVE_PROCESS_LIMIT {
+                // SAFETY: valid port handle; posts the same code back with no overlapped data.
+                unsafe {
+                    windows::Win32::System::IO::PostQueuedCompletionStatus(port, code, 0, None).unwrap();
+                }
+                return Some(code);
+            }
+        }
+    }
+
+    #[test]
+    fn no_limits_means_no_port_and_no_hit() {
+        let (program, args) = cmd(&["/c", "exit 0"]);
+        let mut job = Job::spawn(&program, &args, &LaunchOptions::default()).unwrap();
+        assert!(job.port.is_none());
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), None);
     }
 }

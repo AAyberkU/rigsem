@@ -3,7 +3,7 @@
 use crate::commands;
 use crate::config::{Config, Paths};
 use crate::hook;
-use crate::planner::{parse_gpu_class, parse_size_mb};
+use crate::planner::{parse_duration_s, parse_gpu_class, parse_size_mb};
 use crate::runner::{self, RunArgs};
 use crate::types::{Declared, GpuClass};
 use anyhow::Result;
@@ -115,10 +115,23 @@ struct RunCmd {
     /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
     #[arg(long)]
     allow_breakaway: bool,
-    /// Windows: the job's windows open minimised and do not take focus (first window of each
-    /// process; see docs/CONFIG.md). No effect on macOS and Linux.
-    #[arg(long)]
+    /// Windows: the job's windows open normally and may take focus. By default they open
+    /// minimised without taking focus (`windows.background_windows`). No effect on macOS and Linux.
+    #[arg(long, overrides_with = "no_focus")]
+    focus: bool,
+    /// Windows: the job's windows open minimised and do not take focus (the default; also with
+    /// `windows.background_windows = false`). No effect on macOS and Linux.
+    #[arg(long, overrides_with = "focus")]
     no_focus: bool,
+    /// If an identical job (same command, directory and clean git commit) is already queued or
+    /// running, wait for it and exit with its exit code instead of running again.
+    #[arg(long)]
+    dedupe: bool,
+    /// Stop the job after this long, counted from when it starts (not from the queue), e.g.
+    /// 30m, 2h or 1h30m (a bare number means seconds). Kills the whole process tree and exits
+    /// 124. 0 = no limit. Default: `defaults.max_run_s`.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration_s)]
+    max_time: Option<u64>,
     /// The program and its arguments, passed through untouched.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<OsString>,
@@ -128,7 +141,13 @@ impl RunCmd {
     fn into_run_args(self) -> RunArgs {
         RunArgs {
             allow_breakaway: self.allow_breakaway,
-            background_windows: self.no_focus,
+            background_windows: match (self.focus, self.no_focus) {
+                (true, _) => Some(false),
+                (_, true) => Some(true),
+                _ => None,
+            },
+            dedupe: self.dedupe,
+            max_time_s: self.max_time,
             ..self.job.into_run_args(self.command, self.quiet)
         }
     }
@@ -159,7 +178,9 @@ impl JobFlags {
             session: self.session,
             quiet,
             allow_breakaway: false,
-            background_windows: false,
+            background_windows: None,
+            dedupe: false,
+            max_time_s: None,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
         }
@@ -245,15 +266,30 @@ mod tests {
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
         assert!(!a.allow_breakaway);
-        assert!(!a.background_windows);
+        assert_eq!(a.background_windows, None);
+        assert!(!a.dedupe);
     }
 
     #[test]
-    fn run_no_focus() {
+    fn run_focus_flags() {
         let a = run_args(&["run", "--no-focus", "--", "app.exe", "--no-focus"]);
-        assert!(a.background_windows);
+        assert_eq!(a.background_windows, Some(true));
         assert_eq!(a.program, "app.exe");
         assert_eq!(strs(&a.args), ["--no-focus"]);
+        let a = run_args(&["run", "--focus", "--", "app.exe", "--focus"]);
+        assert_eq!(a.background_windows, Some(false));
+        assert_eq!(strs(&a.args), ["--focus"]);
+        // Both given: the last one wins.
+        assert_eq!(run_args(&["run", "--no-focus", "--focus", "--", "x"]).background_windows, Some(false));
+        assert_eq!(run_args(&["run", "--focus", "--no-focus", "--", "x"]).background_windows, Some(true));
+    }
+
+    #[test]
+    fn run_dedupe() {
+        let a = run_args(&["run", "--dedupe", "--", "cargo", "test", "--dedupe"]);
+        assert!(a.dedupe);
+        assert_eq!(a.program, "cargo");
+        assert_eq!(strs(&a.args), ["test", "--dedupe"]);
     }
 
     #[test]
@@ -262,6 +298,18 @@ mod tests {
         assert!(a.allow_breakaway);
         assert_eq!(a.program, "setup.exe");
         assert_eq!(strs(&a.args), ["--allow-breakaway"]);
+    }
+
+    #[test]
+    fn run_max_time() {
+        assert_eq!(run_args(&["run", "--", "x"]).max_time_s, None);
+        assert_eq!(run_args(&["run", "--max-time", "30m", "--", "x"]).max_time_s, Some(1800));
+        assert_eq!(run_args(&["run", "--max-time", "1h30m", "--", "x"]).max_time_s, Some(5400));
+        assert_eq!(run_args(&["run", "--max-time", "0", "--", "x"]).max_time_s, Some(0));
+        // After `--` it belongs to the job.
+        let a = run_args(&["run", "--", "x", "--max-time", "5m"]);
+        assert_eq!((a.max_time_s, strs(&a.args)), (None, vec!["--max-time", "5m"]));
+        assert!(parse(&["run", "--max-time", "soon", "--", "x"]).is_err());
     }
 
     #[test]

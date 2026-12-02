@@ -3,8 +3,12 @@
 rigsem is a local resource semaphore for AI coding agents. Heavy jobs (builds, level generation,
 local AI models, video encodes) run through `rigsem run`. Each job reserves CPU threads, RAM and
 VRAM; when the machine is full the job waits in a queue until enough is free. rigsem never rejects,
-kills, suspends or throttles a job: overuse only produces a warning, and the measured peak is
-remembered so the next job of the same kind reserves the real number.
+suspends or throttles a job: overuse only produces a warning, and the measured peak is remembered
+so the next job of the same kind reserves the real number. rigsem never kills a job unless you ask
+for a limit; limits are opt-in and off by default. Today there are two: a
+maximum run time on every platform (`--max-time`, `defaults.max_run_s`; see "Maximum run time")
+and the Windows runaway limits, which end a job that leaks memory or forks without end (see
+"Runaway limits").
 
 The primary users are AI agents (Claude Code, Codex, Cursor, ...). Humans install it and can look
 at `rigsem status`. Output is short and factual so it costs agents few tokens; every command also
@@ -12,7 +16,10 @@ has `--json`.
 
 ## Principles
 
-1. **Soft.** Never kill, suspend, cap or refuse. Waiting in the queue is the only lever.
+1. **Soft.** rigsem never kills a job unless you ask for a limit, and never suspends, caps or
+   refuses one on its own. Waiting in the queue is the only lever. A limit is always opt-in and
+   off by default (today: the maximum run time and the Windows runaway limits); without one,
+   nothing is ever stopped.
 2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
 3. **No stale locks.** A lease belongs to a live process; dead owners are cleaned up by whoever
    looks next.
@@ -103,21 +110,53 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; such children are then followed by the descendant tracking
   below, and Git Bash runs everything outside the job again. These limits are set through
   `JobObjectExtendedLimitInformation` (the basic class rejects the breakaway flag). Never set
-  kill-on-close, silent breakaway, memory, process-count or CPU-rate limits. Start the
+  kill-on-close, silent breakaway or CPU-rate limits, and memory or process-count limits only
+  when the runaway limits below are configured. Start the
   child with `std::process::Command` (inherited stdio, cwd, env) and creation flags
   `CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS`, assign it to the job
   (`AssignProcessToJobObject`; nested jobs are fine on Windows 8+), apply memory priority
   (`SetProcessInformation(ProcessMemoryPriority, MEMORY_PRIORITY_LOW)`) and I/O priority
   (`NtSetInformationProcess(ProcessIoPriority = 33, IoPriorityVeryLow = 0)`; ignore failure),
-  then resume the main thread (`NtResumeProcess`). With `background_windows` (`--no-focus`) the
-  root is started with `CreateProcessW` instead, with the same creation flags and inherited
-  stdio, directory, environment and console, and `STARTUPINFO` flags `STARTF_USESHOWWINDOW |
-  STARTF_USESTDHANDLES` and `wShowWindow = SW_SHOWMINNOACTIVE` (std cannot set `wShowWindow`).
-  The first window each started process shows then opens minimised and inactive; rigsem does not
-  touch windows afterwards. Batch files and unquotable arguments use the normal start, and a
-  failing `CreateProcessW` falls back to it too (fail open). If assigning fails, resume anyway and keep
+  then resume the main thread (`NtResumeProcess`). With `background_windows` (on by default;
+  off with `windows.background_windows = false` or `rigsem run --focus`) the root is started with
+  `CreateProcessW` instead, because std cannot set `wShowWindow`: `STARTUPINFO` flags
+  `STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES` and `wShowWindow = SW_SHOWMINNOACTIVE`. The
+  first window the root shows then opens minimised and inactive; rigsem does not touch windows
+  afterwards. Everything else matches the std start, because this path runs for nearly every
+  Windows job: the same application name and command line (std's quoting, unit for unit), the
+  same creation flags plus `CREATE_UNICODE_ENVIRONMENT`, inheritable copies of rigsem's standard
+  handles (closed once the child has its own), handle inheritance on, the same directory and
+  console, and an environment block built like std's for `LaunchOptions.env` (inherited
+  environment plus `RIGSEM_JOB`, names compared without regard to case). The job object, limits,
+  completion port, priorities and resume then follow as above while the child is still
+  suspended. Batch files, bare names and names where std would pick `<name>.exe` instead, NULs,
+  and standard handles that cannot be copied use the std start, and a failing `CreateProcessW`
+  falls back to it too (fail open). If assigning fails, resume anyway and keep
   running without the job (log nothing; sampling then covers only the root via a fallback).
   `.cmd`/`.bat` programs: Rust's `Command` runs them through cmd.exe with safe quoting.
+- **Runaway limits (opt-in).** `LaunchOptions { memory_limit_mb, active_process_limit }` come
+  from `windows.memory_limit_mb(plan.ram_mb)` and `windows.process_limit()`; both default to
+  None and then nothing below happens. Set `JOB_OBJECT_LIMIT_JOB_MEMORY` (`JobMemoryLimit`, in
+  bytes: the private memory all processes of the job have committed together, whether it sits in
+  RAM or in the page file; not the working set the reservation is learned from) and
+  `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (`ActiveProcessLimit`) through
+  `JobObjectExtendedLimitInformation`, together with the other limits. The system makes
+  the commit or the process creation fail by itself. To report it, associate the job with an I/O
+  completion port (`JobObjectAssociateCompletionPortInformation`; created only when a limit is
+  set; if that fails the limits still hold, only the message is lost). `wait_timeout` then waits
+  in slices of 100 ms and, with `sample` and `limit_hit`, reads the port with a zero timeout:
+  `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` (10) gives `LimitKind::Memory`,
+  `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` (3) gives `LimitKind::Processes`. On the first message
+  the job calls `TerminateJobObject(job, 125)`, because a program that catches a failed
+  allocation or a failed spawn would otherwise go on or retry forever. Besides `kill_tree` at a
+  maximum run time, this is the only place rigsem kills a job, and only because the user asked
+  for the limit; when both are configured, the one that fired first is reported (see "Maximum
+  run time"). The limits cover only the
+  job object: processes outside it (breakaway with `allow_breakaway`, packaged apps, the adopted
+  descendants) are neither limited nor ended. Processes that outlive the root stay in the
+  job and keep its limits after rigsem exits, but nobody reads the port any more, so a hit then
+  only fails the allocation or the process start. On macOS, Linux and the stub `limit_hit` always
+  returns None.
 - **Job::sample.** `QueryInformationJobObject`:
   `JobObjectBasicAccountingInformation` (total user + kernel time → `cpu_time_ms`),
   `JobObjectExtendedLimitInformation.PeakJobMemoryUsed` (→ `peak_commit_mb`),
@@ -237,7 +276,8 @@ untested.
   (exit 127). Otherwise search `PATH` in order for a regular file with an execute bit. The current
   directory is not searched.
 - **ignore_ctrl_c.** `signal(SIGINT, SIG_IGN)`. An ignored signal survives `exec`, so the child
-  resets SIGINT to the default between `fork` and `exec` (unless rigsem itself was started with
+  (of `Job::spawn` and of `plain_command`, the nested-run child) resets SIGINT to the default
+  between `fork` and `exec` (unless rigsem itself was started with
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
@@ -249,7 +289,8 @@ untested.
 
 Same contract, implemented in `src/platform/linux/` with the `libc` crate only. It only reads,
 except with `linux.systemd_scope`, where the user's systemd creates a scope with low weights for
-the job; nothing kills, stops or caps a process. Tested on x86_64
+the job; nothing kills, stops or caps a process, except the opt-in maximum run time (see
+"Maximum run time"). Tested on x86_64
 (CachyOS, kernel 7.3, cgroup v2, NVIDIA RTX 4070 Laptop with the proprietary 620 driver plus an
 AMD Radeon 780M APU).
 
@@ -403,6 +444,11 @@ Schema version in `PRAGMA user_version`; migrations are forward-only. Tables (su
 - `runs(id, kind, finished_at, record_json)` with an index on `(kind, finished_at DESC)`; keep the
   newest 50 runs per kind.
 - `events(id, at, kind, ticket, message)`; keep the newest 200.
+- Schema 2 (dedupe): `tickets.dedupe_key TEXT` (indexed, NULL for ordinary jobs) and
+  `dedupe_results(ticket_id PRIMARY KEY, exit_code, finished_at)`; results older than one hour
+  are dropped whenever a new one is written. The migration runs in place on the first open by
+  a build that knows it. An older rigsem refuses a version 2 file ("upgrade rigsem") and runs
+  its jobs without a reservation, as for any unknown schema.
 
 Liveness: a Waiting ticket is stale when its owner is dead. A Running ticket is stale when its
 owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lease while it runs).
@@ -468,6 +514,94 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
    `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`,
    `queue: 2 older jobs fit first`.
 
+## Dedupe
+
+Opt-in sharing of one run between identical concurrent jobs, for the case where several agents
+start the same long job (a full test suite on one commit) and the machine would run it N times.
+Off by default; `rigsem run --dedupe` or `queue.dedupe = true` turns it on. Nothing changes for a
+run without it.
+
+**Key** (`dedupe::job_key`): kind, current directory, git repository root, full HEAD hash,
+program as typed and every argument, each prefixed with its length so two different jobs can
+never produce one text. The directory is canonicalised (`std::fs::canonicalize`), so one
+directory reached through another letter case, an 8.3 short name, a junction or a symlink gives
+one key; when that fails the path is used as it is, which can only miss a share. Only the
+command line and the tree count: environment variables, stdin and the declared resources
+(`--ram`, `--vram`, `--cpu`, `--gpu`, `--override`) and `--session` are not part of the key, so
+`FOO=a` and `FOO=b` with the same command share one run. Use `--kind` (part of the key) to keep
+two such jobs apart.
+
+**Tree identity** (`dedupe::tree_identity`): `git rev-parse --show-toplevel HEAD`, then
+`git status --porcelain --untracked-files=normal --no-renames`, both with `GIT_OPTIONAL_LOCKS=0`
+(no index lock, so the agents working in the repository are not disturbed) and
+`GIT_TERMINAL_PROMPT=0`. `normal` lists an untracked directory once, whatever
+`status.showUntrackedFiles` says. Each git call is killed after `dedupe::GIT_TIMEOUT` (10 s);
+`git status` in a very large working tree with many untracked files can be slow, and dedupe
+must not hold a job up for long. There is no key, and the job runs normally, when:
+
+- the program or an argument or the directory is not valid Unicode (a lossy key could join two
+  different jobs);
+- the directory is not in a git repository with a commit;
+- git cannot be started, fails, or takes longer than the timeout;
+- the status is not empty: uncommitted changes (staged or not) or untracked files. Ignored
+  files do not count.
+
+A job without a key is never shared, because rigsem cannot tell whether two runs see the same
+files. With the flag rigsem prints one line with the actual cause and the first path git listed:
+`rigsem: dedupe off, running normally: the working tree has untracked files (first: out.txt)`
+(or `uncommitted changes`, or both); with the config key alone it stays quiet.
+
+A job's own untracked outputs count too: a test suite that writes `report.xml` or a build that
+writes `dist/` outside `.gitignore` makes the tree dirty, and every later `--dedupe` caller on
+that tree runs normally. Projects that want dedupe should gitignore their build and test
+artifacts.
+
+**Flow** (`runner::follow_duplicate`), before the normal enqueue. A nested run (see "Nested
+runs") is decided first and runs inline: it never enqueues, so it never becomes an original
+or a duplicate. This matters when a job calls the same command again (a script that runs
+`rigsem run --dedupe` on the command that started it): following its own parent would wait
+forever.
+
+1. `Ledger::enqueue_or_find(ticket, key)`: in one `BEGIN IMMEDIATE` transaction drop stale
+   tickets, then return the oldest live ticket with this key, waiting or running, or enqueue
+   this job's ticket with the key. Two callers can never both enqueue.
+2. Found: print `rigsem: same job already running (pid 1234, started 2m10s ago), waiting for its
+   result` (`already queued (pid N, queued X ago)` while the original still waits). The
+   duplicate has no ticket and reserves nothing. Every `queue.poll_ms` it asks
+   `Ledger::original_state(ticket)`: `Pending` while the ticket exists (after dropping stale
+   tickets), `Finished(code)` when the ticket is gone and a `dedupe_results` row exists,
+   `Lost` otherwise. It prints `still waiting` lines like a queued job.
+3. `Finished(code)`: print `rigsem: same job finished (exit 3) after 2m10s; its output went to
+   the first caller` and exit with `code`, whatever it is (124, 125, 130, a Windows NTSTATUS,
+   ...). No run is recorded.
+4. `Lost` (the original's wrapper and job died, it failed to start, or the ledger failed it):
+   print `rigsem: same job ended without a result; running <kind> here` and start again at
+   step 1, which usually makes this job the new original.
+5. The original, when its job ends, calls `Ledger::record_dedupe_result` before `release`, so
+   a duplicate never sees a missing ticket without a result. It records the code rigsem itself
+   exits with: 124 when `--max-time` stopped the job, 125 when a runaway limit did. A lock error there is retried
+   like below.
+
+**Ledger errors.** A lock error (SQLITE_BUSY or SQLITE_LOCKED: another process held the write
+lock past the 5 s busy timeout, `Ledger::is_busy`) is usually transient. Failing open at once
+would make every duplicate start the expensive job in parallel, so the duplicate (in steps 1
+and 2) and the original (in step 5) retry it every `queue.poll_ms` (250 ms for the original)
+until lock errors have lasted `DEDUPE_BUSY_CAP` (60 s) in a row. Any other ledger error, or a
+lock that outlasts the cap, fails open as everywhere else: the duplicate prints a warning and
+runs the job itself.
+
+**Output is not shared.** rigsem does not capture the job's stdout and stderr; they belong to
+whoever started it. A duplicate gets only the exit code, never the job's output: no test names,
+no failure details, no build log. A caller that needs the output (for example the details of a
+failing test) must rerun without `--dedupe` or read it where the first caller wrote it (a log
+file, its terminal). Teeing the output into a log under `RIGSEM_HOME` for duplicates to read
+would change how every platform starts a job; it is a possible follow-up, not part of this
+feature.
+
+**Out of scope.** Caching a finished result across time (a repeat on the same commit after the
+first run ended starts again), sharing between different commits, and comparing environment
+variables.
+
 ## Kinds
 
 A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
@@ -498,7 +632,9 @@ the job: a program that left the job object, or a client whose server does the w
 or cmd.exe root alone is about 5-12 MiB. The rule reads only stored fields, so runs recorded
 before it existed are covered without a migration. A job that really is that small for that
 long loses only its learned plan: it keeps the declared values or the defaults, never a plan of
-almost zero. The rest of this section talks about the remaining runs.
+almost zero. Runs rigsem stopped are left out as well: at their maximum run time (`timed_out`) or
+at a runaway limit (`limit_hit`); together these are `ignored_by_planner`. The rest of this
+section talks about the remaining runs.
 
 - `--override`: use declared values; missing ones fall back to history, then defaults.
   Source `override`.
@@ -518,7 +654,10 @@ almost zero. The rest of this section talks about the remaining runs.
 ## Run lifecycle (`rigsem run`)
 
 1. Load config and paths; open the ledger; resolve the program (exit 127 with a clear message if
-   not found); derive kind; plan.
+   not found). Check for a parent job (see "Nested runs"); inside one, run the program inline
+   and skip steps 2 to 8 (and dedupe: an inline run never enqueues or waits for a duplicate).
+   Derive kind; plan. With `--dedupe` (or `queue.dedupe`): look for an identical queued or
+   running job first (see "Dedupe"); a duplicate waits for it and exits with its code.
 2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
@@ -528,19 +667,28 @@ almost zero. The rest of this section talks about the remaining runs.
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
-   --allow-breakaway || cfg.windows.allow_breakaway, background_windows: --no-focus ||
-   cfg.windows.background_windows, .. }`.
+   --allow-breakaway || cfg.windows.allow_breakaway, background_windows: --focus/--no-focus
+   else cfg.windows.background_windows, memory_limit_mb, active_process_limit, env:
+   [RIGSEM_JOB], .. }` (see "Nested runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
    utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`.
-5. Overuse: the first time a measured value exceeds its reservation by more than
+5. Runaway limit (Windows, only when configured): after the job ended, `Job::limit_hit` says
+   whether a limit stopped it. If so, print `rigsem: stopped <kind>: its processes reached the job
+   memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
+   off)` or `rigsem: stopped <kind>: more than 50 processes were active in the job; raise
+   windows.active_process_limit (0 turns it off)` (also with `--quiet`), add an event, record the
+   run with `limit_hit` set and exit code 125 (`LIMIT_EXIT_CODE`), also when the job's own exit code
+   was different. The record's peaks end where the limit cut the job off, so the planner leaves it
+   out like an unmeasured run. Older records have no `limit_hit` and read as None.
+6. Overuse: the first time a measured value exceeds its reservation by more than
    `warn_tolerance_percent` (RAM: working set vs ram_mb; VRAM: dedicated vs vram_mb; CPU: window
    cores vs cpu_threads * 1.5 to absorb bursts), print once per resource:
    `rigsem: warning: <kind> uses 6.1 GB RAM, reserved 4.0 GB (no action taken; recorded for next
    time)` and add an event. Spill: shared GPU memory above `spill_warn_mb` → one warning
    `... spilled 0.9 GB of VRAM into system RAM (runs slower)`.
-6. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
+7. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
    gpu_heavy = avg_gpu_util >= heavy_threshold_percent, gpu_measured = at least one finite GPU
    sample, overuse flag), and unless `--quiet` or
    `output.summary = false` print one line:
@@ -549,23 +697,126 @@ almost zero. The rest of this section talks about the remaining runs.
    planner will not learn from the run (see Planning), print one more line, also with `--quiet`,
    and add it as an event: `rigsem: warning: <kind> measured almost nothing in 7m53s; not learned
    (its work may run outside the job)`.
-7. Exit with the child's exit code. Errors before the child starts: exit 1 with
-   `rigsem: error: ...` (except program not found: 127).
+8. Exit with the child's exit code. Errors before the child starts: exit 1 with
+   `rigsem: error: ...` (except program not found: 127). A job rigsem stopped exits 124 at its
+   maximum run time (see below) or 125 at a runaway limit (step 5).
+
+### Maximum run time
+
+A hung job (a test waiting on a dead server, a browser that never exits) would hold its
+reservation forever and block the queue behind it. `rigsem run --max-time <DURATION>` or the
+config default `defaults.max_run_s` (seconds, `0` = no limit; the flag wins, `--max-time 0`
+switches a configured limit off for one job) bounds the run:
+
+- Durations are `90` (seconds), `45s`, `30m`, `2h`, `1d`, fractions (`1.5h`) and sums
+  (`1h30m`).
+- The clock starts when the job is admitted (the child has started), not when it was queued.
+  Waiting in the queue has no limit.
+- At the limit rigsem stops the whole tree through `Job::kill_tree`:
+  - Linux and macOS: SIGTERM to the root, its descendants and the earlier members that are still
+    alive (found by parent PID as in `sample`; signals are sent per PID, oldest first, because
+    the child stays in rigsem's process group and has no group of its own). rigsem then waits up
+    to 5 s (a constant, no config key) for that tree to exit, scanning every 50 ms; every process
+    signalled once stays a victim, so a child reparented after its parent exited is still found.
+    Whatever is left, including processes started during the grace period, gets SIGKILL,
+    repeated until none is left. A job that handles SIGTERM can clean up; one that exits quickly
+    ends the stop early.
+  - Windows: `TerminateJobObject` at once (plus a terminate of descendants that left the job
+    object, see above), with no grace period. Windows has no reliable graceful signal for a
+    console job: the job shares rigsem's console and has no process group of its own (so that
+    Ctrl+C reaches it), so a generated Ctrl+C or Ctrl+Break event would also hit every other
+    process on that console, such as the user's terminal and rigsem's caller.
+  - Other systems (the stub): the root process is killed; its children are not reached.
+- Known limits:
+  - Linux and macOS: a process that fully detaches from the job (double fork plus `setsid`, so it
+    is reparented to init or a subreaper before any sample saw it) is in neither the parent-PID
+    tree nor the earlier members. It is not found and keeps running, and rigsem still reports the
+    job as stopped. This holds also with `linux.systemd_scope = true`: the scope still holds such
+    a process, but rigsem does not kill through the scope (`cgroup.kill`, `KillUnit`) yet.
+    Windows job objects do not have this gap: without breakaway (the default) no process can
+    leave the job, however it detaches. With breakaway allowed, a descendant that left the job is
+    found only by the parent-PID tracking above, with the same gap.
+  - If rigsem itself is killed (for example by an agent's own tool timeout), the limit goes with
+    it and the job keeps running.
+  - The run time includes the stop: `wall_ms` of a stopped run is the limit plus the time the
+    tree took to exit (at most the 5 s grace period plus the SIGKILL rounds on Linux and macOS).
+- rigsem prints `rigsem: <kind> hit the max run time 30m, stopped` (also with `--quiet`), adds it
+  as an event, prints the summary line as `rigsem: stopped <kind> in ...`, and exits **124**,
+  the exit code of coreutils `timeout`, whatever the job's own code was.
+- The run is stored with `timed_out: true` and exit code 124. The planner leaves it out like an
+  unmeasured run: what a stuck job used says nothing about what the work needs.
+  `rigsem history` marks it `timed out` (JSON: `"timed_out": true`).
+- With a Windows runaway limit also configured, at most one stop reason is reported: the one
+  that fired first. `kill_tree` reads the job's completion port before it ends the job and stops
+  reading it afterwards, so a limit hit already queued wins (exit 125, `limit_hit` set,
+  `timed_out` false), and nothing the dying tree reports later counts as a limit hit (exit 124,
+  `timed_out` true, no `limit_hit`).
 
 The ledger is opened per operation or kept open; either is fine, but never hold a write
 transaction while sleeping.
+
+## Nested runs
+
+A `rigsem run` started by a program that already runs inside a job (a test script that calls
+`rigsem run`, a build script, a hook-wrapped `pytest` that wraps its own heavy steps) must not
+ask for a second reservation. On a full machine the inner job would queue behind capacity held by
+its own parent, which waits for it: a deadlock; on a free machine it would at least be charged
+twice.
+
+- The outer run gives its job `RIGSEM_JOB=<pid>:<start time>:<ticket id>:<kind>` (its own
+  process, its running ticket and kind) through `LaunchOptions::env`; rigsem's own environment
+  is not changed. Nothing is set when the run has no ticket (fail open).
+- The ledger decides, `RIGSEM_JOB` is only a hint. Before planning, an inner `rigsem run` reads
+  the tickets; when none is running it is not nested. Otherwise:
+  1. **Ancestry.** It walks its own parent chain, nearest first (`platform::ancestors`: `/proc`
+     on Linux, libproc on macOS, one Toolhelp snapshot on Windows). The first ancestor that owns
+     a running ticket, with the same PID and start time, is the parent job, whatever
+     `RIGSEM_JOB` says or whether it is set at all. A child of job A that carries the variable
+     of an unrelated job B therefore runs under A, never under B. The walk ends at a parent that
+     is unknown or has exited, whose start time no longer matches (PID reuse), on Windows at a
+     parent created after its child (Windows keeps a dead parent's PID, which may be reused), and
+     after `MAX_ANCESTORS` (64) steps.
+  2. **Reparented runs.** When no ancestor owns a running ticket, the inner run may have been
+     reparented away from its job: a double fork (`( rigsem run … & )`), `setsid -f rigsem run
+     …`, an intermediate process that exited (Windows), or a chain deeper than 64 steps. Then
+     `RIGSEM_JOB` is trusted when it parses, its owner's start time is known (not 0), the owner
+     is alive with that start time, and the ledger has that ticket running with that owner.
+  3. Anything else is not a parent job and the run reserves like any other: no variable,
+     garbage, an owner that is dead or whose PID now belongs to another process, a ticket that
+     is waiting or gone, no ledger, or an unsupported system (no ancestry; `is_alive` cannot
+     confirm another process).
+- Rule 2 trusts any process that carries a live job's variable, including one that copied it
+  on purpose. That is accepted: rigsem coordinates cooperating programs of one user and cannot
+  stop a program that bypasses it anyway; the variable is only honoured while that job runs, and
+  the work is then charged to it. Rule 1 makes sure inheritance never moves a run from its real
+  job to another one.
+- A trusted inner run prints `rigsem: inside job <kind>, running inline under its reservation`
+  (the kind from the ledger), starts the program as a plain child (`platform::plain_command`)
+  with inherited stdio and environment plus `RIGSEM_JOB` of the parent job, and exits with its
+  exit code (128 + signal on Unix). Ctrl+C behaves as in a normal run: rigsem calls
+  `ignore_ctrl_c`, and the child gets the default SIGINT action back on macOS and Linux (an
+  ignored signal survives `exec`) and receives the console event on Windows (the handler routine
+  is not inherited). It takes no ticket, takes no lock, changes no priorities (the job's are
+  inherited) and records no history row: the outer run's measurement already includes this
+  work, and a second row would count it twice and teach the inner kind a plan that is not its
+  own. `--kind`, `--ram`, `--dedupe` and the other flags are ignored (`queue.dedupe` too). Program not found is still exit 127.
+- The hook (`rigsem hook pretooluse`) stays silent when the tool call itself runs inside a job
+  (same rules), so it does not wrap a command that the parent job already covers. It checks only
+  when `RIGSEM_JOB` is set, so a tool call outside any job does not open the ledger.
 
 ## Commands
 
 All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-  [--override] [--session S] [--quiet] [--allow-breakaway] [--no-focus] -- <program> [args...]`.
+  [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION] [--dedupe]
+  [--focus | --no-focus] -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
-  Job::spawn).
-  `--no-focus` (Windows, ignored elsewhere) is `windows.background_windows` for this job only: the
-  job's `STARTUPINFO` carries `STARTF_USESHOWWINDOW` and `wShowWindow = SW_SHOWMINNOACTIVE`
-  (see Job::spawn).
+  Job::spawn). `--max-time` bounds the run time (see "Maximum run time"). `--dedupe` shares
+  one run between identical concurrent jobs (see Dedupe).
+  `--focus` (Windows, ignored elsewhere) turns `windows.background_windows` (on by default) off
+  for this job: its `STARTUPINFO` carries no show-window hint. `--no-focus` forces it on; the
+  last of the two wins (see Job::spawn).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```
@@ -577,7 +828,10 @@ All read commands accept `--json`. Text output is compact (agents read it).
 - `rigsem plan [run flags] -- <program> [args]`: kind, plan, source, and whether it would start
   now (with reasons), without running anything.
 - `rigsem history [KIND] [--json]`: kinds with run counts; with KIND, its recent runs and the
-  current plan. Runs the planner leaves out are marked `unmeasured` (JSON: `"unmeasured": true`).
+  current plan. Runs the planner leaves out are marked `unmeasured` (JSON: `"unmeasured": true`);
+  when rigsem stopped them at their maximum run time, `timed out` (JSON: `"timed_out": true`); when
+  a runaway limit stopped them, `stopped (memory limit)` or `stopped (processes limit)` (JSON:
+  `"limit_hit": "memory"` or `"processes"`). A run carries at most one of these marks.
 - `rigsem forget KIND`: delete a kind's history.
 - `rigsem doctor [--json]`: platform checks plus config path, db path writable, config valid,
   `rigsem` on PATH.
@@ -598,6 +852,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 - Ignore anything but `tool_name` `Bash` (if `hook.wrap_bash`) and `PowerShell` (if
   `hook.wrap_powershell`).
 - Do nothing on systems other than Windows, macOS and Linux (no working `rigsem run` there).
+- Do nothing when the hook itself runs inside a rigsem job (see "Nested runs").
 - Do nothing if a simple command of the line runs `rigsem` itself (program file stem `rigsem`,
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not
@@ -653,5 +908,6 @@ call. Target run time under 30 ms.
 ## Out of scope for 0.1
 
 Other operating systems (the stub fails open: `rigsem run` runs the job as a plain child process
-without a reservation, prints one warning line and exits with the child's code), an MCP server, killing or throttling of any kind, GPU clock
-or power control, multi-GPU reservations (one adapter is managed), a GUI.
+without a reservation, prints one warning line and exits with the child's code), an MCP server, killing or throttling beyond the limits the user asks for, GPU clock
+or power control, multi-GPU reservations (one adapter is managed), a GUI. Runaway limits exist for Windows only; Linux
+(cgroup `memory.max`, `pids.max`) and macOS are follow-ups.
