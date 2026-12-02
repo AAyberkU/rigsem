@@ -8,8 +8,8 @@ when_to_use: Also use when the PC feels frozen, a build or model run waits in a 
 
 rigsem is a local resource semaphore for this PC. A job reserves CPU threads, RAM and VRAM,
 waits in a queue when the machine is full, runs at Below Normal priority, and its real usage is
-remembered for the next job of the same kind. It is soft: it never kills, throttles or rejects a
-job. A queued job only waits.
+remembered for the next job of the same kind. It is soft: it never kills a job unless you ask
+for a limit, and it never throttles or rejects one. A queued job only waits.
 
 ## When to use it
 
@@ -33,7 +33,8 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-           [--override] [--session S] [--quiet] [--allow-breakaway] -- <program> [args...]
+           [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION]
+           [--dedupe] -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -43,11 +44,32 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   leading space keeps Git Bash from rewriting a script that starts with `/`), from PowerShell
   `rigsem run -- pwsh -NoProfile -Command "a; b"`; on macOS use `rigsem run -- zsh -c "a && b"`
   (or `sh -c`), on Linux `rigsem run -- bash -c "a && b"` (or `sh -c`).
+- A `rigsem run` inside a running job (a script that calls it) runs inline under the parent's
+  reservation: no second reservation, no queue, no history row of its own.
 - rigsem exits with the job's exit code. The job's stdout and stderr pass through unchanged;
   rigsem's own lines start with `rigsem:` and go to stderr.
+- `--max-time 30m` (also `2h`, `1h30m`; `0` = none): stops the job if it runs longer, counted from
+  when it starts (queue time does not count). Add it only when you have a reason to expect a hang
+  (a test that waits on a server, a headless browser, a tool that may prompt for input), not on
+  every command, and give it generous headroom over the normal run time. At the limit the whole
+  process tree is stopped (Linux and macOS: SIGTERM, up to 5 s to clean up, then SIGKILL;
+  Windows: at once) and rigsem exits 124. Without it rigsem stops no job for time (only the
+  user's opt-in Windows runaway limits, exit 125, can stop one otherwise). The user may also
+  have set `defaults.max_run_s` in the config; `--max-time 0` lifts it for one job.
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- `--dedupe`: when several agents start the same long job (same command, same directory, same
+  clean git commit), only the first runs. The others print `rigsem: same job already running
+  (pid N, started X ago), waiting for its result` and exit with its exit code.
+  - A duplicate gets only the exit code, never the output: no test names, no failure details.
+    If you need them (for example a test failed), rerun without `--dedupe` or read the first
+    caller's log. Use it when the exit code is enough.
+  - Uncommitted changes, untracked files or no git: the job runs normally and rigsem prints
+    why. A job's own untracked outputs count, so gitignore build and test artifacts.
+  - Environment variables, `--ram`, `--cpu` and `--session` are not compared: two runs that
+    differ only there share one run. Give them different `--kind` values to keep them apart.
+  - Without the flag every run starts.
 
 Examples:
 
@@ -99,6 +121,15 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
 - `warning: no systemd scope (...)` (Linux, with `linux.systemd_scope` on): the job runs with
   nice only. Nothing to do.
 - `done`: one summary line with the measured peaks. Quote it when you report resource use.
+- `<kind> hit the max run time 30m, stopped` and exit code 124: the job ran past its maximum run
+  time (`--max-time` or `defaults.max_run_s`) and rigsem stopped it. It did not fail on its own;
+  it hung or was too slow for the limit. Do not re-run it unchanged: find why it hangs, or raise
+  the limit if the work is simply long. Its run is not learned. A `cannot stop ... completely`
+  warning means parts of it may still run; check before you start it again.
+- Exit code 125 with `rigsem: stopped ...` (Windows, only when the user turned on a runaway limit in
+  `[windows]`): the job passed its memory or process limit and was ended. Do not re-run it unchanged;
+  tell the user, who can raise or remove the limit. These keys are the user's machine-wide choice:
+  never change `memory_limit_*` or `active_process_limit` in the config yourself.
 - Exit code 127: program not found. Exit 1 with `rigsem: error:`: rigsem could not start the job.
 
 ## Waiting jobs

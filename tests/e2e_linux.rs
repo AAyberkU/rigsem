@@ -288,3 +288,270 @@ fn hook_wraps_heavy_commands_with_a_posix_shell_command() {
     let light = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "ls -la" } });
     assert!(home.hook("pretooluse", &light).is_empty());
 }
+
+#[test]
+fn max_run_time_stops_the_whole_tree_with_exit_124() {
+    let home = Home::new("maxtime", "");
+    let started = std::time::Instant::now();
+    // The shell starts two `sleep 4321` children; none may outlive the stop.
+    let out = home.output(&[
+        "run",
+        "--kind",
+        "e2e:hang",
+        "--max-time",
+        "2s",
+        "--",
+        "sh",
+        "-c",
+        "sleep 4321 & sleep 4321; echo never",
+    ]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "took {:?}", started.elapsed());
+    assert!(err.contains("rigsem: e2e:hang hit the max run time 2s, stopped"), "{err}");
+    assert!(err.contains("rigsem: stopped e2e:hang in "), "{err}");
+    assert!(!text(&out.stdout).contains("never"));
+    assert_no_process("^sleep 4321$");
+
+    let one = home.json(&["history", "e2e:hang", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert_eq!(one["runs"][0]["exit_code"], 124, "{one}");
+    // The planner did not learn from the stopped run.
+    assert_ne!(one["plan"]["source"], "history", "{one}");
+}
+
+#[test]
+fn a_job_under_the_max_run_time_is_unaffected() {
+    let home = Home::new("maxtime-ok", "");
+    let out = home.output(&["run", "--kind", "e2e:quick", "--max-time", "30s", "--", "sh", "-c", "echo fine; exit 3"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(text(&out.stdout), "fine\n");
+    assert!(!err.contains("max run time") && err.contains("rigsem: done e2e:quick"), "{err}");
+    let one = home.json(&["history", "e2e:quick", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], false, "{one}");
+}
+
+#[test]
+fn config_default_max_run_time_and_the_flag_override() {
+    let home = Home::new("maxtime-cfg", "[defaults]\nmax_run_s = 1\n");
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--", "sleep", "30"]);
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("hit the max run time 1s, stopped"), "{}", text(&out.stderr));
+    // `--max-time 0` lifts the configured limit for one job.
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--max-time", "0", "--", "sleep", "2"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_max_run_time_starts_when_the_job_is_admitted() {
+    // 2 GiB usable RAM: one 1.5 GiB job fits, two do not.
+    let home = Home::new("maxtime-queue", "[ram]\nmargin_percent = 0.0\ntotal_override_mb = 2048\n");
+    let mut a = home
+        .cmd(&["run", "--kind", "e2e:a", "--ram", "1536M", "--", "sleep", "4"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        let s = home.json(&["status", "--json"]);
+        if s["running"].as_array().is_some_and(|r| !r.is_empty()) {
+            break;
+        }
+        assert!(start.elapsed() < WAIT_LIMIT, "e2e:a never started: {s}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // B waits about 4 s in the queue, longer than its 2 s limit, then runs for 1 s.
+    let b = home.output(&["run", "--kind", "e2e:b", "--ram", "1536M", "--max-time", "2s", "--", "sleep", "1"]);
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b.stderr));
+    assert!(!text(&b.stderr).contains("max run time"), "{}", text(&b.stderr));
+    assert!(a.wait().unwrap().success());
+}
+
+/// Whether a process with this PID still exists (`kill(pid, 0)`).
+fn pid_exists(pid: &str) -> bool {
+    let pid: libc::pid_t = pid.trim().parse().unwrap();
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// `pgrep -f <pattern>` finds nothing (skipped where pgrep is not installed).
+fn assert_no_process(pattern: &str) {
+    if let Ok(found) = Command::new("pgrep").args(["-f", pattern]).output() {
+        assert_eq!(found.status.code(), Some(1), "survivors of {pattern}: {}", text(&found.stdout));
+    }
+}
+
+#[test]
+fn max_run_time_sends_sigterm_first_so_the_job_can_clean_up() {
+    let home = Home::new("maxtime-term", "");
+    let marker = home.dir.join("cleaned");
+    // The shell keeps a background child and loops on short sleeps; on SIGTERM its trap writes
+    // the marker and exits 0. The background child dies of the same SIGTERM.
+    let script =
+        format!("trap 'echo cleaned > \"{}\"; exit 0' TERM; sleep 4323 & while :; do sleep 0.1; done", marker.display());
+    let out = home.output(&["run", "--kind", "e2e:term", "--max-time", "2s", "--", "sh", "-c", &script]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(err.contains("rigsem: e2e:term hit the max run time 2s, stopped"), "{err}");
+    assert!(!err.contains("cannot stop"), "{err}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap_or_default().trim(), "cleaned", "{err}");
+    assert_no_process("^sleep 4323$");
+    // The tree was gone well within the 5 s grace period, so no SIGKILL round was needed.
+    let one = home.json(&["history", "e2e:term", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    let wall = one["runs"][0]["wall_ms"].as_u64().unwrap();
+    assert!((2000..6000).contains(&wall), "wall {wall} ms: {one}");
+}
+
+#[test]
+fn max_run_time_kills_a_tree_that_ignores_sigterm_after_the_grace_period() {
+    let home = Home::new("maxtime-kill", "");
+    let pidfile = home.dir.join("root.pid");
+    // `trap '' TERM` is inherited, so the shell and every child ignore SIGTERM.
+    let script = format!("trap '' TERM; echo $$ > \"{}\"; sleep 4324 & while :; do sleep 1; done", pidfile.display());
+    let out = home.output(&["run", "--kind", "e2e:stubborn", "--max-time", "2s", "--", "sh", "-c", &script]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(err.contains("rigsem: e2e:stubborn hit the max run time 2s, stopped"), "{err}");
+    assert!(!err.contains("cannot stop"), "{err}");
+    assert!(!pid_exists(&std::fs::read_to_string(&pidfile).unwrap()), "the root survived");
+    assert_no_process("^sleep 4324$");
+    // 2 s limit plus the full 5 s grace before SIGKILL.
+    let one = home.json(&["history", "e2e:stubborn", "--json"]);
+    let wall = one["runs"][0]["wall_ms"].as_u64().unwrap();
+    assert!(wall >= 6900, "wall {wall} ms: {one}");
+}
+
+/// A run inside a job on a full machine: the inner run must not queue behind its own parent.
+#[test]
+fn nested_run_runs_inline_on_a_full_machine() {
+    // 2 GiB usable RAM: the outer job holds 1.5 GiB, so a second reservation could never start.
+    let home = Home::new(
+        "nested",
+        "[ram]
+margin_percent = 0.0
+total_override_mb = 2048
+",
+    );
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child = home
+        .cmd(&[
+            "run",
+            "--kind",
+            "e2e:outer",
+            "--ram",
+            "1536M",
+            "--",
+            rigsem,
+            "run",
+            "--kind",
+            "e2e:inner",
+            "--ram",
+            "1536M",
+            "--",
+            "sh",
+            "-c",
+            "exit 7",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > WAIT_LIMIT {
+            let _ = child.kill();
+            panic!("nested run did not finish: the inner job queued behind its parent");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert!(err.contains("rigsem: inside job e2e:outer, running inline under its reservation"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+    assert!(err.contains("rigsem: done e2e:outer in "), "{err}");
+
+    let all = home.json(&["history", "--json"]);
+    let kinds = all["kinds"].as_array().unwrap();
+    assert!(kinds.iter().any(|k| k["kind"] == "e2e:outer" && k["runs"] == 1), "{all}");
+    assert!(!kinds.iter().any(|k| k["kind"] == "e2e:inner"), "{all}");
+}
+
+/// A copied or made-up variable is not a parent job: the run reserves like any other.
+#[test]
+fn forged_job_variable_is_ignored() {
+    let home = Home::new("forged", "");
+    let out = home
+        .cmd(&["run", "--kind", "e2e:forged", "--", "true"])
+        .env("RIGSEM_JOB", format!("{}:1:1:e2e:fake", std::process::id()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("running inline"), "{err}");
+    assert!(err.contains("rigsem: done e2e:forged in "), "{err}");
+    let all = home.json(&["history", "--json"]);
+    assert!(all["kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "e2e:forged"), "{all}");
+}
+
+/// Ctrl+C reaches an inline nested job as it reaches a normal one: rigsem ignores SIGINT while it
+/// waits, and that ignore must not survive into the nested program.
+#[test]
+fn ctrl_c_kills_an_inline_nested_job_with_default_handling() {
+    let home = Home::new("nested-sigint", "");
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child = home.spawn_in_group(&[
+        "run",
+        "--kind",
+        "e2e:outer",
+        "--",
+        rigsem,
+        "run",
+        "--",
+        "sh",
+        "-c",
+        "echo ready; exec sleep 30",
+    ]);
+    wait_ready(&mut child);
+    // SAFETY: signals the child's own process group: both rigsem processes and the job.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGINT) };
+    let (code, err) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("running inline"), "{err}");
+    assert!(err.contains("rigsem: done e2e:outer") && err.contains("exit 130"), "{err}");
+}
+
+/// A nested run reparented away from its job (double fork) is not in the job's parent chain; a
+/// valid `RIGSEM_JOB` still makes it run inline instead of queueing behind its own parent.
+#[test]
+fn reparented_nested_run_runs_inline() {
+    let home = Home::new(
+        "nested-reparented",
+        "[ram]
+margin_percent = 0.0
+total_override_mb = 2048
+",
+    );
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let marker = home.dir.join("inner-done");
+    let marker = marker.to_str().unwrap();
+    // The subshell exits at once, so the delayed inner run is orphaned before it starts. The
+    // outer job waits for it at most 10 s; a queued inner run would only start after that.
+    let script = format!(
+        "( (sleep 0.5; exec '{rigsem}' run --kind e2e:inner --ram 1536M -- sh -c 'echo x > \"$0\"' '{marker}') & ); \
+         i=0; while [ ! -f '{marker}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; \
+         [ -f '{marker}' ] && echo inner-ran-inside"
+    );
+    let out = home.output(&["run", "--kind", "e2e:outer", "--ram", "1536M", "--", "sh", "-c", &script]);
+    let (stdout, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(stdout.contains("inner-ran-inside"), "{stdout}\n{err}");
+    assert!(err.contains("rigsem: inside job e2e:outer, running inline under its reservation"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+}

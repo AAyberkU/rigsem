@@ -184,4 +184,33 @@ pub struct RunRecord {
     pub gpu_measured: bool,
     /// The run used more than it reserved (beyond the warn tolerance) on any resource.
     pub overuse: bool,
+    /// Set when rigsem stopped the job at an opt-in runaway limit (`windows.memory_limit_*`,
+    /// `windows.active_process_limit`). Its measurements end where the limit cut it off, so the
+    /// planner does not learn from it. Records written before this field existed read as None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_hit: Option<LimitKind>,
+    /// rigsem stopped the job because it reached its maximum run time (`--max-time`,
+    /// `defaults.max_run_s`). Its usage says nothing about what the job needs, so the planner
+    /// does not learn from it. Records written before this field existed read as false.
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
+/// Which opt-in runaway limit stopped a job (Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitKind {
+    /// The job-wide committed memory reached `windows.memory_limit_*`.
+    Memory,
+    /// More processes than `windows.active_process_limit` were alive in the job at once.
+    Processes,
+}
+
+impl LimitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitKind::Memory => "memory",
+            LimitKind::Processes => "processes",
+        }
+    }
 }
