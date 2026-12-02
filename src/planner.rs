@@ -79,6 +79,16 @@ const SHELL_WORDS: &[&str] = &[
     "shift", "wait", "trap", "sleep", "local", "declare", "typeset", "readonly", "unset",
 ];
 
+/// `i+=2`, `n*=3`, `x-=1` (arithmetic in a `for ((...))` header).
+fn compound_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(lhs, _)| {
+        let name = lhs.trim_end_matches(['+', '-', '*', '/', '%']);
+        name.len() + 1 == lhs.len()
+            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// A piece of a line that is not a command: the rest of a `[[ a && b ]]` test after the split
 /// (`-f b ]]`, `$x == b ]]`), or a part of a C-style `for ((i=0; i<3; i++))` header.
 fn is_test_or_arithmetic_piece(w: &[String]) -> bool {
@@ -92,6 +102,7 @@ fn is_test_or_arithmetic_piece(w: &[String]) -> bool {
         || first.contains(['<', '>'])
         || w.last().is_some_and(|l| l == "]]")
         || (w.len() == 1 && step.is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_')))
+        || (w.len() == 1 && compound_assignment(first))
 }
 
 /// Derive a stable kind from a command line, e.g.
@@ -674,6 +685,7 @@ mod tests {
         assert_eq!(s("for f in a b; do test -f $f || continue; ./gen.sh $f; done"), "gen.sh");
         assert_eq!(s("while [ -f lock ]; do sleep 1; done; ./gen.sh"), "gen.sh");
         assert_eq!(s("for ((i=0;i<3;i++)); do ./r.sh $i; done"), "r.sh");
+        assert_eq!(s("for ((i=0;i<n;i+=2)); do ./r.sh $i; done"), "r.sh");
         // Real programs with such characters still count.
         assert_eq!(s("g++ -O2 x.cpp"), "g++");
         assert_eq!(s("cd x && g++ main.cpp"), "g++");
