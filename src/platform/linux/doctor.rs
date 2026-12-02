@@ -89,7 +89,7 @@ fn ram_check() -> Check {
 }
 
 /// NVIDIA cards need NVML. Reported when NVML loads or when the PCI bus shows an NVIDIA GPU.
-/// Not queried while every NVIDIA GPU is runtime-suspended: that would wake it.
+/// Not queried while every NVIDIA GPU is asleep (runtime-suspended or changing state): that would wake it.
 fn nvml_check(adapters: &[gpu::Adapter]) -> Option<Check> {
     let nvidia_on_pci = gpu::drm_cards().iter().any(|c| c.driver == "nvidia") || !gpu::nvidia_pci_slots().is_empty();
     if !nvml::available() {
@@ -100,7 +100,7 @@ fn nvml_check(adapters: &[gpu::Adapter]) -> Option<Check> {
     if gpu::nvidia_asleep() {
         return Some(check(
             "nvml",
-            Ok("not queried: the NVIDIA GPU is runtime-suspended and rigsem does not wake it".into()),
+            Ok("not queried: the NVIDIA GPU is asleep (runtime-suspended) and rigsem does not wake it".into()),
         ));
     }
     let Some(s) = nvml::session() else {
@@ -120,7 +120,7 @@ fn nvml_check(adapters: &[gpu::Adapter]) -> Option<Check> {
 fn gpu_load_check(selected: Option<&gpu::Adapter>) -> Check {
     let Some(a) = selected else { return check("gpu-load", Ok("skipped (no GPU)".into())) };
     let detail = match a.vendor {
-        Vendor::Nvidia if gpu::suspended(&a.slot) => "NVML per-process memory and utilisation (GPU asleep now)".into(),
+        Vendor::Nvidia if gpu::asleep(&a.slot) => "NVML per-process memory and utilisation (GPU asleep now)".into(),
         Vendor::Nvidia => match nvml::session().and_then(|s| s.process_util(&a.slot, 0)) {
             Some(_) => "NVML per-process memory and utilisation".to_string(),
             None => "NVML per-process memory; utilisation not supported, a job's GPU load is unmeasured".to_string(),

@@ -416,8 +416,14 @@ mod tests {
     }
 
     /// Only meaningful on a machine with the NVIDIA driver; elsewhere NVML is simply absent.
+    /// Skipped while any NVIDIA GPU sleeps: `nvmlInit` would wake it, which rigsem itself never
+    /// does, and a test run should not either.
     #[test]
     fn devices_are_listed_when_nvml_works() {
+        use super::super::gpu;
+        if gpu::nvidia_pci_slots().iter().any(|s| gpu::asleep(s)) {
+            return;
+        }
         let Some(s) = session() else { return };
         for d in s.devices() {
             assert!(!d.name.is_empty() && d.total_bytes > 0, "{d:?}");

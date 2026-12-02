@@ -362,9 +362,10 @@ AMD Radeon 780M APU).
       so VRAM requests are charged to RAM.
     - Intel integrated GPUs (i915, xe at `00:02.0`) are listed as integrated with no dedicated
       memory. Discrete Intel GPUs are not listed yet.
-    - A laptop dGPU that is runtime-suspended (`power/runtime_status` is `suspended`) is not
-      queried: nothing uses it, its use reads 0. rigsem does not call NVML while the NVIDIA GPU
-      is runtime-suspended: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
+    - A laptop dGPU that is asleep is not queried: its `power/runtime_status` is `suspended`, or
+      `suspending`, `resuming` or `error` (querying it mid-transition could wake it again). Only
+      `active`, `unsupported` or no such file (no runtime power management) count as awake.
+      rigsem does not call NVML while the NVIDIA GPU is asleep: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
       `0x10de`, class `0x03xxxx`) is suspended, the adapter is listed from sysfs as
       `NVIDIA GPU 10DE:<device>` with its memory unknown. It stays the default; until a snapshot
       finds it awake and reads its name and memory through NVML, it is left out of the snapshot,
@@ -372,6 +373,15 @@ AMD Radeon 780M APU).
       just before each NVML use; a GPU that suspends right after that check can still be woken
       once. Verified on an RTX 4070 Laptop GPU (RTD3): `status`, `run`, `status --json` and
       `doctor` leave a suspended GPU suspended.
+    - A job started while the NVIDIA GPU sleeps: on Linux the runner also samples the GPU when
+      the snapshot left it out but `list_gpus` lists it. A sample taken while the GPU sleeps is
+      "not measured" (`gpu_asleep`, busy NaN, no NVML call) unless the job's previous GPU sample
+      was a finite measurement; then it is a measured 0 % (nothing can be using a sleeping GPU,
+      and the 0 % covers no time of unknown use). The runner restarts its GPU clock at each
+      `gpu_asleep` sample, so the first measurement after a job's CUDA or Vulkan work wakes the
+      GPU is weighted only by the time since the last sleeping check (NVML is asked only for
+      samples from then on), not by the time since the job began. A job during which the GPU
+      never wakes is recorded with `gpu_measured = false`.
 - **Game detection.** A running process whose `comm` (or, for names cut to 15 bytes, the file
   name of argv[0], also a Windows path under Wine or Proton) matches `gpu.game_processes`,
   case-insensitive, `.exe` ignored. Else, with `gpu.game_gpu_threshold_percent > 0`, the busiest
@@ -723,13 +733,16 @@ section talks about the remaining runs.
    else cfg.windows.background_windows, memory_limit_mb, active_process_limit, env:
    [RIGSEM_JOB], .. }` (see "Nested runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
-   with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
+   with_gpu is true every `gpu_interval_ms` (and only when a GPU exists: in the last queue
+   snapshot; on Linux also when `list_gpus` lists one the snapshot left out). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
-   utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`. Before the first
-   full sample, memory-only samples (`sample(false)`, peaks of working set and commit) at 50,
-   150, 350 and 750 ms after the start, those that come before `interval_ms`: a job shorter than
-   the interval would otherwise be sampled only after its exit, with no live process, and be
-   learned as 0 MB. They leave CPU and GPU alone (windows that short would be noise).
+   utilisation time-weighted mean (a NaN sample is skipped and the next finite one covers the
+   time since the last; a `gpu_asleep` sample also restarts that clock). Every ~2 s
+   `update_running(procs, usage)`. Before the first full sample, memory-only samples
+   (`sample(false)`, peaks of working set and commit) at 50, 150, 350 and 750 ms after the start,
+   those that come before `interval_ms`: a job shorter than the interval would otherwise be
+   sampled only after its exit, with no live process, and be learned as 0 MB. They leave CPU and
+   GPU alone (windows that short would be noise).
 5. Runaway limit (Windows, only when configured): after the job ended, `Job::limit_hit` says
    whether a limit stopped it. If so, print `rigsem: stopped <kind>: its processes reached the job
    memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
