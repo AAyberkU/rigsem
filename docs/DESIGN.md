@@ -221,6 +221,17 @@ untested.
     `adapter_id` `apple-unified`, `dedicated_total_mb` 0 and `integrated` true. Admission then
     charges VRAM requests to RAM, which is correct for unified memory. On Intel Macs there is no
     GPU entry (it could be discrete and this layer does not tell); VRAM is still charged to RAM.
+  - GPU working-set limit (`src/platform/macos/gpu_limit.rs`): the GPU cannot use all unified
+    memory. The limit is `sysctl iogpu.wired_limit_mb` when non-zero, else Metal's
+    `MTLDevice.recommendedMaxWorkingSetSize` (measured on an M5 Pro with 24 GB: 18186 MB, 74.0 % of
+    RAM). There is no sysctl or IOKit property for the default and Apple documents no formula, so
+    rigsem asks Metal: `MTLCreateSystemDefaultDevice` and `objc_msgSend` through the system `Metal`
+    framework and `objc` library (no crate; the device is released). Read once per process, only on
+    Apple Silicon; any failure gives unknown and nothing is shown (fail open). It is display and
+    warning only: `rigsem status` and `doctor` show it, `--json` has `vram.working_set_limit_mb`, and
+    when a job's VRAM request (declared or learned) is above it `run` and `plan` print one line
+    `rigsem: <kind> asks for X GB VRAM, the GPU can use at most Y GB on this Mac (iogpu.wired_limit_mb)`.
+    The job still runs; admission and RAM charging do not change.
   - GPU used: IOKit, no root (`src/platform/macos/gpu.rs`, linked against the IOKit and
     CoreFoundation frameworks, no extra crate). `IOServiceGetMatchingServices` on `IOAccelerator`,
     then `IORegistryEntryCreateCFProperty("PerformanceStatistics")` gives `In use system memory`
@@ -309,7 +320,7 @@ untested.
   the work when that one holds one). A job stopped at its maximum run time releases it once the
   tree is stopped. Ignored on Windows and Linux (macOS only).
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
-  measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
+  measurement (`proc_pid_rusage` on rigsem itself), the priority settings, the GPU working-set limit (informational), and whether the IOKit
   GPU counters and the per-process GPU time are readable (informational: unavailable only means a
   job's GPU load is unmeasured), whether a power assertion can be created (informational,
   `keep-awake`), and the power state: `thermal` (the pressure level now) and `power`
@@ -345,13 +356,16 @@ AMD Radeon 780M APU).
   character, and such a process must not drop out of sampling.
 - **Snapshot.**
   - RAM: `MemTotal` and `MemAvailable` from `/proc/meminfo` (the kernel's own estimate of what a
-    new program can take without swapping). When rigsem runs inside a cgroup v2 with a limit (a
-    container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`), total and available are
-    lowered to the tightest limit on its cgroup path, the root of the cgroup mount included
+    new program can take without swapping). The huge page pool for hugetlbfs is taken out of
+    `MemTotal` (`Hugetlb`, or `HugePages_Total × Hugepagesize` before Linux 4.16): ordinary
+    allocations cannot use it, and `MemAvailable` already leaves it out. When rigsem runs inside
+    a cgroup v2 with a limit (a container, or a systemd unit or scope with `MemoryMax`/`MemoryHigh`),
+    total and available are lowered to the tightest limit on its cgroup path, the root of the cgroup mount included
     (inside a container with its own cgroup namespace the path is `/` and the container's limit
     is in that root; a host's real root has no limit file), available being the limit minus
     `memory.current` minus inactive file cache. Jobs start in that cgroup, so that is their room.
-    `ram.total_override_mb` works as on Windows.
+    The limit applies after the pool is taken out (the memory controller does not charge hugetlb
+    pages by default). `ram.total_override_mb` works as on Windows: it replaces the total as given.
   - CPUs: `available_parallelism` (rigsem's affinity mask and cgroup CPU quota).
   - GPU: NVIDIA GPUs through NVML, AMD and Intel through DRM sysfs (`/sys/class/drm/card*`).
     `adapter_id` is `pci-<slot>`. The default is a discrete adapter before an integrated one,
@@ -374,9 +388,41 @@ AMD Radeon 780M APU).
       so VRAM requests are charged to RAM.
     - Intel integrated GPUs (i915, xe at `00:02.0`) are listed as integrated with no dedicated
       memory. Discrete Intel GPUs are not listed yet.
-    - A laptop dGPU that is runtime-suspended (`power/runtime_status` is `suspended`) is not
-      queried: nothing uses it, its use reads 0. rigsem does not call NVML while the NVIDIA GPU
-      is runtime-suspended: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
+    - DRM fdinfo per client (`/proc/<pid>/fdinfo/<fd>` of open `/dev/dri` files), after the
+      kernel's `Documentation/gpu/drm-usage-stats.rst`; keys rigsem does not use are ignored.
+      Memory per region: `drm-resident-<region>`, else the deprecated `drm-memory-<region>`
+      (older amdgpu), else `drm-total-<region>`. VRAM is `vram` (amdgpu), `vram0` and `vram1`
+      (xe). GTT is `gtt` (amdgpu, xe; system memory mapped for the GPU), counted only on an
+      integrated adapter. Not counted: `cpu` (amdgpu) and `system` (xe), which hold buffers not
+      mapped for the GPU (TTM's system placement: evicted); xe's `stolen`, memory the firmware
+      reserves (outside `MemTotal` on an integrated GPU) that only the kernel allocates from;
+      `memory` (panfrost, msm); i915's `system0`, `local0`, `stolen-*` (i915 per-job memory reads
+      0, as in 0.3). Busy: `drm-engine-<e>` in ns (amdgpu, i915) over the wall time since the
+      previous sample. xe reports `drm-cycles-<e>` (busy cycles) and `drm-total-cycles-<e>` (the
+      device's GPU timestamp, the same for every client): per client the busy cycles since the
+      previous sample over the timestamp's advance times `drm-engine-capacity-<e>` (engines in the
+      class, 1 without the key, 0 read as 1), summed per class over the clients, busiest class,
+      capped at 100. The tracker keeps the device's newest timestamp per class from every sample;
+      a job's tracker starts with one read from the first readable client on the device when the
+      job starts (only the device's own `/dev/dri` nodes are read). A client seen for the first
+      time counts its cycles from 0 against that timestamp, so a job's first window is measured.
+      When no client on the device was readable at the start (only the compositor, which this user
+      cannot read, or none), the job's first client only gives the baseline: its first window is
+      NaN and a job shorter than two GPU samples (`sampling.gpu_interval_ms`, 2 s by default) gets
+      no GPU %. A known client missing a class in one sample (xe prints no cycles when it cannot
+      wake an engine) only gives the baseline and keeps its previous counts. A busy cycle count
+      lower than before is held at the larger value until the driver catches up; a timestamp that
+      did not advance measures nothing, one that went back (reset) starts a new baseline. An
+      engine with a ns time ignores its cycles (panfrost, msm report both); cycles without
+      `drm-total-cycles-<e>` (`drm-maxfreq-<e>` instead) are not used. With ns times
+      `drm-engine-capacity-<e>` (i915's video engines) is not applied, as in 0.3: a class's summed
+      time over the wall time is capped at 100, so one of two busy video engines reads 100 % on
+      i915 and 50 % on xe. Busy % is NaN when nothing is measurable. xe
+      support follows the kernel documentation and nvtop; it has not been run on Intel hardware.
+    - A laptop dGPU that is asleep is not queried: its `power/runtime_status` is `suspended`, or
+      `suspending`, `resuming` or `error` (querying it mid-transition could wake it again). Only
+      `active`, `unsupported` or no such file (no runtime power management) count as awake.
+      rigsem does not call NVML while the NVIDIA GPU is asleep: when every NVIDIA display device in `/sys/bus/pci/devices` (vendor
       `0x10de`, class `0x03xxxx`) is suspended, the adapter is listed from sysfs as
       `NVIDIA GPU 10DE:<device>` with its memory unknown. It stays the default; until a snapshot
       finds it awake and reads its name and memory through NVML, it is left out of the snapshot,
@@ -384,13 +430,23 @@ AMD Radeon 780M APU).
       just before each NVML use; a GPU that suspends right after that check can still be woken
       once. Verified on an RTX 4070 Laptop GPU (RTD3): `status`, `run`, `status --json` and
       `doctor` leave a suspended GPU suspended.
+    - A job started while the NVIDIA GPU sleeps: on Linux the runner also samples the GPU when
+      the snapshot left it out but `list_gpus` lists it. A sample taken while the GPU sleeps is
+      "not measured" (`gpu_asleep`, busy NaN, no NVML call) unless the job's previous GPU sample
+      was a finite measurement; then it is a measured 0 % (nothing can be using a sleeping GPU,
+      and the 0 % covers no time of unknown use). The runner restarts its GPU clock at each
+      `gpu_asleep` sample, so the first measurement after a job's CUDA or Vulkan work wakes the
+      GPU is weighted only by the time since the last sleeping check (NVML is asked only for
+      samples from then on), not by the time since the job began. A job during which the GPU
+      never wakes is recorded with `gpu_measured = false`.
 - **Game detection.** A running process whose `comm` (or, for names cut to 15 bytes, the file
   name of argv[0], also a Windows path under Wine or Proton) matches `gpu.game_processes`,
   case-insensitive, `.exe` ignored. Else, with `gpu.game_gpu_threshold_percent > 0`, the busiest
   process that is not in `exclude`, not rigsem and not the desktop (Xorg, Xwayland, KWin, GNOME
   Shell and other compositors) whose GPU busy share since the previous check reaches the
   threshold: per-process utilisation from NVML, or DRM fdinfo engine time on AMD and Intel (the
-  first DRM check only takes the baseline).
+  first DRM check takes a baseline and measures over a 500 ms window, so a game that is already
+  running is found at once).
 - **Job::spawn.** `std::process::Command` (inherited stdio, cwd, env). Between `fork` and `exec`
   the child sets, when asked: nice +10 (`setpriority`; never below rigsem's own nice), I/O class
   best-effort level 7 (`ioprio_set`; the idle class could starve, and a rigsem already in the idle
@@ -454,13 +510,22 @@ AMD Radeon 780M APU).
   inside the tree count once; RSS from `statm` when smaps is unreadable), its running peak is
   `peak_commit_mb`. CPU time counts every member that ever lived (`utime + stime` and the reaped
   children's `cutime + cstime` from `/proc/<pid>/stat`) without counting a child twice once its
-  parent has reaped it, and the root's `wait4` resource usage when it exited. With `with_gpu`:
+  parent has reaped it, and the root's `wait4` resource usage when it exited. A process that
+  vanishes in the same sampling interval as its parent is folded too when that parent folds
+  (a chain like make → sh → gcc → as ending between two samples reaches the surviving ancestor's
+  children time in full); an orphan reaped by init in that same interval cannot be told apart and
+  is left out. With `with_gpu`:
   NVIDIA per-process memory from the compute and graphics process lists
-  (`nvmlDeviceGetComputeRunningProcesses_v3`, `..GraphicsRunningProcesses_v3`) and per-process
+  (`nvmlDeviceGetComputeRunningProcesses_v3`, `..GraphicsRunningProcesses_v3`; drivers before
+  R510, such as the 470 legacy branch, only have `_v2`, which fills the same
+  `nvmlProcessInfo_v2_t`) and per-process
   utilisation (`nvmlDeviceGetProcessUtilization`, busiest of SM, encoder and decoder); AMD and
-  Intel from DRM fdinfo of the members' open `/dev/dri` files (`drm-resident-vram`, plus GTT on
-  an integrated GPU; busiest `drm-engine-*` time over the wall time). Busy % is NaN when it
-  cannot be measured.
+  Intel from DRM fdinfo of the members' open `/dev/dri` files (VRAM regions, plus GTT on an
+  integrated GPU; busiest `drm-engine-*` time over the wall time, or on xe busiest
+  `drm-cycles-*` over `drm-total-cycles-*`; see GPU above). Busy % is NaN when it cannot be
+  measured. When the members' GPU memory cannot be read (NVML does not start, or has neither
+  process list), the sample sets `vram_unmeasured` instead of reporting 0 VRAM; a
+  runtime-suspended GPU is used by nobody and reads a measured 0.
 - **Job::wait_timeout.** Non-blocking `wait4(WNOHANG)` every 20 ms. A normal exit gives its code,
   a death by signal gives 128 + signal.
 - **resolve_program.** As on macOS: a name with a `/` is used as given, else `PATH` in order for a
@@ -659,9 +724,16 @@ variables.
 A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
 
 - Program = file stem of argv[0], lower-cased, without `.exe`/`.cmd`/`.bat`.
-- Shell wrappers are unwrapped: `bash|sh -c <script>`, `cmd /c <script>`,
+- Shell wrappers are unwrapped: `bash|sh [options] -c <script>` (only a `-c` among the
+  options before the first other word; `bash build.sh -c release` passes `-c` to `build.sh`),
+  `cmd /c <script>`,
   `powershell|pwsh [-NoProfile] -Command <script>` → derive from the first heavy-looking simple
-  command of the script (or its first simple command).
+  command of the script, else its first command that does the work (not `cd`, `echo`, `export`
+  and the like, not a test such as `[ -f x ]`, `[[ a && b ]]` or `while read`, not the
+  `for f in ...`, `for ((...))` or `case x in` part of a loop, not `exit`, `continue`, `sleep`
+  and other script flow), else its first simple command.
+- `find ... -exec|-execdir|-ok|-okdir <cmd> ;` (or `+`): the command it runs counts as a simple
+  command of its own, before the `find`, for the kind and for the hook's heavy patterns.
 - Interpreters take the script file name: `python|python3|py|node|deno|bun|ruby|perl [flags]
   <file>` → `python:gen_level.py`; `python -m module` → `python:-m:module`; `uv run <x>`,
   `npx <x>`, `pnpm exec <x>` → `npx:<x>`.
@@ -670,6 +742,9 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
   `dotnet test x.sln` → `dotnet:test`, `ollama run llama3:8b` → `ollama:run:llama3:8b`
   (model names matter for ollama/llama-* tools: keep the first non-flag argument after the
   subcommand).
+  Global options before the subcommand are left out for the tools the hook also reads that way
+  (`npm --prefix web run build` → `npm:run:build`, `docker compose -f dev.yml build` →
+  `docker:compose:build`).
 - Everything else → program name only (`ffmpeg`).
 - Kinds are at most 80 characters, lowercase, whitespace replaced by `_`.
 
@@ -691,7 +766,8 @@ section talks about the remaining runs.
 - `--override`: use declared values; missing ones fall back to history, then defaults.
   Source `override`.
 - History present (≥ 1 run): `ram = p90(peak_ram_mb) * headroom`,
-  `vram = p90(peak_vram_mb) * headroom` (0 when the p90 is below 64 MiB),
+  `vram = p90(peak_vram_mb) * headroom` (0 when the p90 is below 64 MiB; a run with
+  `vram_measured = false` counts with `max(peak_vram_mb, planned.vram_mb)`),
   `cpu = ceil(p90(avg_cores) * headroom)` clamped to 1..logical (use 1..=1024 here; the admission
   clamps exclusive), `gpu = Heavy if most runs were gpu_heavy, else Light if p90 vram > 0 or any
   avg_gpu_util >= 5, else None`. A run with `gpu_measured = false` votes with its `planned.gpu`
@@ -725,9 +801,16 @@ section talks about the remaining runs.
    [RIGSEM_JOB], background_qos: (--qos or cfg.macos.qos) == background, .. }` (see "Nested
    runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
-   with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
+   with_gpu is true every `gpu_interval_ms` (and only when a GPU exists: in the last queue
+   snapshot; on Linux also when `list_gpus` lists one the snapshot left out). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
-   utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`.
+   utilisation time-weighted mean (a NaN sample is skipped and the next finite one covers the
+   time since the last; a `gpu_asleep` sample also restarts that clock). Every ~2 s
+   `update_running(procs, usage)`. Before the first full sample, memory-only samples
+   (`sample(false)`, peaks of working set and commit) at 50, 150, 350 and 750 ms after the start,
+   those that come before `interval_ms`: a job shorter than the interval would otherwise be
+   sampled only after its exit, with no live process, and be learned as 0 MB. They leave CPU and
+   GPU alone (windows that short would be noise).
 5. Runaway limit (Windows, only when configured): after the job ended, `Job::limit_hit` says
    whether a limit stopped it. If so, print `rigsem: stopped <kind>: its processes reached the job
    memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
@@ -744,7 +827,8 @@ section talks about the remaining runs.
    `... spilled 0.9 GB of VRAM into system RAM (runs slower)`.
 7. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
    gpu_heavy = avg_gpu_util >= heavy_threshold_percent, gpu_measured = at least one finite GPU
-   sample, overuse flag), and unless `--quiet` or
+   sample, vram_measured = no GPU sample with `vram_unmeasured` (stored only when false), overuse
+   flag), and unless `--quiet` or
    `output.summary = false` print one line:
    `rigsem: done <kind> in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB, GPU 71% heavy;
    reserved RAM 2.0 GB, CPU 4, VRAM 2.0 GB (from history)`. Omit GPU parts when unused. When the
@@ -913,8 +997,12 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not
   heavy. `is_heavy`: split the command into simple commands on `&&`, `||`, `;`, `|`, newlines
-  (respecting quotes), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
-  each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
+  (respecting quotes; the body of a here-document is input and is skipped, unless a shell word
+  appears on its line, as in `bash <<EOF`, `cat <<EOF | sh` or `ssh host sh -s <<EOF`), strip
+  leading `VAR=value` assignments and wrapper commands with their options (`sudo -u bob`,
+  `time -p`, `env -i`, `nice -n 5`, `timeout 600`, `ionice -c3`, `taskset -c 0-3`, `stdbuf -oL`,
+  `caffeinate -i`, `xargs -P4`), and test each pattern anchored at the start (`^(?:pattern)`)
+  case-insensitively. For `cargo`, `npm`, `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and `gradle` a second text without the global options before the subcommand is tested too (with their values, a cargo `+toolchain`, yarn's `workspace <name>` and the options of `docker compose`), so `pnpm --filter web build` matches `pnpm\s+build` while `npm --prefix build install` does not.
 - Kind = `derive_kind_from_shell(command)`.
 - Permission mode: rewriting with `allow` would skip the user's prompt for the whole command line
   (e.g. `cargo build && rm -rf x`). So the hook rewrites only when `permission_mode` is

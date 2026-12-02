@@ -87,9 +87,28 @@ pub(super) fn placement() -> Result<Placement, Unavailable> {
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// Is `init_cgroup` (the text of `/proc/1/cgroup`) the host's systemd?
+/// cgroup v1 controllers whose binding to a v1 hierarchy takes them away from the unified one
+/// (CPUWeight, IOWeight, memory and cpuset would then not apply), plus systemd's own v1 tree.
+const V1_BLOCKING: [&str; 9] = ["name=systemd", "cpu", "cpuacct", "cpuset", "memory", "blkio", "io", "pids", "freezer"];
+
+/// Is `init_cgroup` (the text of `/proc/1/cgroup`) the host's systemd on the unified hierarchy?
+/// A v1 hierarchy that holds only other controllers (`net_cls`, `net_prio`, `perf_event`, mounted
+/// by a VPN or a container tool) leaves systemd's v2 tree whole, so its line is allowed.
 fn is_host_init(init_cgroup: &str) -> bool {
-    init_cgroup.trim_end() == HOST_INIT_CGROUP
+    let mut unified = false;
+    for line in init_cgroup.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+        if line == HOST_INIT_CGROUP {
+            unified = true;
+            continue;
+        }
+        // "<id>:<controller,...>:<path>"; any other v2 line ("0::...") is not the host's init.
+        let Some((_, rest)) = line.split_once(':') else { return false };
+        let Some((controllers, _)) = rest.split_once(':') else { return false };
+        if controllers.is_empty() || controllers.split(',').any(|c| V1_BLOCKING.contains(&c)) {
+            return false;
+        }
+    }
+    unified
 }
 
 fn placement_with(
@@ -465,6 +484,9 @@ mod tests {
     fn only_the_hosts_pid_1_allows_a_scope() {
         assert!(is_host_init("0::/init.scope\n"));
         assert!(is_host_init("0::/init.scope"));
+        // A unified host where something mounted a v1 net_cls hierarchy (seen on CachyOS).
+        assert!(is_host_init("1:net_cls:/\n0::/init.scope\n"));
+        assert!(is_host_init("2:net_cls,net_prio:/\n1:perf_event:/\n0::/init.scope\n"));
         // The init of a container or sandbox (own PID namespace, host cgroup namespace), a cgroup
         // namespace root or another init, a hybrid v1/v2 host, a subgroup, an unreadable file (hidepid).
         for init in [
@@ -474,6 +496,11 @@ mod tests {
             "12:cpuset:/\n1:name=systemd:/init.scope\n0::/init.scope\n",
             "0::/init.scope/sub\n",
             "",
+            "1:net_cls:/\n",
+            "1:net_cls:/\n0::/\n",
+            "3:cpu,cpuacct:/\n0::/init.scope\n",
+            "2:memory:/\n1:net_cls:/\n0::/init.scope\n",
+            "garbage\n0::/init.scope\n",
         ] {
             assert!(!is_host_init(init), "{init:?}");
         }

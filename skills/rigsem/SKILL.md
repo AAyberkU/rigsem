@@ -134,6 +134,10 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
 - `warning: <kind> measured almost nothing in 7m53s; not learned`: the work ran where rigsem
   could not measure it, or the job really is tiny. The next run reserves your estimate or the
   default. Give `--ram`/`--cpu` and put the heavy program directly after `--`.
+- `asks for X GB VRAM, the GPU can use at most Y GB on this Mac (iogpu.wired_limit_mb)` (Apple
+  Silicon): the declared VRAM is more than the GPU can use, so a local model may fail to load or fall
+  back to the CPU. The job still runs. Lower `--vram`, use a smaller model, or raise the limit with
+  `sudo sysctl iogpu.wired_limit_mb=<MB>` (the user decides; rigsem never changes it).
 - `spilled ... of VRAM into system RAM`: the job ran out of VRAM and is slower.
 - `warning: no systemd scope (...)` (Linux, with `linux.systemd_scope` on): the job runs with
   nice only. Nothing to do.

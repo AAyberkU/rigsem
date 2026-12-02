@@ -37,7 +37,7 @@ Memory values are in MiB (`_mb`). CPU values are logical threads.
 | --- | --- | --- |
 | `margin_percent` | `5.0` | Share of dedicated VRAM that jobs may never take (desktop, browser, games). |
 | `total_override_mb` | unset | Pretend the GPU has this much VRAM. |
-| `adapter` | unset | Pick the GPU whose name contains this text (case-insensitive). Default: the discrete adapter with the most dedicated memory. |
+| `adapter` | unset | Pick the GPU whose name contains this text (case-insensitive). Default: the discrete adapter with the most dedicated memory. The selected adapter decides both the reservation and what is measured (a job's VRAM and GPU load, game detection); on a machine with a dGPU and an iGPU the default is the dGPU, so work running on the iGPU is not measured until you pick it with `adapter` (e.g. `"radeon"`). `rigsem doctor` marks the selected adapter. |
 
 With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 
@@ -56,7 +56,7 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | `heavy_threshold_percent` | `60.0` | A kind whose measured mean GPU utilisation reaches this counts as heavy. |
 | `defer_for_games` | `false` | Hold heavy GPU jobs in the queue while a game runs. |
 | `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. On Linux the process name or, for Wine and Proton games, the `.exe` name (both case-insensitive). |
-| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. On Linux the per-process GPU busy share from NVML (NVIDIA) or DRM fdinfo engine time (AMD, Intel; first check is a baseline); the X server and compositors never count. |
+| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. On Linux the per-process GPU busy share from NVML (NVIDIA) or DRM fdinfo engine time (AMD, Intel; the first check takes a baseline and measures over about half a second (two scans of all processes), so a one-off command is that much slower); the X server and compositors never count. |
 
 ## `[power]`
 
@@ -106,7 +106,7 @@ The reservation for a job with no history and no estimate, and the optional run 
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `interval_ms` | `1000` | How often a running job is measured. |
+| `interval_ms` | `1000` | How often a running job is measured. Its memory is also read a few times in its first 750 ms (those before `interval_ms`), so a shorter job is measured too. |
 | `gpu_interval_ms` | `2000` | GPU counters cost more, so they are read less often. |
 | `warn_tolerance_percent` | `10.0` | Usage above the reservation by more than this share triggers a warning. |
 | `spill_warn_mb` | `256` | Shared GPU memory (spill into system RAM) above this triggers a warning. |
@@ -117,7 +117,7 @@ Controls the Claude Code hook (`rigsem hook pretooluse`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `patterns` | built-in list | Regexes for heavy commands. Each is matched case-insensitively at the start of one simple command (text between `&&`, `\|\|`, `;`, `\|` and newlines), after optional `VAR=value`, `sudo`, `time` and `env`. Setting this replaces the built-in list. |
+| `patterns` | built-in list | Regexes for heavy commands. Each is matched case-insensitively at the start of one simple command (text between `&&`, `\|\|`, `;`, `\|` and newlines), after optional `VAR=value` and wrapper commands with their options (`sudo`, `time`, `env`, `nice`, `timeout`, `ionice`, `taskset`, `stdbuf`, `caffeinate`, `xargs`). For `cargo`, `npm`, `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and `gradle` it is also tried with the global options before the subcommand left out (`pnpm --filter web build` as `pnpm build`, `cargo +nightly test` as `cargo test`). Setting this replaces the built-in list. |
 | `extra_patterns` | `[]` | Added to `patterns` without replacing the defaults. Use this one. |
 | `ignore_patterns` | `[]` | Commands matching any of these are never wrapped. |
 | `wrap_bash` | `true` | Wrap commands of the Bash tool. |
