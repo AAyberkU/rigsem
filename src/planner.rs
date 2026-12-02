@@ -200,10 +200,10 @@ fn kind_of(words: &[String], depth: u8) -> String {
     {
         return kind_from_shell_at(&script, default_regexes(), depth + 1);
     }
-    // `rigsem run -- find . -exec ffmpeg ... ;` (no shell): the command `find` runs is the work.
-    if depth < MAX_DEPTH
-        && let Some(exec) = find_exec_commands(words).first()
-    {
+    // `rigsem run -- find . -exec ffmpeg ... ;` (no shell): the command `find` runs is the work,
+    // the heavy-looking one when there are several, as in a shell line.
+    let execs = if depth < MAX_DEPTH { find_exec_commands(words) } else { Vec::new() };
+    if let Some(exec) = execs.iter().find(|e| matches_heavy(e, default_regexes())).or(execs.first()) {
         return kind_of(exec, depth + 1);
     }
     normalize_kind(&raw_kind(words, depth))
@@ -677,6 +677,9 @@ mod tests {
         // Without a shell (`rigsem run -- find ...`) too.
         assert_eq!(k(&["find", ".", "-name", "*.mp4", "-exec", "ffmpeg", "-i", "{}", "{}.webm", ";"]), "ffmpeg");
         assert_eq!(k(&["find", ".", "-name", "*.o", "-delete"]), "find");
+        let two = ["find", ".", "-exec", "echo", "{}", ";", "-exec", "ffmpeg", "-i", "{}", "{}.webm", ";"];
+        assert_eq!(k(&two), "ffmpeg");
+        assert_eq!(s("find . -exec echo {} \\; -exec ffmpeg -i {} {}.webm \\;"), "ffmpeg");
         // Windows find.exe searches text; it has no -exec.
         assert_eq!(s("find \"error\" log.txt"), "find");
     }
