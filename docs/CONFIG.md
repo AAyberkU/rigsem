@@ -37,7 +37,7 @@ Memory values are in MiB (`_mb`). CPU values are logical threads.
 | --- | --- | --- |
 | `margin_percent` | `5.0` | Share of dedicated VRAM that jobs may never take (desktop, browser, games). |
 | `total_override_mb` | unset | Pretend the GPU has this much VRAM. |
-| `adapter` | unset | Pick the GPU whose name contains this text (case-insensitive). Default: the discrete adapter with the most dedicated memory. |
+| `adapter` | unset | Pick the GPU whose name contains this text (case-insensitive). Default: the discrete adapter with the most dedicated memory. The selected adapter decides both the reservation and what is measured (a job's VRAM and GPU load, game detection); on a machine with a dGPU and an iGPU the default is the dGPU, so work running on the iGPU is not measured until you pick it with `adapter` (e.g. `"radeon"`). `rigsem doctor` marks the selected adapter. |
 
 With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 
@@ -56,7 +56,7 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | `heavy_threshold_percent` | `60.0` | A kind whose measured mean GPU utilisation reaches this counts as heavy. |
 | `defer_for_games` | `false` | Hold heavy GPU jobs in the queue while a game runs. |
 | `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. On Linux the process name or, for Wine and Proton games, the `.exe` name (both case-insensitive). |
-| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. On Linux the per-process GPU busy share from NVML (NVIDIA) or DRM fdinfo engine time (AMD, Intel; first check is a baseline); the X server and compositors never count. |
+| `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. On Linux the per-process GPU busy share from NVML (NVIDIA) or DRM fdinfo engine time (AMD, Intel; the first check takes a baseline and measures over about half a second (two scans of all processes), so a one-off command is that much slower); the X server and compositors never count. |
 
 ## `[power]`
 

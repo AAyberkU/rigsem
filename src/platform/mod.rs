@@ -136,6 +136,27 @@ pub struct Check {
     pub detail: String,
 }
 
+/// The `doctor` line for a `[vram] adapter` text that matches no GPU name (the default GPU is
+/// used then), as the platform selection does: trimmed, case-insensitive, substring.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn adapter_warning<'a>(
+    wanted: Option<&str>,
+    mut names: impl Iterator<Item = &'a str>,
+    default_name: Option<&str>,
+) -> Option<Check> {
+    let wanted = wanted.map(str::trim).filter(|w| !w.is_empty())?;
+    let lower = wanted.to_lowercase();
+    if names.any(|n| n.to_lowercase().contains(&lower)) {
+        return None;
+    }
+    let using = default_name.map_or("no GPU".to_string(), |n| format!("the default ({n})"));
+    Some(Check {
+        name: "vram adapter".into(),
+        ok: true,
+        detail: format!("warning: [vram] adapter = \"{wanted}\" matches no GPU; using {using}"),
+    })
+}
+
 /// The longest parent chain `ancestors` follows (see docs/DESIGN.md "Nested runs").
 pub(crate) const MAX_ANCESTORS: usize = 64;
 
@@ -201,7 +222,8 @@ pub(crate) fn parent_chain(start: ProcId, parent_of: impl Fn(&ProcId) -> Option<
 // /// While waiting on a child, let Ctrl+C reach the child but not end rigsem.
 // pub fn ignore_ctrl_c();
 // pub fn list_gpus() -> anyhow::Result<Vec<GpuInfo>>;
-// pub fn doctor() -> Vec<Check>;
+// /// Platform checks; the config decides which GPU is the default (`[vram] adapter`).
+// pub fn doctor(cfg: &crate::config::Config) -> Vec<Check>;
 // /// macOS: holds a power assertion that stops idle system sleep until dropped (on by default).
 // pub struct KeepAwake;  impl KeepAwake { pub fn acquire(reason: &str) -> anyhow::Result<KeepAwake>; pub fn release(self); }
 
@@ -226,7 +248,7 @@ fn _signature_check() {
         let _: Option<PathBuf> = resolve_program("x");
         ignore_ctrl_c();
         let _: Vec<GpuInfo> = list_gpus()?;
-        let _: Vec<Check> = doctor();
+        let _: Vec<Check> = doctor(cfg);
         Ok(())
     }
 }

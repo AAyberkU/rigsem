@@ -207,6 +207,20 @@ may change between minor versions; every such change is listed here.
   wakes is recorded as `gpu_measured: false`. rigsem still never wakes a sleeping GPU itself.
 - Linux: a GPU that is `suspending`, `resuming` or in `error` (`power/runtime_status`) now counts
   as asleep like a `suspended` one, so NVML is not called on it mid-transition.
+### Fixed
+- Linux: `systemd_scope` works on a unified-cgroup host whose `/proc/1/cgroup` also lists a v1
+  hierarchy with only network or perf controllers (for example `1:net_cls:/`, mounted by a VPN or
+  container tool). Before, any extra line read as "PID 1 is not the host's systemd" and jobs got
+  nice only. A real hybrid host (`name=systemd`, or cpu, memory, io, cpuset or pids on v1) still
+  falls back to nice.
+### Fixed
+
+- Linux, Windows: `rigsem doctor` ignored `[vram] adapter` when marking the default GPU and
+  describing how its load is measured; it now follows the config like a real run, and warns
+  when the setting matches no GPU.
+- Linux (AMD, Intel): the first game check of a process (a fresh `rigsem run`, `status`, `plan`)
+  only took a baseline and saw no game, so a job could start next to a busy game. It now
+  measures over about half a second.
 - Linux: CPU time was counted twice when a process and its parent ended between two samples (a
   build chain such as make → sh → gcc → cc1): the child's last seen time was added on top of the
   ancestor's children time, which already held it. A 6-file `make -j1` measured 1.6 average and
