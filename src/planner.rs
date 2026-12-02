@@ -162,6 +162,41 @@ const LEADING_VALUE_OPTIONS: &[(&str, &[&str])] = &[
     ("bun", &["--cwd", "-F", "--filter"]),
     ("go", &["-C"]),
     ("docker", &["--context", "-c", "-H", "--host", "--config", "-l", "--log-level"]),
+    ("podman", &["--connection", "-c", "--url", "--root", "--runroot", "--log-level"]),
+    // Not `-j`/`-l`: their value is optional (`make -j all`), and a bare count is no target anyway.
+    ("make", &["-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir", "-o", "--old-file", "-W"]),
+    ("mingw32-make", &["-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir", "-o", "--old-file", "-W"]),
+    ("git", &["-C", "-c", "--git-dir", "--work-tree", "--namespace"]),
+    (
+        "gradle",
+        &[
+            "-p",
+            "--project-dir",
+            "-b",
+            "--build-file",
+            "-c",
+            "--settings-file",
+            "-g",
+            "--gradle-user-home",
+            "-I",
+            "--init-script",
+        ],
+    ),
+    (
+        "gradlew",
+        &[
+            "-p",
+            "--project-dir",
+            "-b",
+            "--build-file",
+            "-c",
+            "--settings-file",
+            "-g",
+            "--gradle-user-home",
+            "-I",
+            "--init-script",
+        ],
+    ),
 ];
 
 /// Options of `docker compose` (before its subcommand) that take a value.
@@ -726,6 +761,12 @@ mod tests {
         assert_eq!(derive_kind_from_shell("yarn workspace web build"), "yarn:build");
         assert_eq!(derive_kind_from_shell("docker compose -f dev.yml build web"), "docker:compose:build");
         assert_eq!(derive_kind_from_shell("git pull && go -C svc build ./..."), "go:build");
+        assert_eq!(derive_kind_from_shell("make -C build"), "make");
+        assert_eq!(derive_kind_from_shell("make -C sub -j 8 all"), "make:all");
+        assert_eq!(derive_kind_from_shell("make -j all"), "make:all");
+        assert_eq!(derive_kind_from_shell("git -C repo status"), "git:status");
+        assert_eq!(derive_kind_from_shell("./gradlew -p app assembleDebug"), "gradlew:assembledebug");
+        assert_eq!(derive_kind_from_shell("podman --connection x build ."), "podman:build");
         assert!(without_leading_options("cargo", &shell::words("build --release")).is_none());
         assert!(without_leading_options("ffmpeg", &shell::words("-i a b")).is_none());
     }

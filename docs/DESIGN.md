@@ -597,7 +597,8 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   heavy. `is_heavy`: split the command into simple commands on `&&`, `||`, `;`, `|`, newlines
   (respecting quotes), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
   each pattern anchored at the start (`^(?:pattern)`) case-insensitively. For `cargo`, `npm`,
-  `pnpm`, `yarn`, `bun`, `go` and `docker` a second text without the global options before the
+  `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and
+  `gradle` a second text without the global options before the
   subcommand is tested too (with their values, a cargo `+toolchain`, yarn's `workspace <name>`
   and the options of `docker compose`), so `pnpm --filter web build` matches `pnpm\s+build`
   while `npm --prefix build install` does not.

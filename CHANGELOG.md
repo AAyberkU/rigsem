@@ -13,9 +13,11 @@ may change between minor versions; every such change is listed here.
   `npm --prefix web run build`, `yarn workspace web build`, `cargo +nightly build`,
   `cargo --manifest-path a/Cargo.toml test`, `go -C svc build` and
   `docker compose -f dev.yml build` did not match the built-in patterns. For `cargo`, `npm`,
-  `pnpm`, `yarn`, `bun`, `go` and `docker` the patterns are now also tried without those
+  `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and
+  `gradle` the patterns are now also tried without those
   options (configured `hook.patterns` too), and the kind leaves them out the same way:
-  `npm --prefix web run build` is `npm:run:build` (was `npm:web:run`), as after `cd web`.
+  `npm --prefix web run build` is `npm:run:build` (was `npm:web:run`), as after `cd web`;
+  `make -C build` is `make` (was `make:build`), `git -C repo status` is `git:status`.
 
 ## [0.3.1] - 2026-11-30
 
