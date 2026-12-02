@@ -592,7 +592,8 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not
   heavy. `is_heavy`: split the command into simple commands on `&&`, `||`, `;`, `|`, newlines
-  (respecting quotes; the body of a here-document is input and is skipped), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
+  (respecting quotes; the body of a here-document is input and is skipped, unless a shell on
+  its line reads it, as in `bash <<EOF` or `cat <<EOF | sh`), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
   each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
 - Kind = `derive_kind_from_shell(command)`.
 - Permission mode: rewriting with `allow` would skip the user's prompt for the whole command line
