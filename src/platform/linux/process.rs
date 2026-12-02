@@ -125,12 +125,23 @@ pub fn is_alive(p: &ProcId) -> bool {
     }
 }
 
-/// Find an executable like a shell would: a name with a slash is used as given, otherwise each
-/// PATH entry in order; only regular files with an execute bit count.
+/// This process's live parent chain (/proc), nearest first: see `platform::parent_chain`.
+/// A start time that no longer matches (the process exited, its PID was reused) ends the chain.
+pub fn ancestors() -> Vec<ProcId> {
+    let parent = |c: &ProcId| {
+        let me = entry(c.pid).filter(|e| e.start_time == c.start_time)?;
+        entry(me.ppid).filter(|p| !p.zombie).map(|p| p.id())
+    };
+    super::super::parent_chain(current_process(), parent)
+}
+
+/// Find an executable like a shell would: a name with a slash is used as given unless it is
+/// missing or a directory, otherwise each PATH entry in order; only regular files with an
+/// execute bit count.
 pub fn resolve_program(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
     if name.contains('/') {
-        return p.exists().then(|| p.to_path_buf());
+        return std::fs::metadata(p).is_ok_and(|m| !m.is_dir()).then(|| p.to_path_buf());
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|d| !d.as_os_str().is_empty())
@@ -242,6 +253,9 @@ mod tests {
         assert_eq!(resolve_program("/nonexistent/rigsem"), None);
         let dir = std::env::temp_dir().join(format!("rigsem-resolve-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // A directory is not a program, as on macOS.
+        assert_eq!(resolve_program(dir.to_str().unwrap()), None);
+        assert_eq!(resolve_program("/tmp/"), None);
         let file = dir.join("data.txt");
         std::fs::write(&file, "x").unwrap();
         assert!(!is_executable(&file));

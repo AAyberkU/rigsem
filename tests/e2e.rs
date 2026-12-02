@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -418,23 +418,561 @@ fn ctrl_c_reaches_the_job() {
          sys.exit(code)\n",
     )
     .unwrap();
-    let results: Vec<(String, Option<i32>)> = [false, true]
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    // Direct, under rigsem, and inline in a nested run (rigsem inside a rigsem job).
+    let results: Vec<(String, Option<i32>)> = [&[][..], &["run", "-q", "--"], &["run", "-q", "--", rigsem, "run", "--"]]
         .into_iter()
-        .map(|wrapped| {
-            let result = home.dir.join(format!("result-{wrapped}.txt"));
-            let mut cmd = if wrapped {
-                let mut c = home.cmd(&["run", "-q", "--", python]);
-                c.arg(&child);
-                c
+        .enumerate()
+        .map(|(i, prefix)| {
+            let result = home.dir.join(format!("result-{i}.txt"));
+            let mut cmd = if prefix.is_empty() {
+                Command::new(python)
             } else {
-                let mut c = Command::new(python);
-                c.arg(&child);
+                let mut c = home.cmd(prefix);
+                c.arg(python);
                 c
             };
-            let status = cmd.arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
+            let status = cmd.arg(&child).arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
             (std::fs::read_to_string(&result).unwrap_or_default(), status.code())
         })
         .collect();
     assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
     assert_eq!(results[1], results[0], "under rigsem");
+    assert_eq!(results[2], results[0], "nested run, inline");
+}
+
+/// A run inside a job on a full machine: the inner run must not queue behind its own parent.
+#[test]
+fn nested_run_runs_inline_on_a_full_machine() {
+    // 2 GiB usable RAM: the outer job holds 1.5 GiB, so a second reservation could never start.
+    let home = Home::new(
+        "nested",
+        "[ram]
+margin_percent = 0.0
+total_override_mb = 2048
+",
+    );
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child = home
+        .cmd(&[
+            "run",
+            "--kind",
+            "e2e:outer",
+            "--ram",
+            "1536M",
+            "--",
+            rigsem,
+            "run",
+            "--kind",
+            "e2e:inner",
+            "--ram",
+            "1536M",
+            "--",
+            "cmd",
+            "/c",
+            "exit",
+            "7",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > WAIT_LIMIT {
+            let _ = child.kill();
+            panic!("nested run did not finish: the inner job queued behind its parent");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert!(err.contains("rigsem: inside job e2e:outer, running inline under its reservation"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+    assert!(err.contains("rigsem: done e2e:outer in "), "{err}");
+
+    let all = home.json(&["history", "--json"]);
+    let kinds = all["kinds"].as_array().unwrap();
+    assert!(kinds.iter().any(|k| k["kind"] == "e2e:outer" && k["runs"] == 1), "{all}");
+    assert!(!kinds.iter().any(|k| k["kind"] == "e2e:inner"), "{all}");
+}
+
+/// A copied or made-up variable is not a parent job: the run reserves like any other.
+#[test]
+fn forged_job_variable_is_ignored() {
+    let home = Home::new("forged", "");
+    let out = home
+        .cmd(&["run", "--kind", "e2e:forged", "--", "cmd", "/c", "exit", "0"])
+        .env("RIGSEM_JOB", format!("{}:1:1:e2e:fake", std::process::id()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("running inline"), "{err}");
+    assert!(err.contains("rigsem: done e2e:forged in "), "{err}");
+    let all = home.json(&["history", "--json"]);
+    assert!(all["kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "e2e:forged"), "{all}");
+}
+
+/// A throwaway git repository with one empty commit and `counter.txt` ignored, so a job can
+/// log its runs there without making the tree dirty. None when git is not installed.
+fn clean_repo(name: &str) -> Option<PathBuf> {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("rigsem-e2e-repo-{name}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".gitignore"), "counter.txt\n").unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success())
+    };
+    (git(&["init", "-q"]) && git(&["add", ".gitignore"]) && git(&["commit", "-q", "-m", "init"])).then_some(dir)
+}
+
+/// `rigsem run <flags> -- cmd /c "<script>"` in `dir`, in the background. The script appends
+/// a line to `counter.txt`, sleeps about 3 seconds and exits with 7.
+fn spawn_counted(home: &Home, dir: &Path, flags: &[&str]) -> Child {
+    let mut args = vec!["run"];
+    args.extend_from_slice(flags);
+    args.extend_from_slice(&["--", "cmd", "/c", "echo x>> counter.txt & ping -n 4 127.0.0.1 >nul & exit 7"]);
+    home.cmd(&args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap()
+}
+
+fn runs_counted(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("counter.txt")).map_or(0, |t| t.lines().count())
+}
+
+#[test]
+fn dedupe_runs_an_identical_job_once() {
+    let Some(repo) = clean_repo("dedupe") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("dedupe", "");
+    let a = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dd"]);
+    home.wait_status("e2e:dd running", |s| kinds_in(s, "running").contains(&"e2e:dd".to_string()));
+    let b = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dd"]);
+    let b = b.wait_with_output().unwrap();
+    let a = a.wait_with_output().unwrap();
+
+    assert_eq!(a.status.code(), Some(7), "{}", text(&a.stderr));
+    assert_eq!(b.status.code(), Some(7), "{}", text(&b.stderr));
+    assert_eq!(runs_counted(&repo), 1, "the job must run once");
+    let err = text(&b.stderr);
+    assert!(err.contains("rigsem: same job already running (pid "), "{err}");
+    assert!(err.contains("), waiting for its result"), "{err}");
+    assert!(err.contains("rigsem: same job finished (exit 7)"), "{err}");
+    assert!(!err.contains("rigsem: done"), "the duplicate runs nothing: {err}");
+    assert!(text(&a.stderr).contains("rigsem: done e2e:dd"), "{}", text(&a.stderr));
+    eprintln!("duplicate stderr:\n{err}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// A first run stopped by `--max-time` leaves 124 for its duplicates, written before its ticket
+/// goes, so they neither hang nor run the job again.
+#[test]
+fn dedupe_duplicate_gets_the_max_time_exit_code() {
+    let Some(repo) = clean_repo("dedupe-maxtime") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("dedupe-maxtime", "");
+    let flags = ["--dedupe", "--max-time", "2", "--kind", "e2e:ddmt"];
+    let a = spawn_counted(&home, &repo, &flags);
+    home.wait_status("e2e:ddmt running", |s| kinds_in(s, "running").contains(&"e2e:ddmt".to_string()));
+    let b = spawn_counted(&home, &repo, &flags);
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert_eq!(a.status.code(), Some(124), "{}", text(&a.stderr));
+    assert_eq!(b.status.code(), Some(124), "{}", text(&b.stderr));
+    assert!(text(&b.stderr).contains("rigsem: same job finished (exit 124)"), "{}", text(&b.stderr));
+    assert_eq!(runs_counted(&repo), 1, "the job must run once");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn without_dedupe_both_jobs_run() {
+    let Some(repo) = clean_repo("nodedupe") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("nodedupe", "");
+    let a = spawn_counted(&home, &repo, &["--kind", "e2e:nd"]);
+    home.wait_status("e2e:nd running", |s| kinds_in(s, "running").contains(&"e2e:nd".to_string()));
+    let b = spawn_counted(&home, &repo, &["--kind", "e2e:nd"]);
+    let b = b.wait_with_output().unwrap();
+    let a = a.wait_with_output().unwrap();
+    assert_eq!((a.status.code(), b.status.code()), (Some(7), Some(7)));
+    assert_eq!(runs_counted(&repo), 2, "without --dedupe every run starts");
+    assert!(!text(&b.stderr).contains("same job"), "{}", text(&b.stderr));
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn dedupe_config_key_turns_it_on() {
+    let Some(repo) = clean_repo("dedupe-cfg") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("dedupe-cfg", "dedupe = true\n");
+    let a = spawn_counted(&home, &repo, &["--kind", "e2e:cfg"]);
+    home.wait_status("e2e:cfg running", |s| kinds_in(s, "running").contains(&"e2e:cfg".to_string()));
+    let b = spawn_counted(&home, &repo, &["--kind", "e2e:cfg"]);
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert_eq!((a.status.code(), b.status.code()), (Some(7), Some(7)));
+    assert_eq!(runs_counted(&repo), 1);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn dedupe_with_untracked_files_runs_normally() {
+    let Some(repo) = clean_repo("dedupe-dirty") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    std::fs::write(repo.join("scratch.txt"), "work in progress").unwrap();
+    let home = Home::new("dedupe-dirty", "");
+    let a = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dirty"]);
+    home.wait_status("e2e:dirty running", |s| kinds_in(s, "running").contains(&"e2e:dirty".to_string()));
+    let b = spawn_counted(&home, &repo, &["--dedupe", "--kind", "e2e:dirty"]);
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert_eq!((a.status.code(), b.status.code()), (Some(7), Some(7)));
+    assert_eq!(runs_counted(&repo), 2, "a dirty tree is never shared");
+    let err = text(&b.stderr);
+    // The reason names the actual cause: an untracked file, not uncommitted changes.
+    assert!(
+        err.contains("rigsem: dedupe off, running normally: the working tree has untracked files (first: scratch.txt)"),
+        "{err}"
+    );
+    assert!(!err.contains("same job"), "{err}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// How many processes run `ping -n <marker> 127...` (the marker is unique to one test).
+fn count_pings(marker: &str) -> usize {
+    // `[x]` in the LIKE pattern keeps this query's own command line from matching itself.
+    let (head, last) = marker.split_at(marker.len() - 1);
+    let query = format!(
+        "(Get-CimInstance Win32_Process -Filter \"CommandLine like '%ping -n {head}[{last}] 127%'\" | Measure-Object).Count"
+    );
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &query]).output().unwrap();
+    text(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("count query failed: {}", text(&out.stderr)))
+}
+
+#[test]
+fn max_run_time_stops_the_whole_tree_with_exit_124() {
+    let home = Home::new("maxtime", "");
+    let started = Instant::now();
+    // cmd starts ping as a child: stopping the job must end both.
+    let out = home.output(&[
+        "run",
+        "--kind",
+        "e2e:hang",
+        "--max-time",
+        "2s",
+        "--",
+        "cmd",
+        "/c",
+        "ping",
+        "-n",
+        "4321",
+        "127.0.0.1",
+    ]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "took {:?}", started.elapsed());
+    assert!(err.contains("rigsem: e2e:hang hit the max run time 2s, stopped"), "{err}");
+    assert!(err.contains("rigsem: stopped e2e:hang in "), "{err}");
+    assert_eq!(count_pings("4321"), 0, "a ping outlived the stop");
+
+    let one = home.json(&["history", "e2e:hang", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert_eq!(one["runs"][0]["exit_code"], 124, "{one}");
+    // The planner did not learn from the stopped run.
+    assert_ne!(one["plan"]["source"], "history", "{one}");
+    let line = text(&home.output(&["history", "e2e:hang"]).stdout);
+    assert!(line.contains("exit 124") && line.contains("timed out"), "{line}");
+}
+
+#[test]
+fn a_job_under_the_max_run_time_is_unaffected() {
+    let home = Home::new("maxtime-ok", "");
+    let out = home.output(&["run", "--kind", "e2e:quick", "--max-time", "30s", "--", "cmd", "/c", "echo fine& exit 3"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(text(&out.stdout).trim(), "fine");
+    assert!(!err.contains("max run time") && err.contains("rigsem: done e2e:quick"), "{err}");
+    let one = home.json(&["history", "e2e:quick", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], false, "{one}");
+}
+
+#[test]
+fn config_default_max_run_time_and_the_flag_override() {
+    let home = Home::new("maxtime-cfg", "[defaults]\nmax_run_s = 1\n");
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--", "ping", "-n", "31", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("hit the max run time 1s, stopped"), "{}", text(&out.stderr));
+    // `--max-time 0` lifts the configured limit for one job.
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--max-time", "0", "--", "ping", "-n", "3", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_max_run_time_starts_when_the_job_is_admitted() {
+    // 2 GiB usable RAM: one 1.5 GiB job fits, two do not.
+    let home = Home::new("maxtime-queue", "[ram]\nmargin_percent = 0.0\ntotal_override_mb = 2048\n");
+    let mut a = home.spawn_sleep(&["--kind", "e2e:a", "--ram", "1536M"], 4);
+    home.wait_status("e2e:a running", |s| kinds_in(s, "running").contains(&"e2e:a".to_string()));
+    // B waits about 4 s in the queue, longer than its 2 s limit, then runs for 1 s.
+    let b = home.spawn_sleep(&["--kind", "e2e:b", "--ram", "1536M", "--max-time", "2s"], 1);
+    let b = b.wait_with_output().unwrap();
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b.stderr));
+    assert!(!text(&b.stderr).contains("max run time"), "{}", text(&b.stderr));
+    assert!(a.wait().unwrap().success());
+}
+
+/// A program for the runaway-limit tests: this test binary run with the filter `hog_helper`
+/// plus `hog=<MiB>` and `secs=<n>` words (libtest takes the extra words as filters that match
+/// nothing). Run as an ordinary test it does nothing. With `hog` it commits and touches that much
+/// memory in 10 MiB steps, then idles for `secs` seconds (60 by default).
+#[test]
+fn hog_helper() {
+    let arg = |key: &str| std::env::args().find_map(|a| a.strip_prefix(key).and_then(|n| n.parse::<u64>().ok()));
+    let Some(mb) = arg("hog=") else { return };
+    let chunks: Vec<Vec<u8>> = (0..mb / 10).map(|_| vec![1u8; 10 << 20]).collect();
+    std::thread::sleep(Duration::from_secs(arg("secs=").unwrap_or(60)));
+    drop(chunks);
+}
+
+fn hog_args(extra: &[&str], mb: u64, secs: u64) -> Vec<String> {
+    let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    let mut args: Vec<String> = ["run"].into_iter().chain(extra.iter().copied()).map(String::from).collect();
+    args.extend([
+        "--".to_string(),
+        exe,
+        "--exact".to_string(),
+        "hog_helper".to_string(),
+        format!("hog={mb}"),
+        format!("secs={secs}"),
+    ]);
+    args
+}
+
+#[test]
+fn memory_limit_stops_a_runaway_job() {
+    // Reserve 50 MiB, factor 1, floor 100 MiB: the ceiling is 100 MiB and the job wants 500.
+    let home = Home::new("memlimit", "[windows]\nmemory_limit_factor = 1.0\nmemory_limit_min_mb = 100\n");
+    let args = hog_args(&["--kind", "e2e:hog", "--ram", "50M"], 500, 60);
+    let started = Instant::now();
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert!(started.elapsed() < Duration::from_secs(25), "stopped by the limit, not by the idle time: {err}");
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(
+        err.contains(
+            "rigsem: stopped e2e:hog: its processes reached the job memory limit of 0.1 GB \
+             (windows.memory_limit_min_mb); raise windows.memory_limit_min_mb (0 turns it off)"
+        ),
+        "{err}"
+    );
+    eprintln!("{err}");
+
+    // History marks the run, and the next plan does not learn from it.
+    let one = home.json(&["history", "e2e:hog", "--json"]);
+    assert_eq!(one["runs"][0]["limit_hit"], "memory", "{one}");
+    assert_eq!(one["runs"][0]["exit_code"], 125, "{one}");
+    assert_ne!(one["plan"]["source"], "history", "{one}");
+    let text_history = text(&home.output(&["history", "e2e:hog"]).stdout);
+    assert!(text_history.contains("exit 125") && text_history.contains("stopped (memory limit)"), "{text_history}");
+}
+
+#[test]
+fn memory_limit_is_quiet_for_jobs_under_it_and_off_by_default() {
+    // A job under its ceiling is left alone (200 MiB of 1000).
+    let home = Home::new("memunder", "[windows]\nmemory_limit_factor = 1.0\nmemory_limit_min_mb = 1000\n");
+    let args = hog_args(&["--kind", "e2e:under", "--ram", "50M"], 200, 1);
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
+    assert!(home.json(&["history", "e2e:under", "--json"])["runs"][0].get("limit_hit").is_none());
+
+    // No limit configured: the same hog that the first test stops runs to its end.
+    let home = Home::new("memoff", "");
+    let args = hog_args(&["--kind", "e2e:off", "--ram", "50M"], 500, 1);
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn max_run_time_and_memory_limit_report_whichever_fired_first() {
+    let cfg = "[windows]
+memory_limit_factor = 1.0
+memory_limit_min_mb = 100
+";
+    // The memory limit fires long before the 20 s maximum run time: exit 125, not timed out.
+    let home = Home::new("both-mem", cfg);
+    let args = hog_args(&["--kind", "e2e:hog", "--ram", "50M", "--max-time", "20s"], 500, 60);
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.contains("reached the job memory limit") && !err.contains("max run time"), "{err}");
+    let one = home.json(&["history", "e2e:hog", "--json"]);
+    assert_eq!((&one["runs"][0]["limit_hit"], &one["runs"][0]["timed_out"]), (&"memory".into(), &false.into()), "{one}");
+
+    // A job under its memory ceiling that hangs: the maximum run time fires, exit 124.
+    let home = Home::new("both-time", cfg);
+    let args = hog_args(&["--kind", "e2e:idle", "--ram", "50M", "--max-time", "2s"], 20, 60);
+    let started = Instant::now();
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert!(started.elapsed() < Duration::from_secs(25), "{err}");
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(err.contains("hit the max run time 2s, stopped") && !err.contains("memory limit"), "{err}");
+    let one = home.json(&["history", "e2e:idle", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert!(one["runs"][0].get("limit_hit").is_none(), "{one}");
+    let line = text(&home.output(&["history", "e2e:idle"]).stdout);
+    assert!(line.contains("exit 124") && line.contains("timed out") && !line.contains("limit"), "{line}");
+}
+
+#[test]
+fn process_limit_stops_a_job_that_starts_too_many_processes() {
+    let home = Home::new("proclimit", "[windows]\nactive_process_limit = 4\n");
+    // cmd.exe plus five pings of 20 s: the fifth process is one too many.
+    let ping = "start /b ping -n 20 127.0.0.1 >nul";
+    let script = format!("{ping} & {ping} & {ping} & {ping} & {ping}");
+    let started = Instant::now();
+    let out = home.output(&["run", "--quiet", "--kind", "e2e:bomb", "--", "cmd", "/c", &script]);
+    let err = text(&out.stderr);
+    assert!(started.elapsed() < Duration::from_secs(15), "{err}");
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    // Also shown with --quiet.
+    assert!(
+        err.contains(
+            "rigsem: stopped e2e:bomb: more than 4 processes were active in the job; \
+             raise windows.active_process_limit (0 turns it off)"
+        ),
+        "{err}"
+    );
+    eprintln!("{err}");
+    let one = home.json(&["history", "e2e:bomb", "--json"]);
+    assert_eq!(one["runs"][0]["limit_hit"], "processes", "{one}");
+
+    // The same job without the limit is untouched.
+    let home = Home::new("procoff", "");
+    let out =
+        home.output(&["run", "--quiet", "--", "cmd", "/c", "start /b ping -n 2 127.0.0.1 >nul & ping -n 2 127.0.0.1 >nul"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
+}
+
+/// Background windows are on by default, so every job takes the CreateProcessW launch: output,
+/// arguments, exit code, standard input and `RIGSEM_JOB` must be what the std launch gives.
+#[test]
+fn background_windows_keep_stdio_and_exit_code() {
+    let home = Home::new("nofocus-stdio", "");
+    for flag in [None, Some("--no-focus"), Some("--focus")] {
+        let mut args = vec!["run"];
+        args.extend(flag);
+        // The flags are for the job, not for rigsem: after `--` they are just arguments.
+        args.extend(["--", "cmd", "/c", "echo", "--no-focus", "--focus", "a  b", "q\"z", r"C:\my dir\"]);
+        let out = home.output(&args);
+        assert_eq!(out.status.code(), Some(0), "{flag:?}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout).trim(), r#"--no-focus --focus "a  b" q\"z "C:\my dir\\""#, "{flag:?}");
+        assert!(text(&out.stderr).contains("rigsem: done echo in "), "{}", text(&out.stderr));
+
+        let mut args = vec!["run", "--quiet"];
+        args.extend(flag);
+        args.extend(["--", "cmd", "/c", "exit", "3"]);
+        assert_eq!(home.output(&args).status.code(), Some(3), "{flag:?}");
+
+        // The job knows which job it is in (nested runs depend on it).
+        let mut args = vec!["run", "--quiet"];
+        args.extend(flag);
+        args.extend(["--", "cmd", "/c", "echo", "%RIGSEM_JOB%"]);
+        let out = home.output(&args);
+        let job = text(&out.stdout).trim().to_string();
+        assert!(!job.is_empty() && !job.contains('%'), "{flag:?}: RIGSEM_JOB = {job:?}");
+
+        // Standard input reaches the job.
+        let mut args = vec!["run"];
+        args.extend(flag);
+        args.extend(["--", "findstr", "x"]);
+        let mut child = home.cmd(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"one\r\nxray\r\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(text(&out.stdout).trim(), "xray", "{flag:?}: {}", text(&out.stderr));
+    }
+
+    // A nested run inside a default job still runs inline.
+    let exe = env!("CARGO_BIN_EXE_rigsem");
+    let out = home.output(&["run", "--quiet", "--", "cmd", "/c", exe, "run", "--", "cmd", "/c", "exit", "6"]);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("running inline"), "{}", text(&out.stderr));
+
+    // The config key turns it off, and a batch file runs either way (normal launch).
+    let home = Home::new("nofocus-config", "[windows]\nbackground_windows = false\n");
+    let out = home.output(&["run", "--", "cmd", "/c", "echo", "configured"]);
+    assert_eq!(text(&out.stdout).trim(), "configured", "{}", text(&out.stderr));
+    let script = home.dir.join("t.cmd");
+    std::fs::write(&script, "@echo batch-ok %1\r\n").unwrap();
+    for flag in ["--focus", "--no-focus"] {
+        let out = home.output(&["run", flag, "--", script.to_str().unwrap(), "x y"]);
+        assert_eq!(text(&out.stdout).trim(), "batch-ok \"x y\"", "{flag}: {}", text(&out.stderr));
+    }
+}
+
+/// Opens one tiny WinForms window for a moment and reports whether it started minimised and
+/// whether it became the foreground window. Needs an interactive desktop, and with `--focus`
+/// the window may take focus for a moment, so it is not part of the default run:
+/// `cargo test --test e2e -- --ignored no_focus_window`.
+#[test]
+#[ignore = "opens a short-lived window on the interactive desktop"]
+fn no_focus_window_starts_minimised() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let home = Home::new("nofocus-window", "");
+    let script = home.dir.join("window.ps1");
+    std::fs::write(
+        &script,
+        "Add-Type -AssemblyName System.Windows.Forms\r\n\
+         Add-Type -Name W -Namespace T -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool IsIconic(System.IntPtr h); [DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow();'\r\n\
+         $f = New-Object System.Windows.Forms.Form\r\n\
+         $f.Text = 'rigsem-nofocus-test'\r\n\
+         try {\r\n\
+           $f.Show()\r\n\
+           for ($i = 0; $i -lt 6; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }\r\n\
+           'ICONIC=' + [T.W]::IsIconic($f.Handle)\r\n\
+           'FOREGROUND=' + ([T.W]::GetForegroundWindow() -eq $f.Handle)\r\n\
+         } finally { $f.Close(); $f.Dispose() }\r\n",
+    )
+    .unwrap();
+    let script = script.to_str().unwrap();
+    let run = |flag: Option<&str>| {
+        let before = unsafe { GetForegroundWindow() };
+        let mut args = vec!["run", "--quiet"];
+        args.extend(flag);
+        args.extend(["--", "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]);
+        let out = home.output(&args);
+        let after = unsafe { GetForegroundWindow() };
+        (text(&out.stdout), text(&out.stderr), before == after)
+    };
+    // On by default; `--no-focus` is the same.
+    for flag in [None, Some("--no-focus")] {
+        let (stdout, stderr, same_foreground) = run(flag);
+        assert!(stdout.contains("ICONIC=True"), "{flag:?} stdout: {stdout}\nstderr: {stderr}");
+        assert!(stdout.contains("FOREGROUND=False"), "{flag:?} stdout: {stdout}\nstderr: {stderr}");
+        assert!(same_foreground, "{flag:?}: the foreground window changed while the job ran");
+    }
+
+    // With `--focus` the window opens normally.
+    let (stdout, stderr, _) = run(Some("--focus"));
+    assert!(stdout.contains("ICONIC=False"), "stdout: {stdout}\nstderr: {stderr}");
 }
