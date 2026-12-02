@@ -211,7 +211,10 @@ fn without_ps_assignment(mut tokens: Vec<Token>) -> Vec<Token> {
     };
     // `$x = ...`, `$x =...`, `$x=...`: the variable, then what follows the operator.
     let (var, rest_of_first) = match split_op(&first.text) {
-        Some((at, len)) => (first.text[..at].to_string(), Some(first.text[at + len..].to_string())),
+        Some((at, len)) if !first.text[at + len..].starts_with('=') => {
+            (first.text[..at].to_string(), Some(first.text[at + len..].to_string()))
+        }
+        Some(_) => return tokens, // `$x==3` compares
         None => (first.text.clone(), None),
     };
     if !ps_variable(&var) {
@@ -230,6 +233,9 @@ fn without_ps_assignment(mut tokens: Vec<Token>) -> Vec<Token> {
             let Some(op_token) = tokens.get(1).filter(|t| !t.quoted) else { return tokens };
             let Some(op) = OPS.iter().find(|op| op_token.text.starts_with(**op)) else { return tokens };
             let rest = op_token.text[op.len()..].to_string();
+            if rest.starts_with('=') {
+                return tokens; // `$x == 3` compares
+            }
             let mut v = tokens.split_off(2);
             if !rest.is_empty() {
                 v.insert(0, Token { text: rest, quoted: false });
@@ -495,5 +501,8 @@ mod tests {
         // POSIX: a command in a variable, not an assignment.
         assert_eq!(s("$CC -o x a.c"), ["$CC", "-o", "x", "a.c"]);
         assert_eq!(s("$foo:bar = 1"), ["$foo:bar", "=", "1"]);
+        // A comparison is not an assignment.
+        assert_eq!(s("$x == 3"), ["$x", "==", "3"]);
+        assert_eq!(s("$x==3"), ["$x==3"]);
     }
 }
