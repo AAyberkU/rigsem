@@ -207,6 +207,12 @@ may change between minor versions; every such change is listed here.
   wakes is recorded as `gpu_measured: false`. rigsem still never wakes a sleeping GPU itself.
 - Linux: a GPU that is `suspending`, `resuming` or in `error` (`power/runtime_status`) now counts
   as asleep like a `suspended` one, so NVML is not called on it mid-transition.
+### Fixed
+- Linux: `systemd_scope` works on a unified-cgroup host whose `/proc/1/cgroup` also lists a v1
+  hierarchy with only network or perf controllers (for example `1:net_cls:/`, mounted by a VPN or
+  container tool). Before, any extra line read as "PID 1 is not the host's systemd" and jobs got
+  nice only. A real hybrid host (`name=systemd`, or cpu, memory, io, cpuset or pids on v1) still
+  falls back to nice.
 
 ## [0.3.1] - 2026-11-30
 
