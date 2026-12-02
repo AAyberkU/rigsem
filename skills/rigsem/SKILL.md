@@ -34,7 +34,8 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
            [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION]
-           [--dedupe] [--keep-awake|--no-keep-awake] -- <program> [args...]
+           [--dedupe] [--focus|--no-focus] [--keep-awake|--no-keep-awake]
+           -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -75,6 +76,13 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   - Environment variables, `--ram`, `--cpu` and `--session` are not compared: two runs that
     differ only there share one run. Give them different `--kind` values to keep them apart.
   - Without the flag every run starts.
+- Windows: job windows open minimised and unfocused by default, so they do not steal focus
+  from the person at the PC. Pass `--focus` when the window must be visible or focused:
+  showing an app or game to the user, a headed browser or game that must render on screen
+  for screenshots or tests, anything that relies on being the foreground window. Minimised
+  windows may not render (browsers throttle hidden windows). Only the first window of the
+  started program is minimised; later windows can still come forward. No effect on macOS
+  and Linux.
 
 Examples:
 

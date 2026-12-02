@@ -42,6 +42,10 @@ pub struct RunArgs {
     /// macOS: hold a power assertion while the job runs. `None` = `macos.keep_awake` (on by
     /// default); `Some(_)` = `--keep-awake` / `--no-keep-awake`, which wins over the config.
     pub keep_awake: Option<bool>,
+    /// Windows: start the job's windows minimised without taking focus. `None` = use
+    /// `windows.background_windows` (on by default), `Some(true)` = `--no-focus`,
+    /// `Some(false)` = `--focus`.
+    pub background_windows: Option<bool>,
     /// Share a run with an identical job that is queued or running (also on with
     /// `queue.dedupe`). See `follow_duplicate`.
     pub dedupe: bool,
@@ -140,6 +144,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        background_windows: a.background_windows.unwrap_or(cfg.windows.background_windows),
         memory_limit_mb: cfg.windows.memory_limit_mb(plan.resources.ram_mb),
         active_process_limit: cfg.windows.process_limit(),
         env: env.into_iter().collect(),

@@ -291,6 +291,11 @@ pub struct WindowsConfig {
     /// runs outside the job, so those jobs measure almost nothing. `rigsem run --allow-breakaway`
     /// turns it on for one job. Ignored on macOS and Linux.
     pub allow_breakaway: bool,
+    /// Start the job's root process with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE`, so the
+    /// first window it shows opens minimised and without taking focus from the person using the
+    /// PC. On by default; `false` turns it off for every job, and `rigsem run --focus` turns it
+    /// off for one job. Ignored on macOS and Linux.
+    pub background_windows: bool,
     /// Opt-in runaway limit: the whole job (every process in it) may commit at most this many
     /// times its RAM reservation. `0` turns the limit off (the default). See `memory_limit_mb`.
     pub memory_limit_factor: f64,
@@ -308,6 +313,7 @@ impl Default for WindowsConfig {
     fn default() -> Self {
         Self {
             allow_breakaway: false,
+            background_windows: true,
             memory_limit_factor: 0.0,
             memory_limit_min_mb: 2048,
             memory_limit_max_mb: 0,
@@ -515,6 +521,17 @@ max_run_s = 1800
         assert!(!cfg_off.wants_keep_awake(None));
         assert_eq!(cfg_off.wants_keep_awake(Some(true)), on);
         assert!(!cfg_off.wants_keep_awake(Some(false)));
+    }
+
+    #[test]
+    fn background_windows_is_on_by_default() {
+        let c = Config::default();
+        assert!(c.windows.background_windows);
+        let text = Config::default_toml();
+        assert!(text.contains("[windows]\nallow_breakaway = false\nbackground_windows = true\n"), "{text}");
+        assert!(Config::parse("[windows]\n").unwrap().windows.background_windows);
+        assert!(!Config::parse("[windows]\nbackground_windows = false\n").unwrap().windows.background_windows);
+        assert!(Config::parse("[windows]\nno_focus = true\n").is_err());
     }
 
     #[test]
