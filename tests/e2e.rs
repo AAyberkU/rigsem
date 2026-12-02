@@ -873,3 +873,106 @@ fn process_limit_stops_a_job_that_starts_too_many_processes() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
 }
+
+/// Background windows are on by default, so every job takes the CreateProcessW launch: output,
+/// arguments, exit code, standard input and `RIGSEM_JOB` must be what the std launch gives.
+#[test]
+fn background_windows_keep_stdio_and_exit_code() {
+    let home = Home::new("nofocus-stdio", "");
+    for flag in [None, Some("--no-focus"), Some("--focus")] {
+        let mut args = vec!["run"];
+        args.extend(flag);
+        // The flags are for the job, not for rigsem: after `--` they are just arguments.
+        args.extend(["--", "cmd", "/c", "echo", "--no-focus", "--focus", "a  b", "q\"z", r"C:\my dir\"]);
+        let out = home.output(&args);
+        assert_eq!(out.status.code(), Some(0), "{flag:?}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout).trim(), r#"--no-focus --focus "a  b" q\"z "C:\my dir\\""#, "{flag:?}");
+        assert!(text(&out.stderr).contains("rigsem: done echo in "), "{}", text(&out.stderr));
+
+        let mut args = vec!["run", "--quiet"];
+        args.extend(flag);
+        args.extend(["--", "cmd", "/c", "exit", "3"]);
+        assert_eq!(home.output(&args).status.code(), Some(3), "{flag:?}");
+
+        // The job knows which job it is in (nested runs depend on it).
+        let mut args = vec!["run", "--quiet"];
+        args.extend(flag);
+        args.extend(["--", "cmd", "/c", "echo", "%RIGSEM_JOB%"]);
+        let out = home.output(&args);
+        let job = text(&out.stdout).trim().to_string();
+        assert!(!job.is_empty() && !job.contains('%'), "{flag:?}: RIGSEM_JOB = {job:?}");
+
+        // Standard input reaches the job.
+        let mut args = vec!["run"];
+        args.extend(flag);
+        args.extend(["--", "findstr", "x"]);
+        let mut child = home.cmd(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"one\r\nxray\r\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(text(&out.stdout).trim(), "xray", "{flag:?}: {}", text(&out.stderr));
+    }
+
+    // A nested run inside a default job still runs inline.
+    let exe = env!("CARGO_BIN_EXE_rigsem");
+    let out = home.output(&["run", "--quiet", "--", "cmd", "/c", exe, "run", "--", "cmd", "/c", "exit", "6"]);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("running inline"), "{}", text(&out.stderr));
+
+    // The config key turns it off, and a batch file runs either way (normal launch).
+    let home = Home::new("nofocus-config", "[windows]\nbackground_windows = false\n");
+    let out = home.output(&["run", "--", "cmd", "/c", "echo", "configured"]);
+    assert_eq!(text(&out.stdout).trim(), "configured", "{}", text(&out.stderr));
+    let script = home.dir.join("t.cmd");
+    std::fs::write(&script, "@echo batch-ok %1\r\n").unwrap();
+    for flag in ["--focus", "--no-focus"] {
+        let out = home.output(&["run", flag, "--", script.to_str().unwrap(), "x y"]);
+        assert_eq!(text(&out.stdout).trim(), "batch-ok \"x y\"", "{flag}: {}", text(&out.stderr));
+    }
+}
+
+/// Opens one tiny WinForms window for a moment and reports whether it started minimised and
+/// whether it became the foreground window. Needs an interactive desktop, and with `--focus`
+/// the window may take focus for a moment, so it is not part of the default run:
+/// `cargo test --test e2e -- --ignored no_focus_window`.
+#[test]
+#[ignore = "opens a short-lived window on the interactive desktop"]
+fn no_focus_window_starts_minimised() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let home = Home::new("nofocus-window", "");
+    let script = home.dir.join("window.ps1");
+    std::fs::write(
+        &script,
+        "Add-Type -AssemblyName System.Windows.Forms\r\n\
+         Add-Type -Name W -Namespace T -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool IsIconic(System.IntPtr h); [DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow();'\r\n\
+         $f = New-Object System.Windows.Forms.Form\r\n\
+         $f.Text = 'rigsem-nofocus-test'\r\n\
+         try {\r\n\
+           $f.Show()\r\n\
+           for ($i = 0; $i -lt 6; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }\r\n\
+           'ICONIC=' + [T.W]::IsIconic($f.Handle)\r\n\
+           'FOREGROUND=' + ([T.W]::GetForegroundWindow() -eq $f.Handle)\r\n\
+         } finally { $f.Close(); $f.Dispose() }\r\n",
+    )
+    .unwrap();
+    let script = script.to_str().unwrap();
+    let run = |flag: Option<&str>| {
+        let before = unsafe { GetForegroundWindow() };
+        let mut args = vec!["run", "--quiet"];
+        args.extend(flag);
+        args.extend(["--", "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]);
+        let out = home.output(&args);
+        let after = unsafe { GetForegroundWindow() };
+        (text(&out.stdout), text(&out.stderr), before == after)
+    };
+    // On by default; `--no-focus` is the same.
+    for flag in [None, Some("--no-focus")] {
+        let (stdout, stderr, same_foreground) = run(flag);
+        assert!(stdout.contains("ICONIC=True"), "{flag:?} stdout: {stdout}\nstderr: {stderr}");
+        assert!(stdout.contains("FOREGROUND=False"), "{flag:?} stdout: {stdout}\nstderr: {stderr}");
+        assert!(same_foreground, "{flag:?}: the foreground window changed while the job ran");
+    }
+
+    // With `--focus` the window opens normally.
+    let (stdout, stderr, _) = run(Some("--focus"));
+    assert!(stdout.contains("ICONIC=False"), "stdout: {stdout}\nstderr: {stderr}");
+}

@@ -61,6 +61,11 @@ pub struct LaunchOptions {
     /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
     /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
     pub allow_breakaway: bool,
+    /// Windows only: start the job's root process with `STARTF_USESHOWWINDOW` and
+    /// `SW_SHOWMINNOACTIVE`, so its first window opens minimised and does not take focus
+    /// (`windows.background_windows`, on by default; `rigsem run --focus` turns it off for one
+    /// job). Ignored elsewhere.
+    pub background_windows: bool,
     /// Windows only, opt-in (`windows.memory_limit_*`): the most memory, in MiB, that all processes of
     /// the job may commit together. Past it, allocations fail and rigsem stops the job
     /// (`Job::limit_hit`). None = no limit. Ignored elsewhere.
@@ -82,6 +87,7 @@ impl Default for LaunchOptions {
             reserve_threads: 0,
             systemd_scope: None,
             allow_breakaway: false,
+            background_windows: true,
             memory_limit_mb: None,
             active_process_limit: None,
             env: Vec::new(),

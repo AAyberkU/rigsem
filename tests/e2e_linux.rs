@@ -104,6 +104,17 @@ fn run_passes_through_stdout_and_exit_code() {
     assert!(err.contains("oops") && err.contains("rigsem: done") && err.contains("exit 7"), "{err}");
 }
 
+/// The Windows window flags and config key are accepted and change nothing here.
+#[test]
+fn windows_focus_flags_are_no_ops() {
+    let home = Home::new("focus", "[windows]\nbackground_windows = false\n");
+    for flag in ["--focus", "--no-focus"] {
+        let out = home.output(&["run", "--quiet", flag, "--", "sh", "-c", "echo hi; exit 4"]);
+        assert_eq!(out.status.code(), Some(4), "{flag}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "hi\n", "{flag}");
+    }
+}
+
 #[test]
 fn run_missing_program_exits_127() {
     let home = Home::new("missing", "");

@@ -117,7 +117,21 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   (`AssignProcessToJobObject`; nested jobs are fine on Windows 8+), apply memory priority
   (`SetProcessInformation(ProcessMemoryPriority, MEMORY_PRIORITY_LOW)`) and I/O priority
   (`NtSetInformationProcess(ProcessIoPriority = 33, IoPriorityVeryLow = 0)`; ignore failure),
-  then resume the main thread (`NtResumeProcess`). If assigning fails, resume anyway and keep
+  then resume the main thread (`NtResumeProcess`). With `background_windows` (on by default;
+  off with `windows.background_windows = false` or `rigsem run --focus`) the root is started with
+  `CreateProcessW` instead, because std cannot set `wShowWindow`: `STARTUPINFO` flags
+  `STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES` and `wShowWindow = SW_SHOWMINNOACTIVE`. The
+  first window the root shows then opens minimised and inactive; rigsem does not touch windows
+  afterwards. Everything else matches the std start, because this path runs for nearly every
+  Windows job: the same application name and command line (std's quoting, unit for unit), the
+  same creation flags plus `CREATE_UNICODE_ENVIRONMENT`, inheritable copies of rigsem's standard
+  handles (closed once the child has its own), handle inheritance on, the same directory and
+  console, and an environment block built like std's for `LaunchOptions.env` (inherited
+  environment plus `RIGSEM_JOB`, names compared without regard to case). The job object, limits,
+  completion port, priorities and resume then follow as above while the child is still
+  suspended. Batch files, bare names and names where std would pick `<name>.exe` instead, NULs,
+  and standard handles that cannot be copied use the std start, and a failing `CreateProcessW`
+  falls back to it too (fail open). If assigning fails, resume anyway and keep
   running without the job (log nothing; sampling then covers only the root via a fallback).
   `.cmd`/`.bat` programs: Rust's `Command` runs them through cmd.exe with safe quoting.
 - **Runaway limits (opt-in).** `LaunchOptions { memory_limit_mb, active_process_limit }` come
@@ -653,7 +667,8 @@ section talks about the remaining runs.
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
-   --allow-breakaway || cfg.windows.allow_breakaway, memory_limit_mb, active_process_limit, env:
+   --allow-breakaway || cfg.windows.allow_breakaway, background_windows: --focus/--no-focus
+   else cfg.windows.background_windows, memory_limit_mb, active_process_limit, env:
    [RIGSEM_JOB], .. }` (see "Nested runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
@@ -795,10 +810,13 @@ All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
   [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION] [--dedupe]
-  -- <program> [args...]`.
+  [--focus | --no-focus] -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
   Job::spawn). `--max-time` bounds the run time (see "Maximum run time"). `--dedupe` shares
   one run between identical concurrent jobs (see Dedupe).
+  `--focus` (Windows, ignored elsewhere) turns `windows.background_windows` (on by default) off
+  for this job: its `STARTUPINFO` carries no show-window hint. `--no-focus` forces it on; the
+  last of the two wins (see Job::spawn).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```

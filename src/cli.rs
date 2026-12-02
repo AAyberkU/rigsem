@@ -115,6 +115,14 @@ struct RunCmd {
     /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
     #[arg(long)]
     allow_breakaway: bool,
+    /// Windows: the job's windows open normally and may take focus. By default they open
+    /// minimised without taking focus (`windows.background_windows`). No effect on macOS and Linux.
+    #[arg(long, overrides_with = "no_focus")]
+    focus: bool,
+    /// Windows: the job's windows open minimised and do not take focus (the default; also with
+    /// `windows.background_windows = false`). No effect on macOS and Linux.
+    #[arg(long, overrides_with = "focus")]
+    no_focus: bool,
     /// If an identical job (same command, directory and clean git commit) is already queued or
     /// running, wait for it and exit with its exit code instead of running again.
     #[arg(long)]
@@ -133,6 +141,11 @@ impl RunCmd {
     fn into_run_args(self) -> RunArgs {
         RunArgs {
             allow_breakaway: self.allow_breakaway,
+            background_windows: match (self.focus, self.no_focus) {
+                (true, _) => Some(false),
+                (_, true) => Some(true),
+                _ => None,
+            },
             dedupe: self.dedupe,
             max_time_s: self.max_time,
             ..self.job.into_run_args(self.command, self.quiet)
@@ -165,6 +178,7 @@ impl JobFlags {
             session: self.session,
             quiet,
             allow_breakaway: false,
+            background_windows: None,
             dedupe: false,
             max_time_s: None,
             program: words.next().unwrap_or_default(),
@@ -252,7 +266,22 @@ mod tests {
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
         assert!(!a.allow_breakaway);
+        assert_eq!(a.background_windows, None);
         assert!(!a.dedupe);
+    }
+
+    #[test]
+    fn run_focus_flags() {
+        let a = run_args(&["run", "--no-focus", "--", "app.exe", "--no-focus"]);
+        assert_eq!(a.background_windows, Some(true));
+        assert_eq!(a.program, "app.exe");
+        assert_eq!(strs(&a.args), ["--no-focus"]);
+        let a = run_args(&["run", "--focus", "--", "app.exe", "--focus"]);
+        assert_eq!(a.background_windows, Some(false));
+        assert_eq!(strs(&a.args), ["--focus"]);
+        // Both given: the last one wins.
+        assert_eq!(run_args(&["run", "--no-focus", "--focus", "--", "x"]).background_windows, Some(false));
+        assert_eq!(run_args(&["run", "--focus", "--no-focus", "--", "x"]).background_windows, Some(true));
     }
 
     #[test]
