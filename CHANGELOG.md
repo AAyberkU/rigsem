@@ -12,7 +12,8 @@ may change between minor versions; every such change is listed here.
 - The hook missed heavy commands run by `find -exec`:
   `find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \;` was not seen as heavy and its kind was
   `find`. The command after `-exec`, `-execdir`, `-ok` or `-okdir` (up to `;` or `+`) now counts
-  as a simple command of the line, so this gives kind `ffmpeg`.
+  as a simple command of the line, so this gives kind `ffmpeg`, also for
+  `rigsem run -- find ... -exec ffmpeg ... ;` without a shell.
 
 ## [0.3.1] - 2026-11-30
 

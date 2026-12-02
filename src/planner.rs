@@ -200,6 +200,12 @@ fn kind_of(words: &[String], depth: u8) -> String {
     {
         return kind_from_shell_at(&script, default_regexes(), depth + 1);
     }
+    // `rigsem run -- find . -exec ffmpeg ... ;` (no shell): the command `find` runs is the work.
+    if depth < MAX_DEPTH
+        && let Some(exec) = find_exec_commands(words).first()
+    {
+        return kind_of(exec, depth + 1);
+    }
     normalize_kind(&raw_kind(words, depth))
 }
 
@@ -668,6 +674,9 @@ mod tests {
         assert!(heavy("find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \\;"));
         assert!(heavy("find . -name Cargo.toml -execdir cargo build \\; -print"));
         assert!(!heavy("find . -name '*.mp4' -exec ls -l {} +"));
+        // Without a shell (`rigsem run -- find ...`) too.
+        assert_eq!(k(&["find", ".", "-name", "*.mp4", "-exec", "ffmpeg", "-i", "{}", "{}.webm", ";"]), "ffmpeg");
+        assert_eq!(k(&["find", ".", "-name", "*.o", "-delete"]), "find");
         // Windows find.exe searches text; it has no -exec.
         assert_eq!(s("find \"error\" log.txt"), "find");
     }
