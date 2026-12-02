@@ -5,7 +5,9 @@ use crate::config::{Config, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, DedupeEnqueue, Event, Ledger, NewTicket, Original, OriginalState, TicketId, TicketState};
 use crate::platform::{self, Job, LIMIT_EXIT_CODE, LaunchOptions, Probe};
-use crate::types::{Declared, GpuClass, JobSample, LimitKind, LiveUsage, Plan, ProcId, Resources, RunRecord};
+use crate::types::{
+    Declared, GpuClass, JobSample, LimitKind, LiveUsage, Plan, ProcId, Resources, RunRecord, SystemSnapshot,
+};
 use crate::{dedupe, format, nested, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
@@ -134,7 +136,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
         }
     };
     let waited_ms = millis(enqueued.elapsed());
-    let gpu_present = gpu_present.unwrap_or_else(|| platform::list_gpus().is_ok_and(|g| !g.is_empty()));
+    let gpu_present = gpu_present.unwrap_or_else(listed_gpu);
 
     // Every process of the job knows which job it is inside (see `nested`). Passed to the child
     // only: rigsem's own environment stays untouched (other threads may read it).
@@ -415,7 +417,7 @@ impl Drop for Lease {
 struct Admission {
     /// The job had to wait at least once.
     waited: bool,
-    /// Whether the machine has a GPU (from the last snapshot), when known.
+    /// Whether the job's GPU is sampled (`gpu_present`), when known.
     gpu_present: Option<bool>,
     /// Started by the idle rule although real free memory was short, e.g.
     /// "only 3.1 GB RAM is free".
@@ -446,11 +448,11 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         let game = if defer_for_games { probe.detect_game(&rigsem_pids(ledger)?)? } else { None };
         match ledger.try_admit(id, &snap, game.as_deref(), cfg, now_ms(), &platform::is_alive)? {
             AdmitOutcome::Admitted => {
-                let gpu_present = Some(snap.gpu.is_some());
+                let gpu_present = Some(gpu_present(&snap, LISTED_GPU_COUNTS, listed_gpu));
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: None });
             }
             AdmitOutcome::AdmittedIdle { short } => {
-                let gpu_present = Some(snap.gpu.is_some());
+                let gpu_present = Some(gpu_present(&snap, LISTED_GPU_COUNTS, listed_gpu));
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: Some(short) });
             }
             AdmitOutcome::Waiting(info) => {
@@ -474,6 +476,21 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         }
         std::thread::sleep(poll);
     }
+}
+
+/// Linux leaves a sleeping NVIDIA dGPU out of the snapshot until it wakes (its memory size is
+/// unknown until then), and a job that starts GPU work wakes it. Windows and macOS put every GPU
+/// they list in the snapshot.
+const LISTED_GPU_COUNTS: bool = cfg!(target_os = "linux");
+
+fn listed_gpu() -> bool {
+    platform::list_gpus().is_ok_and(|g| !g.is_empty())
+}
+
+/// Whether the job's GPU is sampled: the snapshot shows a GPU, or, with `listed_counts` (Linux),
+/// `listed()` finds one that the snapshot left out.
+fn gpu_present(snap: &SystemSnapshot, listed_counts: bool, listed: impl FnOnce() -> bool) -> bool {
+    snap.gpu.is_some() || (listed_counts && listed())
 }
 
 /// The dedupe key of this job, or None when it cannot be shared. `say` prints why (one line).
@@ -741,8 +758,14 @@ impl Meter {
             self.cur_vram_mb = s.vram_dedicated_mb;
             self.peak_vram_mb = self.peak_vram_mb.max(s.vram_dedicated_mb);
             self.peak_shared_mb = self.peak_shared_mb.max(s.vram_shared_mb);
-            // NaN = the platform cannot measure this job's GPU load: leave the mean unmeasured.
-            if s.gpu_util_percent.is_finite() {
+            if s.gpu_asleep {
+                // A sleeping GPU (Linux laptop dGPU): not measured yet. The first measurement once
+                // it wakes covers only the time from here, so it is weighted from here, not from
+                // the start of the job.
+                self.last_gpu_t = t_ms;
+            } else if s.gpu_util_percent.is_finite() {
+                // NaN = the platform cannot measure this job's GPU load now: leave the mean alone;
+                // the next finite value covers the time since the last one.
                 let dt = t_ms.saturating_sub(self.last_gpu_t);
                 self.gpu_weighted += f64::from(s.gpu_util_percent) * dt as f64;
                 self.gpu_ms += dt;
@@ -887,6 +910,7 @@ mod tests {
             vram_dedicated_mb: vram,
             vram_shared_mb: shared,
             gpu_util_percent: util,
+            gpu_asleep: false,
         }
     }
 
@@ -1005,6 +1029,85 @@ mod tests {
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
         m.add(&sample(0, 100, 0, 0, 50.0), 3000, true);
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (3000, 50.0));
+    }
+
+    #[test]
+    fn a_sleeping_gpu_is_measured_from_when_it_wakes() {
+        let asleep = JobSample { gpu_asleep: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let mut m = Meter::default();
+        m.add(&asleep, 2000, true);
+        m.add(&asleep, 4000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
+        // Awake at 6000 ms: 80% over the 2000 ms since the last check, not over the whole 6000 ms.
+        m.add(&sample(0, 100, 1500, 0, 80.0), 6000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util(), m.peak_vram_mb), (2000, 80.0, 1500));
+        // A CPU-only sample in between does not move the GPU clock.
+        m.add(&sample(0, 100, 0, 0, 0.0), 7000, false);
+        // Asleep again after it was awake is a measured 0% (see the Linux tracker).
+        m.add(&sample(0, 100, 0, 0, 0.0), 8000, true);
+        assert_eq!(m.gpu_ms, 4000);
+        assert!((m.avg_gpu_util() - 40.0).abs() < 1e-4);
+        let p = plan(Resources { ram_mb: 1024, cpu_threads: 1, gpu: GpuClass::Heavy, ..Resources::default() });
+        assert!(run_record(&p, &m, &Warner::default(), &Config::default(), 8000, 0, 0).gpu_measured);
+
+        // A GPU that never wakes during the job leaves its GPU use unmeasured.
+        let mut never = Meter::default();
+        never.add(&asleep, 2000, true);
+        never.add(&asleep, 60_000, true);
+        let rec = run_record(&p, &never, &Warner::default(), &Config::default(), 61_000, 0, 0);
+        assert!(!rec.gpu_measured && !rec.gpu_heavy);
+        assert_eq!(rec.avg_gpu_util, 0.0);
+    }
+
+    #[test]
+    fn a_gpu_awake_without_a_value_then_asleep_stays_unmeasured() {
+        // What the Linux tracker gives when the GPU wakes but NVML has no value, then sleeps again.
+        let awake_nan = sample(0, 100, 0, 0, f32::NAN);
+        let asleep = JobSample { gpu_asleep: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let p = plan(Resources { ram_mb: 1024, cpu_threads: 1, gpu: GpuClass::Heavy, ..Resources::default() });
+        let mut m = Meter::default();
+        m.add(&asleep, 2000, true);
+        m.add(&awake_nan, 4000, true);
+        m.add(&awake_nan, 30_000, true);
+        m.add(&asleep, 32_000, true);
+        m.add(&asleep, 61_000, true);
+        let rec = run_record(&p, &m, &Warner::default(), &Config::default(), 61_000, 0, 0);
+        assert!(!rec.gpu_measured, "the heavy class is kept, not learned as 0 %");
+        // After a measurement: the unknown stretch is dropped, not averaged in as 0 %.
+        let mut m = Meter::default();
+        m.add(&sample(0, 100, 900, 0, 90.0), 2000, true);
+        m.add(&awake_nan, 20_000, true);
+        m.add(&asleep, 22_000, true);
+        m.add(&sample(0, 100, 900, 0, 90.0), 24_000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (4000, 90.0));
+    }
+
+    #[test]
+    fn a_gpu_left_out_of_the_snapshot_is_sampled_on_linux_only() {
+        let snap = |gpu: bool| SystemSnapshot {
+            ram_total_mb: 16_000,
+            ram_available_mb: 8000,
+            logical_cpus: 8,
+            gpu: gpu.then(|| crate::types::GpuSnapshot {
+                info: crate::types::GpuInfo {
+                    name: "g".into(),
+                    adapter_id: "a".into(),
+                    dedicated_total_mb: 8188,
+                    integrated: false,
+                },
+                dedicated_used_mb: 0,
+            }),
+            power: Default::default(),
+        };
+        let unasked = || -> bool { panic!("list_gpus is not needed") };
+        assert!(gpu_present(&snap(true), true, unasked));
+        assert!(gpu_present(&snap(true), false, unasked));
+        // Linux: a sleeping NVIDIA dGPU is listed but not in the snapshot.
+        assert!(gpu_present(&snap(false), true, || true));
+        assert!(!gpu_present(&snap(false), true, || false));
+        // Windows and macOS: the snapshot decides, as before.
+        assert!(!gpu_present(&snap(false), false, unasked));
+        assert_eq!(LISTED_GPU_COUNTS, cfg!(target_os = "linux"));
     }
 
     #[test]
