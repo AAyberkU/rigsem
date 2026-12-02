@@ -14,7 +14,7 @@ may change between minor versions; every such change is listed here.
   in, a separate queue per project. Such values are now ignored, as the XDG spec says.
 - macOS and Linux: without `HOME`, `rigsem run` did not start the job ("HOME is not set") even
   with both XDG variables set. `HOME` is now only needed when an XDG variable is not usable, and
-  without it the home directory comes from the user database.
+  when it is missing, empty or relative the home directory comes from the user database.
 
 ## [0.3.1] - 2026-11-30
 
