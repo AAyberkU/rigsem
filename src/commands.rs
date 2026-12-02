@@ -54,6 +54,8 @@ struct StatusView {
     /// What the machine reports about heat and power, while a `[power]` rule is on.
     power: Option<PowerState>,
     now_ms: i64,
+    /// Most memory the GPU may use (Apple Silicon: Metal working-set limit), MiB; None = unknown.
+    gpu_limit_mb: Option<u64>,
 }
 
 impl StatusView {
@@ -80,7 +82,8 @@ impl StatusView {
                 (t.clone(), reasons)
             })
             .collect();
-        StatusView { snap, cap, reserved, heavy_running, running, waiting, events, power, now_ms }
+        let gpu_limit_mb = if snap.gpu.is_some() { platform::gpu_working_set_limit_mb() } else { None };
+        StatusView { snap, cap, reserved, heavy_running, running, waiting, events, power, now_ms, gpu_limit_mb }
     }
 
     fn discrete_gpu_total(&self) -> Option<u64> {
@@ -96,6 +99,9 @@ impl StatusView {
                 l.push_str(&format!(" | VRAM {} GB free of {}", gb(c.vram_free_now_mb), gb(total)));
             }
             l.push_str(&format!(" | CPU {} threads", c.cpu_threads));
+            if let Some(limit) = self.gpu_limit_mb {
+                l.push_str(&format!(" | GPU working set limit {} GB", gb(limit)));
+            }
             lines.push(l);
         } else {
             let ram_reserved = self.reserved.ram_mb + if c.vram_is_ram { self.reserved.vram_mb } else { 0 };
@@ -116,6 +122,9 @@ impl StatusView {
             l.push_str(&format!(" | CPU {}/{} reserved", self.reserved.cpu_threads, c.cpu_threads));
             if self.snap.gpu.is_some() {
                 l.push_str(&format!(" | heavy GPU {}/{}", self.heavy_running, c.heavy_slots));
+            }
+            if let Some(limit) = self.gpu_limit_mb {
+                l.push_str(&format!(" | GPU working set limit {} GB", gb(limit)));
             }
             lines.push(l);
         }
@@ -171,6 +180,7 @@ impl StatusView {
                 "usable_mb": c.vram_usable_mb,
                 "free_mb": c.vram_free_now_mb,
                 "reserved_mb": self.reserved.vram_mb,
+                "working_set_limit_mb": self.gpu_limit_mb,
             })
         });
         let running: Vec<Value> = self
@@ -319,6 +329,12 @@ pub fn plan(a: &RunArgs, json: bool) -> Result<i32> {
     println!("rigsem: plan {kind}: {} ({}); {verdict}", resources(&plan.resources), source(&plan));
     if resolved.is_none() {
         println!("rigsem: warning: program not found: {program}");
+    }
+    if plan.resources.vram_mb > 0 {
+        let limit = platform::gpu_working_set_limit_mb();
+        if let Some(w) = crate::format::vram_limit_warning(&kind, plan.resources.vram_mb, limit) {
+            println!("{w}");
+        }
     }
     Ok(0)
 }
@@ -596,6 +612,7 @@ mod tests {
             events,
             power: None,
             now_ms: 161_000,
+            gpu_limit_mb: None,
         }
     }
 
@@ -648,6 +665,17 @@ mod tests {
         assert_eq!(j["vram"]["total_mb"], 16282);
         assert_eq!(j["cpu"]["reserved"], 4);
         assert_eq!(j["warnings"][0]["message"], "cargo:build uses 2.5 GB RAM, reserved 2.0 GB");
+    }
+
+    #[test]
+    fn status_shows_the_gpu_limit() {
+        let mut v = view(vec![], vec![], vec![], true);
+        v.gpu_limit_mb = Some(16384);
+        assert!(v.render().ends_with(" | GPU working set limit 16.0 GB"), "{}", v.render());
+        assert_eq!(v.to_json()["vram"]["working_set_limit_mb"], 16384);
+        v.gpu_limit_mb = None;
+        assert!(!v.render().contains("working set"));
+        assert!(v.to_json()["vram"]["working_set_limit_mb"].is_null());
     }
 
     #[test]

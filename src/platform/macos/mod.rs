@@ -3,6 +3,7 @@
 //! Layout:
 //! - `process`: libproc wrappers (identity, memory, CPU time, process list), Ctrl+C, resolve.
 //! - `gpu`: GPU busy % and memory from IOKit (no root).
+//! - `gpu_limit`: the GPU working-set limit (sysctl, else Metal through the Objective-C runtime).
 //! - `probe`: machine snapshot (RAM, CPUs, the Apple GPU) and game detection.
 //! - `power`: thermal pressure, power source, battery charge and Low Power Mode (for `[power]`).
 //! - `job`: spawning a child with soft background priorities and sampling its process tree.
@@ -15,6 +16,7 @@
 mod awake;
 mod doctor;
 mod gpu;
+mod gpu_limit;
 mod job;
 mod power;
 mod probe;
@@ -22,6 +24,7 @@ mod process;
 
 pub use awake::KeepAwake;
 pub use doctor::{doctor, list_gpus};
+pub use gpu_limit::working_set_limit_mb as gpu_working_set_limit_mb;
 pub use job::{Job, plain_command};
 pub use probe::Probe;
 pub use process::{ancestors, current_process, ignore_ctrl_c, is_alive, resolve_program};

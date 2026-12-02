@@ -111,6 +111,12 @@ may change between minor versions; every such change is listed here.
   job, and nothing is read or held unless a rule is on. Read without Objective-C: libSystem notify
   keys and IOKit power sources. `rigsem doctor` reports the thermal level, power source, battery
   charge and Low Power Mode. Windows and Linux ignore the keys.
+- macOS: GPU working-set limit, by @Bilaxten in #22: the limit (the most unified memory the GPU can
+  use) is shown in `rigsem status` (`vram.working_set_limit_mb` in `--json`) and `rigsem doctor`.
+  When a job's VRAM request is above it, `rigsem run` and `rigsem plan` print one warning; the job
+  still runs and RAM charging is unchanged. The value is `iogpu.wired_limit_mb` when set, else
+  Metal's `recommendedMaxWorkingSetSize`, read through the Objective-C runtime (system `Metal` and
+  `objc` libraries, no new crate).
 ### Fixed
 
 - macOS and Linux: an empty or relative `XDG_CONFIG_HOME`/`XDG_DATA_HOME` was used as given, so

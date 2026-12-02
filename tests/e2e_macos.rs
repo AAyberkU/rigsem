@@ -134,7 +134,23 @@ fn status_json_reports_the_apple_gpu_as_integrated() {
     if cfg!(target_arch = "aarch64") {
         assert_eq!(v["vram"]["integrated"], true);
         assert_eq!(v["vram"]["counts_as_ram"], true);
+        let limit = v["vram"]["working_set_limit_mb"].as_u64().expect("GPU working set limit");
+        assert!(limit >= 1024 && limit <= v["ram"]["total_mb"].as_u64().unwrap(), "{limit}");
     }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn vram_request_above_the_gpu_limit_warns_and_still_runs() {
+    let home = Home::new("vramlimit", "");
+    let limit = home.json(&["status", "--json"])["vram"]["working_set_limit_mb"].as_u64().unwrap();
+    let ask = format!("{}M", limit + 1024);
+    let out = home.output(&["run", "--vram", &ask, "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("GB VRAM, the GPU can use at most") && err.contains("iogpu.wired_limit_mb"), "{err}");
+    let out = home.output(&["run", "--vram", "256M", "--", "true"]);
+    assert!(!text(&out.stderr).contains("the GPU can use at most"), "{}", text(&out.stderr));
 }
 
 #[test]

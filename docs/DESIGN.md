@@ -221,6 +221,17 @@ untested.
     `adapter_id` `apple-unified`, `dedicated_total_mb` 0 and `integrated` true. Admission then
     charges VRAM requests to RAM, which is correct for unified memory. On Intel Macs there is no
     GPU entry (it could be discrete and this layer does not tell); VRAM is still charged to RAM.
+  - GPU working-set limit (`src/platform/macos/gpu_limit.rs`): the GPU cannot use all unified
+    memory. The limit is `sysctl iogpu.wired_limit_mb` when non-zero, else Metal's
+    `MTLDevice.recommendedMaxWorkingSetSize` (measured on an M5 Pro with 24 GB: 18186 MB, 74.0 % of
+    RAM). There is no sysctl or IOKit property for the default and Apple documents no formula, so
+    rigsem asks Metal: `MTLCreateSystemDefaultDevice` and `objc_msgSend` through the system `Metal`
+    framework and `objc` library (no crate; the device is released). Read once per process, only on
+    Apple Silicon; any failure gives unknown and nothing is shown (fail open). It is display and
+    warning only: `rigsem status` and `doctor` show it, `--json` has `vram.working_set_limit_mb`, and
+    when a job's VRAM request (declared or learned) is above it `run` and `plan` print one line
+    `rigsem: <kind> asks for X GB VRAM, the GPU can use at most Y GB on this Mac (iogpu.wired_limit_mb)`.
+    The job still runs; admission and RAM charging do not change.
   - GPU used: IOKit, no root (`src/platform/macos/gpu.rs`, linked against the IOKit and
     CoreFoundation frameworks, no extra crate). `IOServiceGetMatchingServices` on `IOAccelerator`,
     then `IORegistryEntryCreateCFProperty("PerformanceStatistics")` gives `In use system memory`
@@ -297,7 +308,7 @@ untested.
   the work when that one holds one). A job stopped at its maximum run time releases it once the
   tree is stopped. Ignored on Windows and Linux (macOS only).
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
-  measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
+  measurement (`proc_pid_rusage` on rigsem itself), the priority settings, the GPU working-set limit (informational), and whether the IOKit
   GPU counters and the per-process GPU time are readable (informational: unavailable only means a
   job's GPU load is unmeasured), whether a power assertion can be created (informational,
   `keep-awake`), and the power state: `thermal` (the pressure level now) and `power`
