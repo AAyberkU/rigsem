@@ -382,12 +382,21 @@ pub fn measured_almost_nothing(r: &RunRecord) -> bool {
         && !(r.gpu_measured && r.avg_gpu_util >= GPU_USE_PERCENT)
 }
 
+/// A run the planner does not learn from: one rigsem stopped at its maximum run time (it
+/// shows how far a hung job got, not what the work needs), one rigsem stopped at a runaway
+/// limit (`limit_hit`: its peaks end where the limit cut it off) or one that measured almost
+/// nothing.
+pub fn ignored_by_planner(r: &RunRecord) -> bool {
+    r.timed_out || r.limit_hit.is_some() || measured_almost_nothing(r)
+}
+
 /// Build the plan from the declaration, the kind's recent runs (newest first) and the config.
-/// Runs that measured almost nothing (`measured_almost_nothing`) are left out; when no other run
-/// is in the window, the plan comes from the declaration or the defaults.
+/// Runs the planner ignores (`ignored_by_planner`: timed out, stopped at a runaway limit, or
+/// measured almost nothing) are left out; when no other run is in the window, the plan comes
+/// from the declaration or the defaults.
 pub fn plan(kind: &str, declared: &Declared, history: &[RunRecord], cfg: &Config) -> Plan {
     let window = (cfg.history.window.max(1) as usize).min(history.len());
-    let history: Vec<&RunRecord> = history[..window].iter().filter(|r| !measured_almost_nothing(r)).collect();
+    let history: Vec<&RunRecord> = history[..window].iter().filter(|r| !ignored_by_planner(r)).collect();
     let measured = (!history.is_empty()).then(|| from_history(&history, cfg.history.headroom));
     let n = history.len() as u32;
     let anything_declared =
@@ -506,6 +515,45 @@ pub fn parse_size_mb(s: &str) -> Result<u64, String> {
     Ok(mb as u64)
 }
 
+/// Parse a duration in seconds: "90", "45s", "30m", "2h", "1d", "1.5h" or a mix such as
+/// "1h30m". A bare number means seconds (like `timeout`). `0` is allowed and means no limit.
+pub fn parse_duration_s(s: &str) -> Result<u64, String> {
+    let err = || format!("invalid duration '{s}' (use e.g. 90s, 30m, 2h or 1h30m; 0 means no limit)");
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Err(err());
+    }
+    let mut total = 0.0_f64;
+    let mut parts = 0;
+    let mut rest = t.as_str();
+    while !rest.is_empty() {
+        let split = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        let (num, tail) = rest.split_at(split);
+        let value: f64 = num.parse().map_err(|_| err())?;
+        let unit_end = tail.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(tail.len());
+        let (unit, next) = tail.split_at(unit_end);
+        let factor = match unit.trim() {
+            "" | "s" | "sec" | "secs" => 1.0,
+            "m" | "min" | "mins" => 60.0,
+            "h" | "hr" | "hrs" => 3600.0,
+            "d" | "day" | "days" => 86_400.0,
+            _ => return Err(err()),
+        };
+        // A bare number is only valid on its own: "1h30" (or "0h30") is a typo.
+        if unit.is_empty() && parts > 0 {
+            return Err(err());
+        }
+        parts += 1;
+        total += value * factor;
+        rest = next;
+    }
+    let secs = total.ceil();
+    if !secs.is_finite() || secs < 0.0 || secs > 3.0e9 {
+        return Err(err());
+    }
+    Ok(secs as u64)
+}
+
 pub fn parse_gpu_class(s: &str) -> Result<GpuClass, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "none" => Ok(GpuClass::None),
@@ -529,6 +577,41 @@ mod tests {
         assert_eq!(round_up(1), ROUND_MB);
         assert_eq!(round_up(u64::MAX), MAX_PLAN_MB);
         assert_eq!(round_up(scale(200, 1e30)), MAX_PLAN_MB);
+    }
+
+    #[test]
+    fn durations_parse() {
+        let ok = |s: &str| parse_duration_s(s).unwrap();
+        assert_eq!(ok("90"), 90);
+        assert_eq!(ok("45s"), 45);
+        assert_eq!(ok("30m"), 1800);
+        assert_eq!(ok("2h"), 7200);
+        assert_eq!(ok("1d"), 86_400);
+        assert_eq!(ok("1.5h"), 5400);
+        assert_eq!(ok("1h30m"), 5400);
+        assert_eq!(ok(" 30M "), 1800);
+        assert_eq!(ok("0"), 0);
+        assert_eq!(ok("0.2s"), 1);
+        for bad in ["", "m", "soon", "-5m", "5x", "1h30", "0h30", "1..5h", "99999999999999d"] {
+            assert!(parse_duration_s(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn timed_out_runs_are_not_learned() {
+        let real = run(800, 0, 1.0, 0.0, false);
+        let stuck = RunRecord { timed_out: true, wall_ms: 1_800_000, ..run(9000, 0, 6.0, 0.0, false) };
+        assert!(ignored_by_planner(&stuck));
+        assert!(!ignored_by_planner(&real));
+        let d = Declared { ram_mb: Some(2048), ..Default::default() };
+        // Only timed-out runs: the declaration, never the hung job's numbers.
+        let p = plan("k", &d, &[stuck.clone(), stuck.clone()], &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::Declared, 0));
+        assert_eq!(p.resources.ram_mb, 2048);
+        // Mixed: only the real run counts.
+        let p = plan("k", &Declared::default(), &[stuck.clone(), real, stuck], &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::History, 1));
+        assert!(p.resources.ram_mb < 2000, "{:?}", p.resources);
     }
 
     #[test]
@@ -670,6 +753,8 @@ mod tests {
             gpu_heavy: heavy,
             gpu_measured: true,
             overuse: false,
+            limit_hit: None,
+            timed_out: false,
         }
     }
 
@@ -764,6 +849,20 @@ mod tests {
         // The same numbers measured as 0 % teach None, as before.
         let measured_zero = RunRecord { gpu_measured: true, ..unmeasured(GpuClass::Heavy) };
         assert_eq!(class(&[measured_zero]), GpuClass::None);
+    }
+
+    /// A run rigsem stopped at a runaway limit ends where the limit cut it off; its peak is no plan.
+    #[test]
+    fn runs_stopped_at_a_limit_are_not_learned() {
+        let stopped = RunRecord { limit_hit: Some(crate::types::LimitKind::Memory), ..run(500, 0, 2.0, 0.0, false) };
+        let fine = run(3000, 0, 2.0, 0.0, false);
+        let c = Config { history: crate::config::HistoryConfig { headroom: 1.0, ..cfg().history }, ..cfg() };
+        let ram = |h: &[RunRecord]| plan("k", &Declared::default(), h, &c).resources.ram_mb;
+        assert!((3000..3100).contains(&ram(&[stopped.clone(), fine.clone()])));
+        // Only stopped runs: the plan falls back to the defaults.
+        let p = plan("k", &Declared::default(), &[stopped], &c);
+        assert_eq!(p.source, PlanSource::Default);
+        assert_eq!(p.resources.ram_mb, c.defaults.ram_mb);
     }
 
     /// What rigsem 0.3.0 recorded for `"$BASH" -c "pnpm exec ... > log 2>&1"` on Windows: only the
