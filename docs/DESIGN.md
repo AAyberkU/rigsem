@@ -665,6 +665,9 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
   `dotnet test x.sln` → `dotnet:test`, `ollama run llama3:8b` → `ollama:run:llama3:8b`
   (model names matter for ollama/llama-* tools: keep the first non-flag argument after the
   subcommand).
+  Global options before the subcommand are left out for the tools the hook also reads that way
+  (`npm --prefix web run build` → `npm:run:build`, `docker compose -f dev.yml build` →
+  `docker:compose:build`).
 - Everything else → program name only (`ffmpeg`).
 - Kinds are at most 80 characters, lowercase, whitespace replaced by `_`.
 
@@ -916,7 +919,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   leading `VAR=value` assignments and wrapper commands with their options (`sudo -u bob`,
   `time -p`, `env -i`, `nice -n 5`, `timeout 600`, `ionice -c3`, `taskset -c 0-3`, `stdbuf -oL`,
   `caffeinate -i`, `xargs -P4`), and test each pattern anchored at the start (`^(?:pattern)`)
-  case-insensitively.
+  case-insensitively. For `cargo`, `npm`, `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and `gradle` a second text without the global options before the subcommand is tested too (with their values, a cargo `+toolchain`, yarn's `workspace <name>` and the options of `docker compose`), so `pnpm --filter web build` matches `pnpm\s+build` while `npm --prefix build install` does not.
 - Kind = `derive_kind_from_shell(command)`.
 - Permission mode: rewriting with `allow` would skip the user's prompt for the whole command line
   (e.g. `cargo build && rm -rf x`). So the hook rewrites only when `permission_mode` is

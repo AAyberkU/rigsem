@@ -187,6 +187,17 @@ may change between minor versions; every such change is listed here.
   `find`. The command after `-exec`, `-execdir`, `-ok` or `-okdir` (up to `;` or `+`) now counts
   as a simple command of the line, so this gives kind `ffmpeg`, also for
   `rigsem run -- find ... -exec ffmpeg ... ;` without a shell.
+### Fixed
+
+- The hook missed heavy commands with options before the subcommand: `pnpm --filter web build`,
+  `npm --prefix web run build`, `yarn workspace web build`, `cargo +nightly build`,
+  `cargo --manifest-path a/Cargo.toml test`, `go -C svc build` and
+  `docker compose -f dev.yml build` did not match the built-in patterns. For `cargo`, `npm`,
+  `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and
+  `gradle` the patterns are now also tried without those
+  options (configured `hook.patterns` too), and the kind leaves them out the same way:
+  `npm --prefix web run build` is `npm:run:build` (was `npm:web:run`), as after `cd web`;
+  `make -C build` is `make` (was `make:build`), `git -C repo status` is `git:status`.
 
 ## [0.3.1] - 2026-11-30
 

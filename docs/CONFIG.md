@@ -117,7 +117,7 @@ Controls the Claude Code hook (`rigsem hook pretooluse`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `patterns` | built-in list | Regexes for heavy commands. Each is matched case-insensitively at the start of one simple command (text between `&&`, `\|\|`, `;`, `\|` and newlines), after optional `VAR=value` and wrapper commands with their options (`sudo`, `time`, `env`, `nice`, `timeout`, `ionice`, `taskset`, `stdbuf`, `caffeinate`, `xargs`). Setting this replaces the built-in list. |
+| `patterns` | built-in list | Regexes for heavy commands. Each is matched case-insensitively at the start of one simple command (text between `&&`, `\|\|`, `;`, `\|` and newlines), after optional `VAR=value` and wrapper commands with their options (`sudo`, `time`, `env`, `nice`, `timeout`, `ionice`, `taskset`, `stdbuf`, `caffeinate`, `xargs`). For `cargo`, `npm`, `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and `gradle` it is also tried with the global options before the subcommand left out (`pnpm --filter web build` as `pnpm build`, `cargo +nightly test` as `cargo test`). Setting this replaces the built-in list. |
 | `extra_patterns` | `[]` | Added to `patterns` without replacing the defaults. Use this one. |
 | `ignore_patterns` | `[]` | Commands matching any of these are never wrapped. |
 | `wrap_bash` | `true` | Wrap commands of the Bash tool. |
