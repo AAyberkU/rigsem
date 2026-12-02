@@ -43,6 +43,8 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   leading space keeps Git Bash from rewriting a script that starts with `/`), from PowerShell
   `rigsem run -- pwsh -NoProfile -Command "a; b"`; on macOS use `rigsem run -- zsh -c "a && b"`
   (or `sh -c`), on Linux `rigsem run -- bash -c "a && b"` (or `sh -c`).
+- A `rigsem run` inside a running job (a script that calls it) runs inline under the parent's
+  reservation: no second reservation, no queue, no history row of its own.
 - rigsem exits with the job's exit code. The job's stdout and stderr pass through unchanged;
   rigsem's own lines start with `rigsem:` and go to stderr.
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
@@ -50,9 +52,15 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   almost nothing, so put that program directly after `--`.
 - `--dedupe`: when several agents start the same long job (same command, same directory, same
   clean git commit), only the first runs. The others print `rigsem: same job already running
-  (pid N, started X ago), waiting for its result` and exit with its exit code. Their output is
-  not replayed: read it where the first caller wrote it (its log or terminal). With uncommitted
-  changes or outside git the job runs normally. Without the flag every run starts.
+  (pid N, started X ago), waiting for its result` and exit with its exit code.
+  - A duplicate gets only the exit code, never the output: no test names, no failure details.
+    If you need them (for example a test failed), rerun without `--dedupe` or read the first
+    caller's log. Use it when the exit code is enough.
+  - Uncommitted changes, untracked files or no git: the job runs normally and rigsem prints
+    why. A job's own untracked outputs count, so gitignore build and test artifacts.
+  - Environment variables, `--ram`, `--cpu` and `--session` are not compared: two runs that
+    differ only there share one run. Give them different `--kind` values to keep them apart.
+  - Without the flag every run starts.
 
 Examples:
 

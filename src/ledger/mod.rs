@@ -387,6 +387,12 @@ impl Ledger {
         Ok(events)
     }
 
+    /// Is this error from another process holding the ledger lock past the busy timeout
+    /// (SQLITE_BUSY or SQLITE_LOCKED)? Such an error usually goes away on its own.
+    pub fn is_busy(e: &anyhow::Error) -> bool {
+        e.chain().any(|cause| cause.downcast_ref::<rusqlite::Error>().is_some_and(schema::is_busy))
+    }
+
     /// A write transaction that takes the lock up front, so it waits on the busy timeout
     /// instead of failing later with a stale WAL snapshot.
     fn write_tx(&mut self) -> Result<rusqlite::Transaction<'_>> {

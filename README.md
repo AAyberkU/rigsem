@@ -175,7 +175,7 @@ waiting  #13 python:train.py   1m02s  VRAM: needs 8.0 GB, 5.1 GB free
 
 | Command | Purpose |
 | --- | --- |
-| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] [--allow-breakaway] [--dedupe] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. `--allow-breakaway` (Windows): only for a program that fails with "access denied" because it starts children outside the job; those children may go unmeasured. `--dedupe`: if the same command is already queued or running in this git repository on the same clean commit, wait for that run and exit with its exit code instead of running it again (its output goes to the first caller). |
+| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] [--allow-breakaway] [--dedupe] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. `--allow-breakaway` (Windows): only for a program that fails with "access denied" because it starts children outside the job; those children may go unmeasured. `--dedupe`: if the same command is already queued or running in the same directory on the same clean git commit, wait for that run and exit with its exit code instead of running it again. Only the exit code is shared, never the output: rerun without `--dedupe` when you need it. Uncommitted changes or untracked files turn it off, including a job's own outputs, so gitignore build and test artifacts. Environment variables, `--ram`, `--cpu` and `--session` are not compared. |
 | `rigsem status [--json]` | Capacity, running jobs, waiting jobs, last 5 warnings. |
 | `rigsem plan [run flags] -- <program> [args...]` | Show the kind, the reservation, its source, and whether it would start now. Runs nothing. |
 | `rigsem history [KIND] [--json]` | Kinds with run counts; with `KIND`, its recent runs and current plan. |
@@ -261,6 +261,10 @@ you disagree.
 
 **What if rigsem breaks?** It fails open. If the queue cannot be used, the job runs anyway with a
 warning. If the Claude Code hook errors, the command runs unchanged.
+
+**Can a job call `rigsem run` itself?** Yes. A `rigsem run` inside a running job (a test script, a
+build script) runs its command inline under the parent's reservation and prints one line, instead of
+queueing behind its own parent. It is recorded as part of the parent's run, not as a run of its own.
 
 **What about jobs started outside rigsem?** They are not queued, but rigsem sees their memory use
 in its measurements of free RAM and VRAM, and can hold heavy GPU jobs while a game runs. If only

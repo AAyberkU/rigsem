@@ -231,7 +231,8 @@ untested.
   (exit 127). Otherwise search `PATH` in order for a regular file with an execute bit. The current
   directory is not searched.
 - **ignore_ctrl_c.** `signal(SIGINT, SIG_IGN)`. An ignored signal survives `exec`, so the child
-  resets SIGINT to the default between `fork` and `exec` (unless rigsem itself was started with
+  (of `Job::spawn` and of `plain_command`, the nested-run child) resets SIGINT to the default
+  between `fork` and `exec` (unless rigsem itself was started with
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
@@ -399,7 +400,9 @@ Schema version in `PRAGMA user_version`; migrations are forward-only. Tables (su
 - `events(id, at, kind, ticket, message)`; keep the newest 200.
 - Schema 2 (dedupe): `tickets.dedupe_key TEXT` (indexed, NULL for ordinary jobs) and
   `dedupe_results(ticket_id PRIMARY KEY, exit_code, finished_at)`; results older than one hour
-  are dropped whenever a new one is written.
+  are dropped whenever a new one is written. The migration runs in place on the first open by
+  a build that knows it. An older rigsem refuses a version 2 file ("upgrade rigsem") and runs
+  its jobs without a reservation, as for any unknown schema.
 
 Liveness: a Waiting ticket is stale when its owner is dead. A Running ticket is stale when its
 owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lease while it runs).
@@ -474,15 +477,44 @@ run without it.
 
 **Key** (`dedupe::job_key`): kind, current directory, git repository root, full HEAD hash,
 program as typed and every argument, each prefixed with its length so two different jobs can
-never produce one text. Environment variables and stdin are not part of the key. The tree
-identity (`dedupe::tree_identity`) comes from `git rev-parse --show-toplevel HEAD` and
-`git status --porcelain` (run with `GIT_OPTIONAL_LOCKS=0`). There is no key, and the job runs
-normally, when the directory is not in a git repository with a commit, git cannot be run, or
-the status is not empty (uncommitted changes and untracked files; ignored files do not count).
-A job without a key is never shared, because rigsem cannot tell whether two runs see the same
-files. With the flag rigsem prints `rigsem: dedupe off, running normally: <reason>`.
+never produce one text. The directory is canonicalised (`std::fs::canonicalize`), so one
+directory reached through another letter case, an 8.3 short name, a junction or a symlink gives
+one key; when that fails the path is used as it is, which can only miss a share. Only the
+command line and the tree count: environment variables, stdin and the declared resources
+(`--ram`, `--vram`, `--cpu`, `--gpu`, `--override`) and `--session` are not part of the key, so
+`FOO=a` and `FOO=b` with the same command share one run. Use `--kind` (part of the key) to keep
+two such jobs apart.
 
-**Flow** (`runner::follow_duplicate`), before the normal enqueue:
+**Tree identity** (`dedupe::tree_identity`): `git rev-parse --show-toplevel HEAD`, then
+`git status --porcelain --untracked-files=normal --no-renames`, both with `GIT_OPTIONAL_LOCKS=0`
+(no index lock, so the agents working in the repository are not disturbed) and
+`GIT_TERMINAL_PROMPT=0`. `normal` lists an untracked directory once, whatever
+`status.showUntrackedFiles` says. Each git call is killed after `dedupe::GIT_TIMEOUT` (10 s);
+`git status` in a very large working tree with many untracked files can be slow, and dedupe
+must not hold a job up for long. There is no key, and the job runs normally, when:
+
+- the program or an argument or the directory is not valid Unicode (a lossy key could join two
+  different jobs);
+- the directory is not in a git repository with a commit;
+- git cannot be started, fails, or takes longer than the timeout;
+- the status is not empty: uncommitted changes (staged or not) or untracked files. Ignored
+  files do not count.
+
+A job without a key is never shared, because rigsem cannot tell whether two runs see the same
+files. With the flag rigsem prints one line with the actual cause and the first path git listed:
+`rigsem: dedupe off, running normally: the working tree has untracked files (first: out.txt)`
+(or `uncommitted changes`, or both); with the config key alone it stays quiet.
+
+A job's own untracked outputs count too: a test suite that writes `report.xml` or a build that
+writes `dist/` outside `.gitignore` makes the tree dirty, and every later `--dedupe` caller on
+that tree runs normally. Projects that want dedupe should gitignore their build and test
+artifacts.
+
+**Flow** (`runner::follow_duplicate`), before the normal enqueue. A nested run (see "Nested
+runs") is decided first and runs inline: it never enqueues, so it never becomes an original
+or a duplicate. This matters when a job calls the same command again (a script that runs
+`rigsem run --dedupe` on the command that started it): following its own parent would wait
+forever.
 
 1. `Ledger::enqueue_or_find(ticket, key)`: in one `BEGIN IMMEDIATE` transaction drop stale
    tickets, then return the oldest live ticket with this key, waiting or running, or enqueue
@@ -494,24 +526,34 @@ files. With the flag rigsem prints `rigsem: dedupe off, running normally: <reaso
    tickets), `Finished(code)` when the ticket is gone and a `dedupe_results` row exists,
    `Lost` otherwise. It prints `still waiting` lines like a queued job.
 3. `Finished(code)`: print `rigsem: same job finished (exit 3) after 2m10s; its output went to
-   the first caller` and exit with `code`. No run is recorded.
-4. `Lost` (the original's wrapper and job died, or it failed to start): print `rigsem: same job
-   ended without a result; running <kind> here` and start again at step 1, which usually makes
-   this job the new original.
+   the first caller` and exit with `code`, whatever it is (124, 125, 130, a Windows NTSTATUS,
+   ...). No run is recorded.
+4. `Lost` (the original's wrapper and job died, it failed to start, or the ledger failed it):
+   print `rigsem: same job ended without a result; running <kind> here` and start again at
+   step 1, which usually makes this job the new original.
 5. The original, when its job ends, calls `Ledger::record_dedupe_result` before `release`, so
-   a duplicate never sees a missing ticket without a result.
+   a duplicate never sees a missing ticket without a result. A lock error there is retried
+   like below.
 
-**Output.** rigsem does not capture the job's stdout and stderr; they belong to whoever started
-it. A duplicate therefore prints none of the job's output, only the lines above, and its caller
-should read the output where the first caller wrote it (a log file, its terminal). Teeing the
-output into a log under `RIGSEM_HOME` for duplicates to read would change how every platform
-starts a job, so it is not part of this feature.
+**Ledger errors.** A lock error (SQLITE_BUSY or SQLITE_LOCKED: another process held the write
+lock past the 5 s busy timeout, `Ledger::is_busy`) is usually transient. Failing open at once
+would make every duplicate start the expensive job in parallel, so the duplicate (in steps 1
+and 2) and the original (in step 5) retry it every `queue.poll_ms` (250 ms for the original)
+until lock errors have lasted `DEDUPE_BUSY_CAP` (60 s) in a row. Any other ledger error, or a
+lock that outlasts the cap, fails open as everywhere else: the duplicate prints a warning and
+runs the job itself.
+
+**Output is not shared.** rigsem does not capture the job's stdout and stderr; they belong to
+whoever started it. A duplicate gets only the exit code, never the job's output: no test names,
+no failure details, no build log. A caller that needs the output (for example the details of a
+failing test) must rerun without `--dedupe` or read it where the first caller wrote it (a log
+file, its terminal). Teeing the output into a log under `RIGSEM_HOME` for duplicates to read
+would change how every platform starts a job; it is a possible follow-up, not part of this
+feature.
 
 **Out of scope.** Caching a finished result across time (a repeat on the same commit after the
 first run ended starts again), sharing between different commits, and comparing environment
 variables.
-
-Failures fail open: when the ledger cannot be read, the job runs normally, as everywhere else.
 
 ## Kinds
 
@@ -563,8 +605,10 @@ almost zero. The rest of this section talks about the remaining runs.
 ## Run lifecycle (`rigsem run`)
 
 1. Load config and paths; open the ledger; resolve the program (exit 127 with a clear message if
-   not found); derive kind; plan. With `--dedupe` (or `queue.dedupe`): look for an identical
-   queued or running job first (see Dedupe); a duplicate waits for it and exits with its code.
+   not found). Check for a parent job (see "Nested runs"); inside one, run the program inline
+   and skip steps 2 to 7 (and dedupe: an inline run never enqueues or waits for a duplicate).
+   Derive kind; plan. With `--dedupe` (or `queue.dedupe`): look for an identical queued or
+   running job first (see "Dedupe"); a duplicate waits for it and exits with its code.
 2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
@@ -574,7 +618,7 @@ almost zero. The rest of this section talks about the remaining runs.
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
-   --allow-breakaway || cfg.windows.allow_breakaway, .. }`.
+   --allow-breakaway || cfg.windows.allow_breakaway, env: [RIGSEM_JOB], .. }` (see "Nested runs").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
@@ -599,6 +643,55 @@ almost zero. The rest of this section talks about the remaining runs.
 
 The ledger is opened per operation or kept open; either is fine, but never hold a write
 transaction while sleeping.
+
+## Nested runs
+
+A `rigsem run` started by a program that already runs inside a job (a test script that calls
+`rigsem run`, a build script, a hook-wrapped `pytest` that wraps its own heavy steps) must not
+ask for a second reservation. On a full machine the inner job would queue behind capacity held by
+its own parent, which waits for it: a deadlock; on a free machine it would at least be charged
+twice.
+
+- The outer run gives its job `RIGSEM_JOB=<pid>:<start time>:<ticket id>:<kind>` (its own
+  process, its running ticket and kind) through `LaunchOptions::env`; rigsem's own environment
+  is not changed. Nothing is set when the run has no ticket (fail open).
+- The ledger decides, `RIGSEM_JOB` is only a hint. Before planning, an inner `rigsem run` reads
+  the tickets; when none is running it is not nested. Otherwise:
+  1. **Ancestry.** It walks its own parent chain, nearest first (`platform::ancestors`: `/proc`
+     on Linux, libproc on macOS, one Toolhelp snapshot on Windows). The first ancestor that owns
+     a running ticket, with the same PID and start time, is the parent job, whatever
+     `RIGSEM_JOB` says or whether it is set at all. A child of job A that carries the variable
+     of an unrelated job B therefore runs under A, never under B. The walk ends at a parent that
+     is unknown or has exited, whose start time no longer matches (PID reuse), on Windows at a
+     parent created after its child (Windows keeps a dead parent's PID, which may be reused), and
+     after `MAX_ANCESTORS` (64) steps.
+  2. **Reparented runs.** When no ancestor owns a running ticket, the inner run may have been
+     reparented away from its job: a double fork (`( rigsem run … & )`), `setsid -f rigsem run
+     …`, an intermediate process that exited (Windows), or a chain deeper than 64 steps. Then
+     `RIGSEM_JOB` is trusted when it parses, its owner's start time is known (not 0), the owner
+     is alive with that start time, and the ledger has that ticket running with that owner.
+  3. Anything else is not a parent job and the run reserves like any other: no variable,
+     garbage, an owner that is dead or whose PID now belongs to another process, a ticket that
+     is waiting or gone, no ledger, or an unsupported system (no ancestry; `is_alive` cannot
+     confirm another process).
+- Rule 2 trusts any process that carries a live job's variable, including one that copied it
+  on purpose. That is accepted: rigsem coordinates cooperating programs of one user and cannot
+  stop a program that bypasses it anyway; the variable is only honoured while that job runs, and
+  the work is then charged to it. Rule 1 makes sure inheritance never moves a run from its real
+  job to another one.
+- A trusted inner run prints `rigsem: inside job <kind>, running inline under its reservation`
+  (the kind from the ledger), starts the program as a plain child (`platform::plain_command`)
+  with inherited stdio and environment plus `RIGSEM_JOB` of the parent job, and exits with its
+  exit code (128 + signal on Unix). Ctrl+C behaves as in a normal run: rigsem calls
+  `ignore_ctrl_c`, and the child gets the default SIGINT action back on macOS and Linux (an
+  ignored signal survives `exec`) and receives the console event on Windows (the handler routine
+  is not inherited). It takes no ticket, takes no lock, changes no priorities (the job's are
+  inherited) and records no history row: the outer run's measurement already includes this
+  work, and a second row would count it twice and teach the inner kind a plan that is not its
+  own. `--kind`, `--ram`, `--dedupe` and the other flags are ignored (`queue.dedupe` too). Program not found is still exit 127.
+- The hook (`rigsem hook pretooluse`) stays silent when the tool call itself runs inside a job
+  (same rules), so it does not wrap a command that the parent job already covers. It checks only
+  when `RIGSEM_JOB` is set, so a tool call outside any job does not open the ledger.
 
 ## Commands
 
@@ -640,6 +733,7 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
 - Ignore anything but `tool_name` `Bash` (if `hook.wrap_bash`) and `PowerShell` (if
   `hook.wrap_powershell`).
 - Do nothing on systems other than Windows, macOS and Linux (no working `rigsem run` there).
+- Do nothing when the hook itself runs inside a rigsem job (see "Nested runs").
 - Do nothing if a simple command of the line runs `rigsem` itself (program file stem `rigsem`,
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not

@@ -711,3 +711,16 @@ fn concurrent_callers_with_one_key_enqueue_once() {
     assert_eq!(enqueued, 1, "{outcomes:?}");
     assert_eq!(Ledger::open(&path).unwrap().tickets().unwrap().len(), 1);
 }
+
+#[test]
+fn lock_errors_are_told_apart_from_other_errors() {
+    use anyhow::Context as _;
+    let busy = |code| {
+        let e = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        Err::<(), _>(e).context("cannot lock the ledger for writing").unwrap_err()
+    };
+    assert!(Ledger::is_busy(&busy(rusqlite::ffi::SQLITE_BUSY)));
+    assert!(Ledger::is_busy(&busy(rusqlite::ffi::SQLITE_LOCKED)));
+    assert!(!Ledger::is_busy(&busy(rusqlite::ffi::SQLITE_CORRUPT)));
+    assert!(!Ledger::is_busy(&anyhow::anyhow!("database is locked")), "only the SQLite code counts");
+}

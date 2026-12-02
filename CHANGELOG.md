@@ -9,14 +9,33 @@ may change between minor versions; every such change is listed here.
 
 ### Added
 
-- `rigsem run --dedupe` (and `[queue] dedupe = true` for every run), off by default: when an
-  identical job is already queued or running, rigsem does not start it again. It prints
-  `rigsem: same job already running (pid N, started 2m10s ago), waiting for its result`, waits
-  without a ticket or a reservation, and exits with the original's exit code. "Identical" means
-  the same kind, program, arguments and directory, in a git repository with a clean working tree
-  on the same commit; with uncommitted changes, untracked files or no git the job runs normally.
-  rigsem does not capture output, so the duplicate prints none: it goes to the first caller.
-  The ledger schema moves to version 2 (a `dedupe_key` column and a `dedupe_results` table).
+- Nested `rigsem run` by @Bilaxten in #11: a run inside a running job (a test script or build
+  script that calls `rigsem run`, or a hook-wrapped command that wraps its own heavy steps) now
+  runs inline under the parent's reservation instead of asking for a second one. On a full machine
+  the inner job used to queue behind capacity held by its own parent, which waits for it: a
+  deadlock. The parent job is found in the ledger: the nearest ancestor process that owns a
+  running ticket. A run reparented away from its job (double fork, `setsid -f`) is recognised by
+  `RIGSEM_JOB` (owner process, ticket, kind), which the job's processes inherit; it is trusted
+  only while its owner is alive with the same start time and still holds that running ticket, so
+  a forged or stale variable is ignored. The inner run prints `rigsem: inside job <kind>, running
+  inline under its reservation`, passes the exit code through, lets Ctrl+C reach the program as a
+  normal run does, and records no history row. The PreToolUse hook no longer wraps a command when
+  it already runs inside a rigsem job.
+- Opt-in dedupe of identical concurrent runs, by @Bilaxten in #13: `rigsem run --dedupe` (and
+  `[queue] dedupe = true` for every run), off by default. When an identical job is already queued
+  or running, rigsem does not start it again: it prints `rigsem: same job already running (pid N,
+  started 2m10s ago), waiting for its result`, waits without a ticket or a reservation, and exits
+  with the original's exit code. "Identical" means the same kind, program, arguments and
+  directory, in a git repository with a clean working tree on the same commit; environment
+  variables, `--ram`, `--cpu` and `--session` are not compared. With uncommitted changes,
+  untracked files (a job's own outputs outside `.gitignore` count) or no git the job runs
+  normally, and with the flag rigsem names the actual cause and the first path. Only the exit
+  code is shared, never the output: a duplicate that needs it reruns without `--dedupe` or reads
+  the first caller's log. A ledger locked past the busy timeout is retried for up to 60 s
+  instead of making the duplicates run the job in parallel. A nested run stays inline and never
+  dedupes. The ledger schema moves to version 2 (a `dedupe_key` column and a `dedupe_results`
+  table); an older rigsem refuses it and runs its jobs without a reservation. Linux testing and
+  review notes by @KkelebekK (lock retry, the reason text, untracked outputs) are addressed.
 
 ## [0.3.1] - 2026-11-30
 

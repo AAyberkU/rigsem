@@ -85,7 +85,7 @@ impl Job {
         });
         let gate_fds = gate.as_ref().map(|g| g.child);
         let mut cmd = Command::new(program);
-        cmd.args(args);
+        cmd.args(args).envs(opts.env.iter().map(|(k, v)| (k, v)));
         // SAFETY: the closure runs between fork and exec and only makes plain syscalls (signal,
         // setpriority, ioprio_set, sched_setaffinity, and the gate's write, read and close) on
         // data prepared before the fork; it allocates nothing. Failures are ignored on purpose: a
@@ -278,6 +278,26 @@ impl Job {
             ..JobSample::default()
         })
     }
+}
+
+/// A plain child for a nested run (see `platform::plain_command`). rigsem ignores SIGINT while it
+/// waits (`ignore_ctrl_c`) and an ignored signal survives `exec`, so the child gets the default
+/// back, as in `Job::spawn`; the exit status is read by `Command::status`, which needs SIGCHLD.
+pub fn plain_command(program: &Path, args: &[OsString]) -> Command {
+    reset_ignored_sigchld();
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    // SAFETY: the closure runs between fork and exec; it reads an atomic and calls signal, both
+    // async-signal-safe, and allocates nothing.
+    unsafe {
+        cmd.pre_exec(|| {
+            if child_should_reset_sigint() {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// With `SIGCHLD` ignored (inherited from whoever started rigsem) the kernel reaps exited
