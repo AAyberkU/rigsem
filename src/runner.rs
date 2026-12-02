@@ -3,10 +3,10 @@
 
 use crate::config::{Config, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
-use crate::ledger::{AdmitOutcome, Event, Ledger, NewTicket, TicketId, TicketState};
+use crate::ledger::{AdmitOutcome, DedupeEnqueue, Event, Ledger, NewTicket, Original, OriginalState, TicketId, TicketState};
 use crate::platform::{self, Job, LIMIT_EXIT_CODE, LaunchOptions, Probe};
 use crate::types::{Declared, GpuClass, JobSample, LimitKind, LiveUsage, Plan, ProcId, Resources, RunRecord};
-use crate::{format, nested, planner, shell};
+use crate::{dedupe, format, nested, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
@@ -23,6 +23,10 @@ const MAX_COMMAND_CHARS: usize = 200;
 const REAP_WAIT: Duration = Duration::from_secs(5);
 /// Lower bound for configured intervals, so a zero in the config cannot spin a core.
 const MIN_INTERVAL_MS: u64 = 50;
+/// `--dedupe`: how long ledger calls may keep failing with a lock error (another process held
+/// the write lock past the busy timeout) before a duplicate gives up and runs the job itself.
+/// Without it a long lock would make every duplicate run the expensive job in parallel.
+const DEDUPE_BUSY_CAP: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default)]
 pub struct RunArgs {
@@ -35,6 +39,9 @@ pub struct RunArgs {
     /// Windows: let the job's programs start children outside its job object (also on with
     /// `windows.allow_breakaway`).
     pub allow_breakaway: bool,
+    /// Share a run with an identical job that is queued or running (also on with
+    /// `queue.dedupe`). See `follow_duplicate`.
+    pub dedupe: bool,
     /// Stop the job after this many seconds of running (not of queueing); `None` = use
     /// `defaults.max_run_s`, `Some(0)` = no limit even when the config sets one.
     pub max_time_s: Option<u64>,
@@ -81,6 +88,16 @@ pub fn run(a: RunArgs) -> Result<i32> {
         request: plan.resources,
         session: a.session.clone(),
     };
+
+    if cfg.queue.dedupe || a.dedupe {
+        // With the flag the user asked for it, so say why a job cannot be shared; with the
+        // config key alone, run normally and quietly.
+        if let Some(key) = dedupe_key(&kind, &a, a.dedupe)
+            && let Some(code) = follow_duplicate(&mut lease, &ticket, &key, &cfg)
+        {
+            return Ok(code);
+        }
+    }
 
     let enqueued = Instant::now();
     let gpu_present = match acquire(&mut lease, &ticket, &cfg) {
@@ -145,13 +162,23 @@ pub fn run(a: RunArgs) -> Result<i32> {
     };
     let wall_ms = millis(started.elapsed()).max(1);
     let managed = lease.ticket.is_some();
-    lease.release();
 
     // At most one stop reason: the one that fired first. A runaway limit that fired before the
     // deadline is still read by `kill_tree`, which stops watching for limits once it ends the job,
     // so a limit hit reported here always came first (see platform/windows/job.rs).
     let limit_hit = job.limit_hit();
     let timed_out = timed_out && limit_hit.is_none();
+    let code = if limit_hit.is_some() {
+        LIMIT_EXIT_CODE
+    } else if timed_out {
+        EXIT_TIMED_OUT
+    } else {
+        code
+    };
+    // Duplicates get the code this run exits with (124 or 125 for a stopped job), before the
+    // ticket goes.
+    lease.publish_result(code);
+    lease.release();
     // The messages are facts the caller needs, so `--quiet` does not hide them.
     let stop_message = match limit_hit {
         Some(hit) => Some(limit_message(hit, &kind, &cfg, plan.resources.ram_mb)),
@@ -164,13 +191,6 @@ pub fn run(a: RunArgs) -> Result<i32> {
         eprintln!("rigsem: {message}");
         lease.event(&kind, message);
     }
-    let code = if limit_hit.is_some() {
-        LIMIT_EXIT_CODE
-    } else if timed_out {
-        EXIT_TIMED_OUT
-    } else {
-        code
-    };
     let record = RunRecord { limit_hit, timed_out, ..run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code) };
     lease.record(&record);
     if !a.quiet && cfg.output.summary {
@@ -270,6 +290,8 @@ fn display_command(program: &str, args: &[String]) -> String {
 struct Lease {
     ledger: Option<Ledger>,
     ticket: Option<TicketId>,
+    /// The ticket carries a dedupe key, so duplicates wait for this job's exit code.
+    shared: bool,
 }
 
 impl Lease {
@@ -278,7 +300,7 @@ impl Lease {
         let ledger = Ledger::open(&paths.db_file)
             .map_err(|e| eprintln!("rigsem: warning: ledger unavailable ({e:#}); running without a reservation"))
             .ok();
-        Lease { ledger, ticket: None }
+        Lease { ledger, ticket: None, shared: false }
     }
 
     fn history(&self, kind: &str, window: u32) -> Vec<RunRecord> {
@@ -311,6 +333,24 @@ impl Lease {
         }
     }
 
+    /// Leave the exit code for the duplicates of a `--dedupe` job, before the ticket goes. A
+    /// locked ledger is retried (`DEDUPE_BUSY_CAP`): the duplicates would otherwise run again.
+    fn publish_result(&mut self, code: i32) {
+        let (true, Some(ledger), Some(id)) = (self.shared, self.ledger.as_mut(), self.ticket) else { return };
+        let mut busy = BusyRetry::new(DEDUPE_BUSY_CAP);
+        loop {
+            match ledger.record_dedupe_result(id, code, now_ms()) {
+                Ok(()) => return,
+                Err(e) if busy.retry(&e) => std::thread::sleep(Duration::from_millis(250)),
+                Err(e) => {
+                    // The duplicates then run the job themselves.
+                    eprintln!("rigsem: warning: cannot share the result of ticket #{id}: {e:#}");
+                    return;
+                }
+            }
+        }
+    }
+
     fn release(&mut self) {
         if let (Some(ledger), Some(id)) = (self.ledger.as_mut(), self.ticket.take())
             && let Err(e) = ledger.release(id)
@@ -339,11 +379,15 @@ struct Admission {
 /// Enqueue the ticket and poll until the ledger admits it. Any error is returned so the
 /// caller can fail open. No transaction is held while sleeping: each call is its own.
 fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> {
-    let Lease { ledger, ticket } = lease;
+    let Lease { ledger, ticket, .. } = lease;
     let Some(ledger) = ledger.as_mut() else {
         return Ok(Admission { waited: false, gpu_present: None, idle_short: None });
     };
-    let id = ledger.enqueue(t)?;
+    // A `--dedupe` job was enqueued by `follow_duplicate` already.
+    let id = match *ticket {
+        Some(id) => id,
+        None => ledger.enqueue(t)?,
+    };
     *ticket = Some(id);
     let mut probe = Probe::new(cfg)?;
     let defer_for_games = cfg.gpu.defer_for_games && t.request.gpu == GpuClass::Heavy;
@@ -384,6 +428,126 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         }
         std::thread::sleep(poll);
     }
+}
+
+/// The dedupe key of this job, or None when it cannot be shared. `say` prints why (one line).
+fn dedupe_key(kind: &str, a: &RunArgs, say: bool) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let key: Result<String, dedupe::NoShare> = (|| {
+        // Lossy text could make two different jobs look alike, so non-Unicode jobs never share.
+        let words: Option<Vec<String>> =
+            std::iter::once(&a.program).chain(&a.args).map(|w| w.to_str().map(str::to_string)).collect();
+        let words = words.ok_or(dedupe::NoShare::NotUnicode)?;
+        let tree = dedupe::tree_identity(&cwd)?;
+        // One directory reached through another spelling (letter case, an 8.3 short name, a
+        // junction or symlink) gives one key. Without it the key is only more conservative.
+        let dir = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        let dir = dir.to_str().ok_or(dedupe::NoShare::NotUnicode)?;
+        Ok(dedupe::job_key(kind, &words[0], &words[1..], dir, &tree))
+    })();
+    match key {
+        Ok(key) => Some(key),
+        Err(why) => {
+            if say {
+                eprintln!("rigsem: dedupe off, running normally: {}", why.reason());
+            }
+            None
+        }
+    }
+}
+
+/// Counts how long ledger calls have failed in a row with a lock error (`Ledger::is_busy`).
+struct BusyRetry {
+    since: Option<Instant>,
+    cap: Duration,
+}
+
+impl BusyRetry {
+    fn new(cap: Duration) -> BusyRetry {
+        BusyRetry { since: None, cap }
+    }
+
+    /// Retry after this error? Only a lock error, and only until such errors have lasted `cap`.
+    fn retry(&mut self, e: &anyhow::Error) -> bool {
+        if !Ledger::is_busy(e) {
+            return false;
+        }
+        self.since.get_or_insert_with(Instant::now).elapsed() < self.cap
+    }
+
+    /// A call succeeded: the next lock error starts a new count.
+    fn ok(&mut self) {
+        self.since = None;
+    }
+}
+
+/// `--dedupe`: enqueue this job under its key, or, when an identical job is already queued or
+/// running, wait for it and return its exit code (the caller then exits with it). None means
+/// run the job here: the ticket is enqueued, or the ledger failed and the normal path decides.
+/// A locked ledger is retried for up to `DEDUPE_BUSY_CAP` before that.
+fn follow_duplicate(lease: &mut Lease, t: &NewTicket, key: &str, cfg: &Config) -> Option<i32> {
+    let poll = Duration::from_millis(cfg.queue.poll_ms.max(MIN_INTERVAL_MS));
+    let notify_every = Duration::from_secs(cfg.queue.notify_every_s);
+    let mut busy = BusyRetry::new(DEDUPE_BUSY_CAP);
+    loop {
+        let ledger = lease.ledger.as_mut()?;
+        let original = match ledger.enqueue_or_find(t, key, now_ms(), &platform::is_alive) {
+            Err(e) if busy.retry(&e) => {
+                std::thread::sleep(poll);
+                continue;
+            }
+            Err(e) => {
+                eprintln!("rigsem: warning: dedupe unavailable ({e:#}); running {} normally", t.kind);
+                return None;
+            }
+            Ok(DedupeEnqueue::Enqueued(id)) => {
+                lease.ticket = Some(id);
+                lease.shared = true;
+                return None;
+            }
+            Ok(DedupeEnqueue::Duplicate(original)) => original,
+        };
+        busy.ok();
+        eprintln!("{}", duplicate_notice(&original, now_ms()));
+        let start = Instant::now();
+        let mut last_note = start;
+        loop {
+            match ledger.original_state(original.ticket, &platform::is_alive) {
+                Ok(OriginalState::Pending) => busy.ok(),
+                Ok(OriginalState::Finished(code)) => {
+                    eprintln!(
+                        "rigsem: same job finished (exit {code}) after {}; its output went to the first caller",
+                        dur(millis(start.elapsed()))
+                    );
+                    return Some(code);
+                }
+                Ok(OriginalState::Lost) => {
+                    eprintln!("rigsem: same job ended without a result; running {} here", t.kind);
+                    break;
+                }
+                Err(e) if busy.retry(&e) => {}
+                Err(e) => {
+                    eprintln!("rigsem: warning: cannot follow the same job ({e:#}); running {} here", t.kind);
+                    return None;
+                }
+            }
+            if !notify_every.is_zero() && last_note.elapsed() >= notify_every {
+                eprintln!("rigsem: still waiting ({}) for the same job", dur(millis(start.elapsed())));
+                last_note = Instant::now();
+            }
+            std::thread::sleep(poll);
+        }
+    }
+}
+
+/// `rigsem: same job already running (pid 1234, started 2m10s ago), waiting for its result`.
+fn duplicate_notice(o: &Original, now_ms: i64) -> String {
+    let (state, verb) = match o.state {
+        TicketState::Running => ("running", "started"),
+        TicketState::Waiting => ("queued", "queued"),
+    };
+    let ago = dur(u64::try_from(now_ms.saturating_sub(o.since_ms)).unwrap_or(0));
+    format!("rigsem: same job already {state} (pid {}, {verb} {ago} ago), waiting for its result", o.owner.pid)
 }
 
 /// PIDs of running rigsem jobs and their wrappers (never counted as games).
@@ -657,6 +821,86 @@ mod tests {
             vram_shared_mb: shared,
             gpu_util_percent: util,
         }
+    }
+
+    /// Tester note on #13: a ledger locked longer than the busy timeout made a duplicate give up
+    /// and run the expensive job in parallel. It must wait the lock out and share the result.
+    #[test]
+    fn a_duplicate_waits_out_a_locked_ledger() {
+        let dir = std::env::temp_dir().join(format!("rigsem-runner-busy-{}-{}", std::process::id(), now_ms()));
+        let db = dir.join("rigsem.db");
+        let ticket = NewTicket {
+            owner: platform::current_process(),
+            kind: "k".into(),
+            command: "c".into(),
+            request: Resources::default(),
+            session: None,
+        };
+        let mut original = Ledger::open(&db).unwrap();
+        let DedupeEnqueue::Enqueued(id) = original.enqueue_or_find(&ticket, "key", now_ms(), &platform::is_alive).unwrap()
+        else {
+            panic!("the first caller must enqueue");
+        };
+        let mut lease = Lease { ledger: Some(Ledger::open(&db).unwrap()), ticket: None, shared: false };
+
+        // Another process holds the write lock past the busy timeout (5 s); later the original ends.
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let path = db.clone();
+        let holder = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(7));
+            conn.execute_batch("COMMIT").unwrap();
+            // Let the duplicate find the original before it ends.
+            std::thread::sleep(Duration::from_secs(1));
+            original.record_dedupe_result(id, 7, now_ms()).unwrap();
+            original.release(id).unwrap();
+        });
+        is_locked.recv().unwrap();
+        let mut cfg = Config::default();
+        cfg.queue.poll_ms = 50;
+        let got = follow_duplicate(&mut lease, &ticket, "key", &cfg);
+        holder.join().unwrap();
+        assert_eq!(got, Some(7), "the duplicate shares the original's exit code");
+        assert_eq!(lease.ticket, None, "the duplicate enqueued nothing");
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_retry_is_bounded_and_only_for_lock_errors() {
+        let busy = || {
+            let e = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None);
+            anyhow::Error::new(e).context("cannot lock the ledger for writing")
+        };
+        let mut retry = BusyRetry::new(Duration::from_secs(60));
+        assert!(retry.retry(&busy()));
+        assert!(!retry.retry(&anyhow::anyhow!("no such table: tickets")), "other errors fail open at once");
+        let mut expired = BusyRetry::new(Duration::ZERO);
+        assert!(!expired.retry(&busy()), "past the cap the duplicate runs the job itself");
+        expired.ok();
+        assert!(expired.since.is_none());
+    }
+
+    #[test]
+    fn duplicate_notice_names_the_original() {
+        let owner = ProcId { pid: 1234, start_time: 1 };
+        let running = Original { ticket: 5, owner, state: TicketState::Running, since_ms: 1_000_000 };
+        assert_eq!(
+            duplicate_notice(&running, 1_130_000),
+            "rigsem: same job already running (pid 1234, started 2m10s ago), waiting for its result"
+        );
+        let waiting = Original { state: TicketState::Waiting, ..running };
+        assert_eq!(
+            duplicate_notice(&waiting, 1_042_000),
+            "rigsem: same job already queued (pid 1234, queued 42s ago), waiting for its result"
+        );
+        // A clock that went backwards never prints a huge number.
+        assert_eq!(
+            duplicate_notice(&running, 0),
+            "rigsem: same job already running (pid 1234, started 0.0s ago), waiting for its result"
+        );
     }
 
     fn plan(r: Resources) -> Plan {

@@ -33,7 +33,8 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-           [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION] -- <program> [args...]
+           [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION]
+           [--dedupe] -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -58,6 +59,17 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- `--dedupe`: when several agents start the same long job (same command, same directory, same
+  clean git commit), only the first runs. The others print `rigsem: same job already running
+  (pid N, started X ago), waiting for its result` and exit with its exit code.
+  - A duplicate gets only the exit code, never the output: no test names, no failure details.
+    If you need them (for example a test failed), rerun without `--dedupe` or read the first
+    caller's log. Use it when the exit code is enough.
+  - Uncommitted changes, untracked files or no git: the job runs normally and rigsem prints
+    why. A job's own untracked outputs count, so gitignore build and test artifacts.
+  - Environment variables, `--ram`, `--cpu` and `--session` are not compared: two runs that
+    differ only there share one run. Give them different `--kind` values to keep them apart.
+  - Without the flag every run starts.
 
 Examples:
 

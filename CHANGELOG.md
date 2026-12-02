@@ -52,6 +52,21 @@ may change between minor versions; every such change is listed here.
   limited. Linux and macOS have no such limits yet. With both a maximum run time and a runaway
   limit set, the one that fires first is reported: exit 124 and `timed_out`, or exit 125 and
   `limit_hit`, never both.
+- Opt-in dedupe of identical concurrent runs, by @Bilaxten in #13: `rigsem run --dedupe` (and
+  `[queue] dedupe = true` for every run), off by default. When an identical job is already queued
+  or running, rigsem does not start it again: it prints `rigsem: same job already running (pid N,
+  started 2m10s ago), waiting for its result`, waits without a ticket or a reservation, and exits
+  with the original's exit code. "Identical" means the same kind, program, arguments and
+  directory, in a git repository with a clean working tree on the same commit; environment
+  variables, `--ram`, `--cpu` and `--session` are not compared. With uncommitted changes,
+  untracked files (a job's own outputs outside `.gitignore` count) or no git the job runs
+  normally, and with the flag rigsem names the actual cause and the first path. Only the exit
+  code is shared, never the output: a duplicate that needs it reruns without `--dedupe` or reads
+  the first caller's log. A ledger locked past the busy timeout is retried for up to 60 s
+  instead of making the duplicates run the job in parallel. A nested run stays inline and never
+  dedupes. The ledger schema moves to version 2 (a `dedupe_key` column and a `dedupe_results`
+  table); an older rigsem refuses it and runs its jobs without a reservation. Linux testing and
+  review notes by @KkelebekK (lock retry, the reason text, untracked outputs) are addressed.
 
 ## [0.3.1] - 2026-11-30
 

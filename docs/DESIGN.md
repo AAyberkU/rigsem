@@ -430,6 +430,11 @@ Schema version in `PRAGMA user_version`; migrations are forward-only. Tables (su
 - `runs(id, kind, finished_at, record_json)` with an index on `(kind, finished_at DESC)`; keep the
   newest 50 runs per kind.
 - `events(id, at, kind, ticket, message)`; keep the newest 200.
+- Schema 2 (dedupe): `tickets.dedupe_key TEXT` (indexed, NULL for ordinary jobs) and
+  `dedupe_results(ticket_id PRIMARY KEY, exit_code, finished_at)`; results older than one hour
+  are dropped whenever a new one is written. The migration runs in place on the first open by
+  a build that knows it. An older rigsem refuses a version 2 file ("upgrade rigsem") and runs
+  its jobs without a reservation, as for any unknown schema.
 
 Liveness: a Waiting ticket is stale when its owner is dead. A Running ticket is stale when its
 owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lease while it runs).
@@ -495,6 +500,94 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
    `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`,
    `queue: 2 older jobs fit first`.
 
+## Dedupe
+
+Opt-in sharing of one run between identical concurrent jobs, for the case where several agents
+start the same long job (a full test suite on one commit) and the machine would run it N times.
+Off by default; `rigsem run --dedupe` or `queue.dedupe = true` turns it on. Nothing changes for a
+run without it.
+
+**Key** (`dedupe::job_key`): kind, current directory, git repository root, full HEAD hash,
+program as typed and every argument, each prefixed with its length so two different jobs can
+never produce one text. The directory is canonicalised (`std::fs::canonicalize`), so one
+directory reached through another letter case, an 8.3 short name, a junction or a symlink gives
+one key; when that fails the path is used as it is, which can only miss a share. Only the
+command line and the tree count: environment variables, stdin and the declared resources
+(`--ram`, `--vram`, `--cpu`, `--gpu`, `--override`) and `--session` are not part of the key, so
+`FOO=a` and `FOO=b` with the same command share one run. Use `--kind` (part of the key) to keep
+two such jobs apart.
+
+**Tree identity** (`dedupe::tree_identity`): `git rev-parse --show-toplevel HEAD`, then
+`git status --porcelain --untracked-files=normal --no-renames`, both with `GIT_OPTIONAL_LOCKS=0`
+(no index lock, so the agents working in the repository are not disturbed) and
+`GIT_TERMINAL_PROMPT=0`. `normal` lists an untracked directory once, whatever
+`status.showUntrackedFiles` says. Each git call is killed after `dedupe::GIT_TIMEOUT` (10 s);
+`git status` in a very large working tree with many untracked files can be slow, and dedupe
+must not hold a job up for long. There is no key, and the job runs normally, when:
+
+- the program or an argument or the directory is not valid Unicode (a lossy key could join two
+  different jobs);
+- the directory is not in a git repository with a commit;
+- git cannot be started, fails, or takes longer than the timeout;
+- the status is not empty: uncommitted changes (staged or not) or untracked files. Ignored
+  files do not count.
+
+A job without a key is never shared, because rigsem cannot tell whether two runs see the same
+files. With the flag rigsem prints one line with the actual cause and the first path git listed:
+`rigsem: dedupe off, running normally: the working tree has untracked files (first: out.txt)`
+(or `uncommitted changes`, or both); with the config key alone it stays quiet.
+
+A job's own untracked outputs count too: a test suite that writes `report.xml` or a build that
+writes `dist/` outside `.gitignore` makes the tree dirty, and every later `--dedupe` caller on
+that tree runs normally. Projects that want dedupe should gitignore their build and test
+artifacts.
+
+**Flow** (`runner::follow_duplicate`), before the normal enqueue. A nested run (see "Nested
+runs") is decided first and runs inline: it never enqueues, so it never becomes an original
+or a duplicate. This matters when a job calls the same command again (a script that runs
+`rigsem run --dedupe` on the command that started it): following its own parent would wait
+forever.
+
+1. `Ledger::enqueue_or_find(ticket, key)`: in one `BEGIN IMMEDIATE` transaction drop stale
+   tickets, then return the oldest live ticket with this key, waiting or running, or enqueue
+   this job's ticket with the key. Two callers can never both enqueue.
+2. Found: print `rigsem: same job already running (pid 1234, started 2m10s ago), waiting for its
+   result` (`already queued (pid N, queued X ago)` while the original still waits). The
+   duplicate has no ticket and reserves nothing. Every `queue.poll_ms` it asks
+   `Ledger::original_state(ticket)`: `Pending` while the ticket exists (after dropping stale
+   tickets), `Finished(code)` when the ticket is gone and a `dedupe_results` row exists,
+   `Lost` otherwise. It prints `still waiting` lines like a queued job.
+3. `Finished(code)`: print `rigsem: same job finished (exit 3) after 2m10s; its output went to
+   the first caller` and exit with `code`, whatever it is (124, 125, 130, a Windows NTSTATUS,
+   ...). No run is recorded.
+4. `Lost` (the original's wrapper and job died, it failed to start, or the ledger failed it):
+   print `rigsem: same job ended without a result; running <kind> here` and start again at
+   step 1, which usually makes this job the new original.
+5. The original, when its job ends, calls `Ledger::record_dedupe_result` before `release`, so
+   a duplicate never sees a missing ticket without a result. It records the code rigsem itself
+   exits with: 124 when `--max-time` stopped the job, 125 when a runaway limit did. A lock error there is retried
+   like below.
+
+**Ledger errors.** A lock error (SQLITE_BUSY or SQLITE_LOCKED: another process held the write
+lock past the 5 s busy timeout, `Ledger::is_busy`) is usually transient. Failing open at once
+would make every duplicate start the expensive job in parallel, so the duplicate (in steps 1
+and 2) and the original (in step 5) retry it every `queue.poll_ms` (250 ms for the original)
+until lock errors have lasted `DEDUPE_BUSY_CAP` (60 s) in a row. Any other ledger error, or a
+lock that outlasts the cap, fails open as everywhere else: the duplicate prints a warning and
+runs the job itself.
+
+**Output is not shared.** rigsem does not capture the job's stdout and stderr; they belong to
+whoever started it. A duplicate gets only the exit code, never the job's output: no test names,
+no failure details, no build log. A caller that needs the output (for example the details of a
+failing test) must rerun without `--dedupe` or read it where the first caller wrote it (a log
+file, its terminal). Teeing the output into a log under `RIGSEM_HOME` for duplicates to read
+would change how every platform starts a job; it is a possible follow-up, not part of this
+feature.
+
+**Out of scope.** Caching a finished result across time (a repeat on the same commit after the
+first run ended starts again), sharing between different commits, and comparing environment
+variables.
+
 ## Kinds
 
 A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
@@ -547,9 +640,10 @@ section talks about the remaining runs.
 ## Run lifecycle (`rigsem run`)
 
 1. Load config and paths; open the ledger; resolve the program (exit 127 with a clear message if
-   not found); derive kind; plan.
-   Before planning, check for a parent job (see "Nested runs"); inside one, run the program
-   inline and skip steps 2 to 8.
+   not found). Check for a parent job (see "Nested runs"); inside one, run the program inline
+   and skip steps 2 to 8 (and dedupe: an inline run never enqueues or waits for a duplicate).
+   Derive kind; plan. With `--dedupe` (or `queue.dedupe`): look for an identical queued or
+   running job first (see "Dedupe"); a duplicate waits for it and exits with its code.
 2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
@@ -690,7 +784,7 @@ twice.
   is not inherited). It takes no ticket, takes no lock, changes no priorities (the job's are
   inherited) and records no history row: the outer run's measurement already includes this
   work, and a second row would count it twice and teach the inner kind a plan that is not its
-  own. `--kind`, `--ram` and the other flags are ignored. Program not found is still exit 127.
+  own. `--kind`, `--ram`, `--dedupe` and the other flags are ignored (`queue.dedupe` too). Program not found is still exit 127.
 - The hook (`rigsem hook pretooluse`) stays silent when the tool call itself runs inside a job
   (same rules), so it does not wrap a command that the parent job already covers. It checks only
   when `RIGSEM_JOB` is set, so a tool call outside any job does not open the ledger.
@@ -700,10 +794,11 @@ twice.
 All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
-  [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION]
+  [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION] [--dedupe]
   -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
-  Job::spawn). `--max-time` bounds the run time (see "Maximum run time").
+  Job::spawn). `--max-time` bounds the run time (see "Maximum run time"). `--dedupe` shares
+  one run between identical concurrent jobs (see Dedupe).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```

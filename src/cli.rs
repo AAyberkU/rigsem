@@ -115,6 +115,10 @@ struct RunCmd {
     /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
     #[arg(long)]
     allow_breakaway: bool,
+    /// If an identical job (same command, directory and clean git commit) is already queued or
+    /// running, wait for it and exit with its exit code instead of running again.
+    #[arg(long)]
+    dedupe: bool,
     /// Stop the job after this long, counted from when it starts (not from the queue), e.g.
     /// 30m, 2h or 1h30m (a bare number means seconds). Kills the whole process tree and exits
     /// 124. 0 = no limit. Default: `defaults.max_run_s`.
@@ -129,6 +133,7 @@ impl RunCmd {
     fn into_run_args(self) -> RunArgs {
         RunArgs {
             allow_breakaway: self.allow_breakaway,
+            dedupe: self.dedupe,
             max_time_s: self.max_time,
             ..self.job.into_run_args(self.command, self.quiet)
         }
@@ -160,6 +165,7 @@ impl JobFlags {
             session: self.session,
             quiet,
             allow_breakaway: false,
+            dedupe: false,
             max_time_s: None,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
@@ -246,6 +252,15 @@ mod tests {
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
         assert!(!a.allow_breakaway);
+        assert!(!a.dedupe);
+    }
+
+    #[test]
+    fn run_dedupe() {
+        let a = run_args(&["run", "--dedupe", "--", "cargo", "test", "--dedupe"]);
+        assert!(a.dedupe);
+        assert_eq!(a.program, "cargo");
+        assert_eq!(strs(&a.args), ["test", "--dedupe"]);
     }
 
     #[test]
