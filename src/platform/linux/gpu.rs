@@ -480,12 +480,21 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
+    /// A tracker without a start timestamp (game detection: its first DRM call only takes the
+    /// baseline). Cheap: `Probe::new` makes one on every `status`, `plan` and hook call.
     pub fn new(adapter: Adapter) -> Tracker {
-        // On xe, a job's first client needs the device's GPU timestamp at the job's start to be
-        // measured in the first window; another client of the device gives it.
-        let stamps =
-            if driver_of(&adapter.slot).as_deref() == Some("xe") { device_stamps(&adapter.slot) } else { Stamps::new() };
-        Tracker { adapter, last: Instant::now(), nvml_since_us: now_us(), prev: None, stamps }
+        Tracker { adapter, last: Instant::now(), nvml_since_us: now_us(), prev: None, stamps: Stamps::new() }
+    }
+
+    /// A tracker for a job that starts now. On xe, a job's first client needs the device's GPU
+    /// timestamp at the job's start to be measured in the first window; another client of the
+    /// device gives it (a scan of the processes' open files, so only done here).
+    pub fn for_job(adapter: Adapter) -> Tracker {
+        let mut t = Tracker::new(adapter);
+        if driver_of(&t.adapter.slot).as_deref() == Some("xe") {
+            t.stamps = device_stamps(&t.adapter.slot);
+        }
+        t
     }
 
     /// Wall time since the previous call, ns.

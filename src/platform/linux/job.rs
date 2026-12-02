@@ -136,7 +136,7 @@ impl Job {
             root_cpu_ns: 0,
             tracked: HashMap::new(),
             peak_memory: 0,
-            gpu: gpu::selected().map(Tracker::new),
+            gpu: gpu::selected().map(Tracker::for_job),
             scope,
         })
     }
