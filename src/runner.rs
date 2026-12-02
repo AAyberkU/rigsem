@@ -21,6 +21,11 @@ const WARN_SLACK_MB: u64 = 64;
 const MAX_COMMAND_CHARS: usize = 200;
 /// Lower bound for configured intervals, so a zero in the config cannot spin a core.
 const MIN_INTERVAL_MS: u64 = 50;
+/// Waits before the memory-only samples of a job's first moments (cumulative 50, 150, 350 and
+/// 750 ms), as long as they come before the first full sample at `sampling.interval_ms`.
+/// Without them a job shorter than the interval is only sampled after its exit, when its
+/// processes are gone, and its run is learned as 0 MB.
+const EARLY_SAMPLES_MS: [u64; 4] = [50, 100, 200, 400];
 
 #[derive(Debug, Clone, Default)]
 pub struct RunArgs {
@@ -144,6 +149,19 @@ fn load_config(paths: &Paths) -> Config {
         eprintln!("rigsem: warning: {e:#}; using defaults");
         Config::default()
     })
+}
+
+/// The waits of `EARLY_SAMPLES_MS` that end before `interval`.
+fn early_waits(interval: Duration) -> impl Iterator<Item = Duration> {
+    let interval = millis(interval);
+    EARLY_SAMPLES_MS
+        .into_iter()
+        .scan(0, |sum, d| {
+            *sum += d;
+            Some((d, *sum))
+        })
+        .take_while(move |&(_, sum)| sum < interval)
+        .map(|(d, _)| Duration::from_millis(d))
 }
 
 fn millis(d: Duration) -> u64 {
@@ -304,9 +322,18 @@ fn monitor(
     let mut warner = Warner::default();
     let mut last_gpu: Option<u64> = None;
     let mut last_update = 0;
+    let mut early = early_waits(interval);
     let code = loop {
-        if let Some(code) = job.wait_timeout(interval)? {
+        let early_wait = early.next();
+        if let Some(code) = job.wait_timeout(early_wait.unwrap_or(interval))? {
             break code;
+        }
+        if early_wait.is_some() {
+            // Memory only: CPU and GPU windows this short would be noise.
+            if let Ok(sample) = job.sample(false) {
+                meter.add_memory(&sample);
+            }
+            continue;
         }
         let t = millis(started.elapsed());
         let with_gpu = gpu_present && last_gpu.is_none_or(|g| t.saturating_sub(g) >= gpu_every);
@@ -367,6 +394,13 @@ struct Meter {
 }
 
 impl Meter {
+    /// Only the memory of a sample (the early samples of a job).
+    fn add_memory(&mut self, s: &JobSample) {
+        self.cur_ram_mb = s.working_set_mb;
+        self.peak_ram_mb = self.peak_ram_mb.max(s.working_set_mb);
+        self.peak_commit_mb = self.peak_commit_mb.max(s.peak_commit_mb);
+    }
+
     fn add(&mut self, s: &JobSample, t_ms: u64, with_gpu: bool) {
         self.cur_ram_mb = s.working_set_mb;
         self.peak_ram_mb = self.peak_ram_mb.max(s.working_set_mb);
@@ -540,6 +574,25 @@ mod tests {
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
         m.add(&sample(0, 100, 0, 0, 50.0), 3000, true);
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (3000, 50.0));
+    }
+
+    #[test]
+    fn early_samples_come_before_the_first_full_one() {
+        let ms = |i: u64| early_waits(Duration::from_millis(i)).map(millis).collect::<Vec<_>>();
+        assert_eq!(ms(1000), [50, 100, 200, 400]);
+        assert_eq!(ms(300), [50, 100]);
+        assert_eq!(ms(50), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn early_samples_only_count_memory() {
+        let mut m = Meter::default();
+        m.add_memory(&sample(900, 700, 600, 0, 99.0));
+        assert_eq!((m.peak_ram_mb, m.cur_ram_mb, m.peak_commit_mb), (700, 700, 710));
+        assert_eq!((m.cpu_time_ms, m.window_cores, m.peak_cores, m.peak_vram_mb, m.gpu_ms), (0, 0.0, 0.0, 0, 0));
+        // The job then exits: the sample after its exit sees no live process, the peak stays.
+        m.add(&sample(950, 0, 0, 0, 0.0), 400, false);
+        assert_eq!((m.peak_ram_mb, m.cur_ram_mb, m.cpu_time_ms), (700, 0, 950));
     }
 
     #[test]

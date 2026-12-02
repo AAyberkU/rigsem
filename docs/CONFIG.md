@@ -87,7 +87,7 @@ The reservation for a job with no history and no estimate.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `interval_ms` | `1000` | How often a running job is measured. |
+| `interval_ms` | `1000` | How often a running job is measured. Its memory is also read a few times in its first 750 ms (those before `interval_ms`), so a shorter job is measured too. |
 | `gpu_interval_ms` | `2000` | GPU counters cost more, so they are read less often. |
 | `warn_tolerance_percent` | `10.0` | Usage above the reservation by more than this share triggers a warning. |
 | `spill_warn_mb` | `256` | Shared GPU memory (spill into system RAM) above this triggers a warning. |
