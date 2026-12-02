@@ -470,6 +470,8 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
 - Shell wrappers are unwrapped: `bash|sh -c <script>`, `cmd /c <script>`,
   `powershell|pwsh [-NoProfile] -Command <script>` → derive from the first heavy-looking simple
   command of the script (or its first simple command).
+- `find ... -exec|-execdir|-ok|-okdir <cmd> ;` (or `+`): the command it runs counts as a simple
+  command of its own, before the `find`, for the kind and for the hook's heavy patterns.
 - Interpreters take the script file name: `python|python3|py|node|deno|bun|ruby|perl [flags]
   <file>` → `python:gen_level.py`; `python -m module` → `python:-m:module`; `uv run <x>`,
   `npx <x>`, `pnpm exec <x>` → `npx:<x>`.
