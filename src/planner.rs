@@ -70,6 +70,41 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
 const TRIVIAL: &[&str] =
     &["cd", "pushd", "popd", "export", "set", "source", ".", "echo", "true", "false", ":", "set-location", "sl"];
 
+/// Not the work either, when written bare (`./test` is a program): tests (`[ -f x ]`, `[[ ]]`,
+/// `test`, `read` in `while read`), the shell words that open a simple command once the line
+/// is split (`for f in ...`, `case x in`, `done`, `fi`, `esac`), and the flow and setup of a
+/// script (`|| exit 1`, `|| continue`, `sleep 1` in a wait loop, `local x`).
+const SHELL_WORDS: &[&str] = &[
+    "[", "[[", "]]", "test", "read", "for", "select", "case", "done", "fi", "esac", "exit", "return", "continue", "break",
+    "shift", "wait", "trap", "sleep", "local", "declare", "typeset", "readonly", "unset",
+];
+
+/// `i+=2`, `n*=3`, `x-=1` (arithmetic in a `for ((...))` header).
+fn compound_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(lhs, _)| {
+        let name = lhs.trim_end_matches(['+', '-', '*', '/', '%']);
+        name.len() + 1 == lhs.len()
+            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A piece of a line that is not a command: the rest of a `[[ a && b ]]` test after the split
+/// (`-f b ]]`, `$x == b ]]`), or a part of a C-style `for ((i=0; i<3; i++))` header.
+fn is_test_or_arithmetic_piece(w: &[String]) -> bool {
+    let first = w[0].as_str();
+    let step = first
+        .strip_suffix("++")
+        .or_else(|| first.strip_suffix("--"))
+        .or_else(|| first.strip_prefix("++"))
+        .or_else(|| first.strip_prefix("--"));
+    first.starts_with('-')
+        || first.contains(['<', '>'])
+        || w.last().is_some_and(|l| l == "]]")
+        || (w.len() == 1 && step.is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_')))
+        || (w.len() == 1 && compound_assignment(first))
+}
+
 /// Derive a stable kind from a command line, e.g.
 /// `cargo build --release` -> "cargo:build", `python tools/gen_level.py --n 3` -> "python:gen_level.py",
 /// `C:\x\ffmpeg.exe -i a.mp4 b.webm` -> "ffmpeg", `bash -c "npm run build && x"` -> "npm:run:build".
@@ -148,7 +183,13 @@ fn kind_from_shell_at(command: &str, heavy: &[Regex], depth: u8) -> String {
     let chosen = cmds
         .iter()
         .find(|w| matches_heavy(w, heavy))
-        .or_else(|| cmds.iter().find(|w| !TRIVIAL.contains(&program_stem(&w[0]).as_str())))
+        .or_else(|| {
+            cmds.iter().find(|w| {
+                !TRIVIAL.contains(&program_stem(&w[0]).as_str())
+                    && !SHELL_WORDS.contains(&w[0].as_str())
+                    && !is_test_or_arithmetic_piece(w)
+            })
+        })
         .or_else(|| cmds.first());
     match chosen {
         Some(words) => kind_of(words, MAX_DEPTH),
@@ -714,6 +755,36 @@ mod tests {
         assert_eq!(s("& 'C:\\Program Files\\dotnet\\dotnet.exe' build x.sln"), "dotnet:build");
         assert_eq!(s("if cargo test; then echo ok; fi"), "cargo:test");
         assert_eq!(s("bash -c \"cd x && make -j8\""), "make");
+    }
+
+    #[test]
+    fn kinds_skip_tests_and_shell_control_words() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s("if [ -d out ]; then ./render.sh; fi"), "render.sh");
+        assert_eq!(s("[ -f scene.blend ] && ./bake.sh"), "bake.sh");
+        assert_eq!(s("[[ -n $X ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("test -d out && ./gen.sh"), "gen.sh");
+        assert_eq!(s("for f in *.png; do magick \"$f\" \"$f.webp\"; done"), "magick");
+        assert_eq!(s("while read -r f; do magick \"$f\" x.webp; done < list.txt"), "magick");
+        assert_eq!(s("case $1 in build) ./b.sh;; esac"), "b.sh");
+        assert_eq!(k(&["sh", "-c", "if [ -d out ]; then ./render.sh; fi"]), "render.sh");
+        // With nothing else on the line the first command still names it.
+        assert_eq!(s("[ -f x ]"), "[");
+        assert_eq!(s("for i in 1 2; do echo $i; done"), "for");
+        // A program that is only named like one still counts.
+        assert_eq!(s("cd build && ./test --all"), "test");
+        // `[[ ]]` with `&&`/`||` inside, guards, wait loops and C-style for headers.
+        assert_eq!(s("[[ -f a && -f b ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("[[ $x == a || $x == b ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("if [[ -n $A && -n $B ]]; then ./gen.sh; fi"), "gen.sh");
+        assert_eq!(s("[ -f out/a ] || exit 1; ./gen.sh"), "gen.sh");
+        assert_eq!(s("for f in a b; do test -f $f || continue; ./gen.sh $f; done"), "gen.sh");
+        assert_eq!(s("while [ -f lock ]; do sleep 1; done; ./gen.sh"), "gen.sh");
+        assert_eq!(s("for ((i=0;i<3;i++)); do ./r.sh $i; done"), "r.sh");
+        assert_eq!(s("for ((i=0;i<n;i+=2)); do ./r.sh $i; done"), "r.sh");
+        // Real programs with such characters still count.
+        assert_eq!(s("g++ -O2 x.cpp"), "g++");
+        assert_eq!(s("cd x && g++ main.cpp"), "g++");
     }
 
     #[test]
