@@ -199,7 +199,96 @@ pub fn is_assignment(w: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Drop leading assignments, shell keywords and `sudo`/`env`/`time`/`nice` prefixes.
+/// A command that runs the rest of its words as another command (`sudo make`, `timeout 600 make`).
+struct Wrapper {
+    name: &'static str,
+    /// Options whose value is the next word (`sudo -u bob`); joined forms (`-ubob`,
+    /// `--user=bob`) are one word and need no entry.
+    value_options: &'static [&'static str],
+    /// A positional argument before the command, as `timeout`'s duration. When the word after
+    /// the options does not look like one, the line is not using the wrapper form (Windows
+    /// `timeout /t 5`), and the word stays the program.
+    positional: Option<fn(&str) -> bool>,
+}
+
+const WRAPPERS: &[Wrapper] = &[
+    Wrapper {
+        name: "sudo",
+        value_options: &[
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "--host",
+            "-p",
+            "--prompt",
+            "-C",
+            "--close-from",
+            "-D",
+            "--chdir",
+            "-r",
+            "--role",
+            "-t",
+            "--type",
+            "-T",
+            "--command-timeout",
+            "-U",
+            "--other-user",
+            "-R",
+            "--chroot",
+        ],
+        positional: None,
+    },
+    Wrapper { name: "env", value_options: &["-u", "--unset", "-C", "--chdir"], positional: None },
+    Wrapper { name: "time", value_options: &["-o", "--output", "-f", "--format"], positional: None },
+    Wrapper { name: "nice", value_options: &["-n", "--adjustment"], positional: None },
+    Wrapper { name: "timeout", value_options: &["-s", "--signal", "-k", "--kill-after"], positional: Some(is_duration) },
+    Wrapper { name: "gtimeout", value_options: &["-s", "--signal", "-k", "--kill-after"], positional: Some(is_duration) },
+    Wrapper {
+        name: "ionice",
+        value_options: &["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"],
+        positional: None,
+    },
+    Wrapper { name: "taskset", value_options: &[], positional: Some(is_cpu_list) },
+    Wrapper { name: "stdbuf", value_options: &["-i", "--input", "-o", "--output", "-e", "--error"], positional: None },
+    Wrapper { name: "caffeinate", value_options: &["-t", "-w"], positional: None },
+    Wrapper {
+        name: "xargs",
+        value_options: &[
+            "-a",
+            "--arg-file",
+            "-d",
+            "--delimiter",
+            "-E",
+            "-I",
+            "-L",
+            "--max-lines",
+            "-n",
+            "--max-args",
+            "-P",
+            "--max-procs",
+            "-s",
+            "--max-chars",
+            "--process-slot-var",
+        ],
+        positional: None,
+    },
+];
+
+/// `600`, `1.5`, `10m`, `2h` (coreutils `timeout`).
+fn is_duration(w: &str) -> bool {
+    let n = w.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(w);
+    !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.') && n.parse::<f64>().is_ok()
+}
+
+/// A `taskset` mask or CPU list: `0x3`, `f`, `0-3,8`, `0-8:2`.
+fn is_cpu_list(w: &str) -> bool {
+    !w.is_empty() && w.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ',' | '-' | ':' | 'x' | 'X'))
+}
+
+/// Drop leading assignments, shell keywords and wrapper commands with their options
+/// (`sudo -u bob`, `env -i`, `time -p`, `nice -n 5`, `timeout -k 5 600`, `ionice -c3`,
+/// `taskset -c 0-3`, `stdbuf -oL`, `caffeinate -i`, `xargs -P4 -I{}`).
 pub fn strip_prefixes(w: &[String]) -> &[String] {
     let mut i = 0;
     while let Some(word) = w.get(i) {
@@ -208,23 +297,26 @@ pub fn strip_prefixes(w: &[String]) -> &[String] {
             i += 1;
             continue;
         }
-        match s {
-            "sudo" | "env" | "time" => {
-                i += 1;
-                while w.get(i).is_some_and(|a| a.starts_with('-')) {
-                    i += 1;
-                }
+        let Some(wrapper) = WRAPPERS.iter().find(|x| x.name == s) else { break };
+        let mut j = i + 1;
+        while let Some(a) = w.get(j) {
+            if a == "--" {
+                j += 1;
+                break;
             }
-            "nice" => {
-                i += 1;
-                match w.get(i).map(String::as_str) {
-                    Some("-n") => i += 2,
-                    Some(a) if a.starts_with('-') => i += 1,
-                    _ => {}
-                }
+            // A lone `-` is an option too (`env -` is `env -i`).
+            if !a.starts_with('-') {
+                break;
             }
-            _ => break,
+            j += if wrapper.value_options.contains(&a.as_str()) { 2 } else { 1 };
         }
+        if let Some(looks_right) = wrapper.positional {
+            match w.get(j) {
+                Some(a) if looks_right(a) => j += 1,
+                _ => break,
+            }
+        }
+        i = j;
     }
     &w[i.min(w.len())..]
 }
@@ -369,6 +461,39 @@ mod tests {
         assert_eq!(strip_prefixes(&v), ["cargo", "test"]);
         let v = w("env");
         assert!(strip_prefixes(&v).is_empty());
+    }
+
+    #[test]
+    fn strips_wrapper_options_that_take_a_value() {
+        let s = |line: &str| strip_prefixes(&w(line)).to_vec();
+        assert_eq!(s("sudo -u bob cargo build"), ["cargo", "build"]);
+        assert_eq!(s("sudo --user bob -E make -j8"), ["make", "-j8"]);
+        assert_eq!(s("sudo -ubob make"), ["make"]);
+        assert_eq!(s("sudo -- make"), ["make"]);
+        assert_eq!(s("env -u HOME -C /tmp X=1 cargo test"), ["cargo", "test"]);
+        assert_eq!(s("time -o t.txt -f %e make"), ["make"]);
+        assert_eq!(s("nice -5 make"), ["make"]);
+        assert_eq!(s("nice --adjustment 5 make"), ["make"]);
+        assert_eq!(s("timeout 600 cargo build"), ["cargo", "build"]);
+        assert_eq!(s("timeout -k 5 -s KILL 10m cargo test"), ["cargo", "test"]);
+        assert_eq!(s("timeout --signal=INT 1.5h ./train.sh"), ["./train.sh"]);
+        assert_eq!(s("gtimeout 300 make"), ["make"]);
+        assert_eq!(s("ionice -c3 make"), ["make"]);
+        assert_eq!(s("ionice -c 2 -n 7 make"), ["make"]);
+        assert_eq!(s("taskset -c 0-3,8 make"), ["make"]);
+        assert_eq!(s("taskset 0x3 make"), ["make"]);
+        assert_eq!(s("stdbuf -oL cargo test"), ["cargo", "test"]);
+        assert_eq!(s("stdbuf -o L -e 0 cargo test"), ["cargo", "test"]);
+        assert_eq!(s("caffeinate -i -t 3600 make"), ["make"]);
+        assert_eq!(s("sudo timeout 600 nice -n 5 make"), ["make"]);
+        assert_eq!(s("env - PATH=/usr/bin make -j8"), ["make", "-j8"]);
+        assert_eq!(s("xargs -P4 -I{} ffmpeg -i {} {}.webm"), ["ffmpeg", "-i", "{}", "{}.webm"]);
+        assert_eq!(s("xargs -0 -n 1 -P 8 cargo build -p"), ["cargo", "build", "-p"]);
+        // Not the wrapper form: the word stays the program.
+        assert_eq!(s("timeout /t 5 /nobreak"), ["timeout", "/t", "5", "/nobreak"]);
+        assert_eq!(s("timeout --help"), ["timeout", "--help"]);
+        // `taskset -p` changes another process and runs no command: nothing is left.
+        assert_eq!(s("taskset -p 1234"), Vec::<String>::new());
     }
 
     #[test]

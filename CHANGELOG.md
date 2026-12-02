@@ -141,6 +141,15 @@ may change between minor versions; every such change is listed here.
   gave `big.yaml`). Like the shell, rigsem now reads options only up to the first other word,
   so these are `bash:build.sh` and `bash:train.sh`. Options after `-c` are skipped as well:
   `bash -c -e 'cargo build'` is `cargo:build` and seen by the hook (was kind `-e`).
+### Fixed
+
+- The hook missed heavy commands behind a wrapper other than `sudo`, `env`, `time` and `nice`:
+  `timeout 600 cargo build`, `ionice -c3 make`, `taskset -c 0-3 make`, `stdbuf -oL cargo test`,
+  `caffeinate -i make` and `ls *.mp4 | xargs -P4 -I{} ffmpeg -i {} {}.webm` were not seen as heavy and their kind was the wrapper's name
+  (`timeout`). These wrappers are now passed over with their options, as `sudo` was.
+- Wrapper options that take a value were read as the program: `sudo -u bob cargo build` gave
+  kind `bob` and was not seen as heavy, `env -u VAR make` gave `var`, `time -o t.txt make` gave
+  `t.txt`. The value is now skipped with its option.
 
 ## [0.3.1] - 2026-11-30
 
