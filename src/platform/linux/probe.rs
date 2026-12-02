@@ -71,7 +71,7 @@ impl Probe {
             }
             GpuSnapshot { info, dedicated_used_mb: gpu::used_mb(a) }
         });
-        Ok(SystemSnapshot { ram_total_mb, ram_available_mb, logical_cpus: logical_cpus(), gpu })
+        Ok(SystemSnapshot { ram_total_mb, ram_available_mb, logical_cpus: logical_cpus(), gpu, power: Default::default() })
     }
 
     /// Name of a running game, or None. `exclude` = PIDs of rigsem jobs (never a game). A process

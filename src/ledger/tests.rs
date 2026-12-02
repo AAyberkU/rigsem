@@ -71,6 +71,7 @@ fn snap() -> SystemSnapshot {
             },
             dedicated_used_mb: 0,
         }),
+        power: Default::default(),
     }
 }
 
@@ -102,6 +103,8 @@ fn record(kind: &str, finished_at_ms: i64) -> RunRecord {
         gpu_measured: true,
         vram_measured: true,
         overuse: false,
+        limit_hit: None,
+        timed_out: false,
     }
 }
 
@@ -466,6 +469,18 @@ fn vram_measured_is_written_only_when_false() {
 }
 
 #[test]
+fn limit_hit_is_stored_and_old_records_read_as_none() {
+    let mut old = serde_json::to_value(record("a", NOW)).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("limit_hit").is_none(), "None is not written");
+    let old: RunRecord = serde_json::from_value(old).unwrap();
+    assert_eq!(old.limit_hit, None);
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    ledger.record_run(&RunRecord { limit_hit: Some(crate::types::LimitKind::Processes), ..record("a", NOW) }).unwrap();
+    assert_eq!(ledger.runs_for_kind("a", 1).unwrap()[0].limit_hit, Some(crate::types::LimitKind::Processes));
+}
+
+#[test]
 fn record_run_sanitizes_non_finite_numbers() {
     let db = TempDb::new();
     let mut ledger = db.open();
@@ -579,4 +594,162 @@ fn concurrent_admission_admits_exactly_one() {
     let ledger = Ledger::open(&path).unwrap();
     let running = ledger.tickets().unwrap().iter().filter(|t| t.state == TicketState::Running).count();
     assert_eq!(running, 1);
+}
+
+const DEAD: u32 = 900;
+
+fn dedupe_ticket(pid: u32) -> NewTicket {
+    new_ticket(pid, "dedupe", res(GB, 0, 1, GpuClass::None))
+}
+
+fn enqueue_keyed(ledger: &mut Ledger, pid: u32, key: &str) -> DedupeEnqueue {
+    ledger.enqueue_or_find(&dedupe_ticket(pid), key, NOW, &all_alive).expect("enqueue_or_find")
+}
+
+#[test]
+fn dedupe_second_caller_finds_the_first() {
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    let DedupeEnqueue::Enqueued(first) = enqueue_keyed(&mut ledger, 1, "key-a") else { panic!("first must enqueue") };
+    // While the first still waits for admission, the second already finds it.
+    match enqueue_keyed(&mut ledger, 2, "key-a") {
+        DedupeEnqueue::Duplicate(o) => {
+            assert_eq!(o.ticket, first);
+            assert_eq!(o.owner, proc(1));
+            assert_eq!(o.state, TicketState::Waiting);
+            assert_eq!(o.since_ms, NOW);
+        }
+        other => panic!("expected a duplicate: {other:?}"),
+    }
+    assert_eq!(ledger.tickets().unwrap().len(), 1, "a duplicate adds no ticket");
+
+    // Once running, the duplicate sees it running since its start time.
+    assert_eq!(admit(&mut ledger, first), AdmitOutcome::Admitted);
+    let DedupeEnqueue::Duplicate(o) = enqueue_keyed(&mut ledger, 3, "key-a") else { panic!("expected a duplicate") };
+    assert_eq!((o.ticket, o.state, o.since_ms), (first, TicketState::Running, NOW));
+}
+
+#[test]
+fn dedupe_other_key_enqueues_its_own_ticket() {
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    let DedupeEnqueue::Enqueued(a) = enqueue_keyed(&mut ledger, 1, "key-a") else { panic!() };
+    let DedupeEnqueue::Enqueued(b) = enqueue_keyed(&mut ledger, 2, "key-b") else { panic!() };
+    assert_ne!(a, b);
+    assert_eq!(ledger.tickets().unwrap().len(), 2);
+}
+
+#[test]
+fn tickets_without_a_key_never_match() {
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    push(&mut ledger, dedupe_ticket(1));
+    assert!(matches!(enqueue_keyed(&mut ledger, 2, ""), DedupeEnqueue::Enqueued(_)));
+    assert!(matches!(enqueue_keyed(&mut ledger, 3, "key-a"), DedupeEnqueue::Enqueued(_)));
+}
+
+#[test]
+fn dedupe_stale_original_is_not_followed() {
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    let DedupeEnqueue::Enqueued(first) = enqueue_keyed(&mut ledger, DEAD, "key-a") else { panic!() };
+    let dead_owner = |p: &ProcId| p.pid != DEAD;
+    let got = ledger.enqueue_or_find(&dedupe_ticket(2), "key-a", NOW, &dead_owner).unwrap();
+    let DedupeEnqueue::Enqueued(second) = got else { panic!("a dead owner's ticket must not be followed: {got:?}") };
+    assert_ne!(first, second);
+    let ids: Vec<_> = ledger.tickets().unwrap().iter().map(|t| t.id).collect();
+    assert_eq!(ids, [second]);
+}
+
+#[test]
+fn original_state_pending_finished_lost() {
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    let DedupeEnqueue::Enqueued(id) = enqueue_keyed(&mut ledger, 1, "key-a") else { panic!() };
+    assert_eq!(ledger.original_state(id, &all_alive).unwrap(), OriginalState::Pending);
+
+    ledger.record_dedupe_result(id, 7, NOW).unwrap();
+    assert_eq!(ledger.original_state(id, &all_alive).unwrap(), OriginalState::Pending, "ticket still there");
+    ledger.release(id).unwrap();
+    assert_eq!(ledger.original_state(id, &all_alive).unwrap(), OriginalState::Finished(7));
+    // Every duplicate can read it.
+    assert_eq!(ledger.original_state(id, &all_alive).unwrap(), OriginalState::Finished(7));
+
+    // Released without a result (wrapper gave up): lost.
+    let DedupeEnqueue::Enqueued(other) = enqueue_keyed(&mut ledger, 2, "key-b") else { panic!() };
+    ledger.release(other).unwrap();
+    assert_eq!(ledger.original_state(other, &all_alive).unwrap(), OriginalState::Lost);
+}
+
+#[test]
+fn original_state_lost_when_the_owner_died() {
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    let DedupeEnqueue::Enqueued(id) = enqueue_keyed(&mut ledger, DEAD, "key-a") else { panic!() };
+    let dead_owner = |p: &ProcId| p.pid != DEAD;
+    assert_eq!(ledger.original_state(id, &dead_owner).unwrap(), OriginalState::Lost);
+}
+
+#[test]
+fn dedupe_results_are_trimmed_after_an_hour() {
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    ledger.record_dedupe_result(1, 3, NOW).unwrap();
+    ledger.record_dedupe_result(2, 4, NOW + DEDUPE_RESULT_KEEP_MS + 1).unwrap();
+    assert_eq!(ledger.original_state(1, &all_alive).unwrap(), OriginalState::Lost, "old result dropped");
+    assert_eq!(ledger.original_state(2, &all_alive).unwrap(), OriginalState::Finished(4));
+}
+
+#[test]
+fn a_ledger_from_before_dedupe_migrates_in_place() {
+    let db = TempDb::new();
+    drop(db.open());
+    // Pretend the file was written by the previous release: schema 1 has no dedupe column.
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute_batch(
+            "DROP INDEX tickets_dedupe; ALTER TABLE tickets DROP COLUMN dedupe_key; DROP TABLE dedupe_results;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let mut ledger = db.open();
+    assert!(matches!(enqueue_keyed(&mut ledger, 1, "key-a"), DedupeEnqueue::Enqueued(_)));
+}
+
+#[test]
+fn concurrent_callers_with_one_key_enqueue_once() {
+    const THREADS: u32 = 8;
+    let db = TempDb::new();
+    let path = db.path();
+    drop(db.open());
+    let barrier = Arc::new(Barrier::new(THREADS as usize));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|i| {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut ledger = Ledger::open(&path).unwrap();
+                barrier.wait();
+                ledger.enqueue_or_find(&dedupe_ticket(100 + i), "key-race", NOW, &all_alive).unwrap()
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let enqueued = outcomes.iter().filter(|o| matches!(o, DedupeEnqueue::Enqueued(_))).count();
+    assert_eq!(enqueued, 1, "{outcomes:?}");
+    assert_eq!(Ledger::open(&path).unwrap().tickets().unwrap().len(), 1);
+}
+
+#[test]
+fn lock_errors_are_told_apart_from_other_errors() {
+    use anyhow::Context as _;
+    let busy = |code| {
+        let e = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        Err::<(), _>(e).context("cannot lock the ledger for writing").unwrap_err()
+    };
+    assert!(Ledger::is_busy(&busy(rusqlite::ffi::SQLITE_BUSY)));
+    assert!(Ledger::is_busy(&busy(rusqlite::ffi::SQLITE_LOCKED)));
+    assert!(!Ledger::is_busy(&busy(rusqlite::ffi::SQLITE_CORRUPT)));
+    assert!(!Ledger::is_busy(&anyhow::anyhow!("database is locked")), "only the SQLite code counts");
 }

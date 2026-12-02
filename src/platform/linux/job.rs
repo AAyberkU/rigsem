@@ -13,12 +13,14 @@
 //!   the user manager has moved it into a scope of its own with low weights (see `scope`).
 //!
 //! The child stays in rigsem's process group, so a Ctrl+C at the terminal reaches it directly.
-//! Nothing here kills, suspends or caps the job.
+//! Nothing here kills, suspends or caps the job, except `kill_tree` at its maximum run time
+//! (`rigsem run --max-time`), which signals the root, its descendants and the earlier members
+//! still alive.
 
 use super::gpu::{self, Tracker};
 use super::process::{ProcessEntry, child_should_reset_sigint, entries, entry, memory_bytes};
 use super::scope::{self, Gate};
-use crate::platform::LaunchOptions;
+use crate::platform::{LaunchOptions, stop};
 use crate::types::{JobSample, ProcId};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -85,7 +87,7 @@ impl Job {
         });
         let gate_fds = gate.as_ref().map(|g| g.child);
         let mut cmd = Command::new(program);
-        cmd.args(args);
+        cmd.args(args).envs(opts.env.iter().map(|(k, v)| (k, v)));
         // SAFETY: the closure runs between fork and exec and only makes plain syscalls (signal,
         // setpriority, ioprio_set, sched_setaffinity, and the gate's write, read and close) on
         // data prepared before the fork; it allocates nothing. Failures are ignored on purpose: a
@@ -169,6 +171,40 @@ impl Job {
         }
     }
 
+    /// Stop the whole tree at the job's maximum run time: SIGTERM to the root, its descendants
+    /// found now and every earlier member still alive (also after it was reparented), up to
+    /// `stop::GRACE` for them to exit, then SIGKILL to whatever is left (see `stop`). Every
+    /// process signalled once stays a victim, so a TERM-ignoring child whose parent exited is
+    /// still killed. A process that detached before any scan saw it is not found.
+    pub fn kill_tree(&mut self) -> Result<()> {
+        stop::stop_tree(stop::GRACE, |known| self.live_tree(&entries(), known), stop::send)
+    }
+
+    /// The root, every earlier member and every process in `known` that is still alive, and all
+    /// their live descendants, without zombies (nothing to signal).
+    fn live_tree(&self, all: &[ProcessEntry], known: &HashSet<ProcId>) -> HashSet<ProcId> {
+        let by_pid: HashMap<u32, &ProcessEntry> = all.iter().map(|e| (e.pid, e)).collect();
+        let mut members: HashSet<ProcId> = HashSet::new();
+        if self.exit_code.is_none()
+            && by_pid.get(&self.root.pid).is_some_and(|e| self.root.start_time == 0 || e.id() == self.root)
+        {
+            members.insert(by_pid[&self.root.pid].id());
+        }
+        let alive = |id: &&ProcId| by_pid.get(&id.pid).is_some_and(|e| e.id() == **id);
+        members.extend(self.tracked.keys().chain(known).filter(alive).copied());
+        loop {
+            let pids: HashSet<u32> = members.iter().map(|m| m.pid).collect();
+            let new: Vec<ProcId> =
+                all.iter().filter(|e| pids.contains(&e.ppid) && !pids.contains(&e.pid)).map(|e| e.id()).collect();
+            if new.is_empty() {
+                break;
+            }
+            members.extend(new);
+        }
+        members.retain(|id| !by_pid[&id.pid].zombie);
+        members
+    }
+
     /// Non-blocking `wait4`: the exit code, and the CPU time of the root and its waited-for children.
     fn reap(&mut self) -> Result<Option<i32>> {
         let mut status: libc::c_int = 0;
@@ -205,8 +241,9 @@ impl Job {
     /// Measure the tree. Memory is the summed PSS of the live members. CPU time counts every
     /// member that ever lived, without counting a child twice once its parent has reaped it
     /// (the parent's children time then holds it). With `with_gpu`, VRAM and GPU busy % of the
-    /// members on the selected GPU (NVML or DRM fdinfo); NaN busy % and `vram_unmeasured` when
-    /// they cannot be measured.
+    /// members on the selected GPU (NVML or DRM fdinfo); NaN busy % when it cannot be measured, or
+    /// while a sleeping NVIDIA GPU has not been awake since the job started (`gpu_asleep`), and
+    /// `vram_unmeasured` when the members' GPU memory cannot be read.
     pub fn sample(&mut self, with_gpu: bool) -> Result<JobSample> {
         let all = entries();
         let by_pid: HashMap<u32, &ProcessEntry> = all.iter().map(|e| (e.pid, e)).collect();
@@ -264,12 +301,12 @@ impl Job {
         }
         procs.sort_by_key(|p| p.pid);
         self.peak_memory = self.peak_memory.max(memory);
-        let (vram_mb, gpu_util_percent) = match (&mut self.gpu, with_gpu) {
+        let (vram_mb, gpu_util_percent, gpu_asleep) = match (&mut self.gpu, with_gpu) {
             (Some(t), true) => {
                 let u = t.measure(&procs.iter().map(|p| p.pid).collect());
-                (u.vram_mb, u.busy_percent)
+                (u.vram_mb, u.busy_percent, u.asleep)
             }
-            _ => (Some(0), 0.0),
+            _ => (Some(0), 0.0, false),
         };
         Ok(JobSample {
             procs,
@@ -279,6 +316,7 @@ impl Job {
             vram_dedicated_mb: vram_mb.unwrap_or(0),
             vram_unmeasured: vram_mb.is_none(),
             gpu_util_percent,
+            gpu_asleep,
             ..JobSample::default()
         })
     }
@@ -324,6 +362,26 @@ fn fold_vanished(
             false
         })
         .collect()
+}
+
+/// A plain child for a nested run (see `platform::plain_command`). rigsem ignores SIGINT while it
+/// waits (`ignore_ctrl_c`) and an ignored signal survives `exec`, so the child gets the default
+/// back, as in `Job::spawn`; the exit status is read by `Command::status`, which needs SIGCHLD.
+pub fn plain_command(program: &Path, args: &[OsString]) -> Command {
+    reset_ignored_sigchld();
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    // SAFETY: the closure runs between fork and exec; it reads an atomic and calls signal, both
+    // async-signal-safe, and allocates nothing.
+    unsafe {
+        cmd.pre_exec(|| {
+            if child_should_reset_sigint() {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// With `SIGCHLD` ignored (inherited from whoever started rigsem) the kernel reaps exited
@@ -638,6 +696,30 @@ mod tests {
             }
         }
         assert_eq!(wait_exit(&mut job), 4);
+    }
+
+    #[test]
+    fn a_sleeping_gpu_makes_an_unmeasured_sample() {
+        use super::super::gpu::{Adapter, Vendor};
+        let root = std::env::temp_dir().join(format!("rigsem-job-pci-{}", std::process::id()));
+        let slot = "0000:7e:00.0";
+        std::fs::create_dir_all(root.join(slot).join("power")).unwrap();
+        std::fs::write(root.join(slot).join("power").join("runtime_status"), "suspended\n").unwrap();
+        let info = crate::types::GpuInfo {
+            name: "NVIDIA GPU 10DE:2860".into(),
+            adapter_id: format!("pci-{slot}"),
+            dedicated_total_mb: 0,
+            integrated: false,
+        };
+        let mut job = sh("sleep 2");
+        job.gpu = Some(Tracker::for_test(Adapter { info, slot: slot.into(), vendor: Vendor::Nvidia }, &root));
+        let s = job.sample(true).unwrap();
+        assert!(s.gpu_asleep && s.gpu_util_percent.is_nan() && s.vram_dedicated_mb == 0, "{s:?}");
+        // Without a GPU sample nothing is said about the GPU.
+        let s = job.sample(false).unwrap();
+        assert!(!s.gpu_asleep && s.gpu_util_percent == 0.0, "{s:?}");
+        assert_eq!(wait_exit(&mut job), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -10,10 +10,12 @@
 //!   memory; their busy time comes from DRM fdinfo where the driver reports it in ns.
 //!
 //! A laptop's discrete GPU that is runtime-suspended (`power/runtime_status`) is not queried
-//! while it sleeps: nothing can be using it, so its use reads as 0 and it is not woken up. While
-//! every NVIDIA GPU is runtime-suspended rigsem does not call NVML at all (`nvmlInit` opens the
-//! device files, which would wake the GPU): the adapter is listed from sysfs, with its memory size
-//! unknown until it is awake.
+//! while it sleeps, so it is not woken up. While every NVIDIA GPU is runtime-suspended rigsem does
+//! not call NVML at all (`nvmlInit` opens the device files, which would wake the GPU): the adapter
+//! is listed from sysfs, with its memory size unknown until it is awake. "Asleep" also covers a
+//! GPU on its way into or out of suspend (`asleep`). A job's GPU use is unmeasured until rigsem
+//! measures it with the GPU awake (a job that starts GPU work wakes it); a GPU that sleeps right
+//! after a measurement is a measured 0 %, as nothing can be using it.
 
 use super::{mib, nvml, read};
 use crate::types::GpuInfo;
@@ -126,7 +128,7 @@ pub(super) fn select(adapters: Vec<Adapter>, wanted: Option<&str>) -> Option<Ada
 /// An NVIDIA adapter listed while it slept has no name or memory size yet. Once it is awake,
 /// NVML fills them in; while it still sleeps this is one sysfs read.
 pub(super) fn fill_in(a: &mut Adapter) {
-    if a.vendor != Vendor::Nvidia || a.info.dedicated_total_mb > 0 || suspended(&a.slot) {
+    if a.vendor != Vendor::Nvidia || a.info.dedicated_total_mb > 0 || asleep(&a.slot) {
         return;
     }
     if let Some(d) = nvml::session().and_then(|s| s.device_info(&a.slot)) {
@@ -184,14 +186,31 @@ fn read_u64(path: &Path) -> Option<u64> {
     read(path)?.trim().parse().ok()
 }
 
-/// Is the PCI device runtime-suspended (a sleeping laptop dGPU)? Reading this never wakes it.
-pub(super) fn suspended(slot: &str) -> bool {
-    read(format!("/sys/bus/pci/devices/{slot}/power/runtime_status")).is_some_and(|s| s.trim() == "suspended")
+/// The PCI devices in sysfs.
+const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+
+/// Is the PCI device not plainly awake, so rigsem leaves it alone? Its runtime power state
+/// (`power/runtime_status`) is `suspended` (a sleeping laptop dGPU), or on the way there or back
+/// (`suspending`, `resuming`), or `error`. Querying it then, for instance with `nvmlInit`, could
+/// wake it again. `active`, `unsupported` and no file at all (no runtime power management) are
+/// awake. Reading this never wakes the device.
+pub(super) fn asleep(slot: &str) -> bool {
+    asleep_in(Path::new(PCI_DEVICES), slot)
+}
+
+/// `asleep` for the PCI device directory `root/<slot>` (tests use a directory of their own).
+fn asleep_in(root: &Path, slot: &str) -> bool {
+    asleep_status(read(root.join(slot).join("power").join("runtime_status")).as_deref())
+}
+
+/// `asleep` for the text of `power/runtime_status` (None: no such file).
+fn asleep_status(status: Option<&str>) -> bool {
+    status.is_some_and(|s| !matches!(s.trim(), "active" | "unsupported"))
 }
 
 /// PCI slots of the NVIDIA display controllers (vendor 0x10de, class 0x03xxxx) in sysfs.
 pub(super) fn nvidia_pci_slots() -> Vec<String> {
-    let Ok(dir) = std::fs::read_dir("/sys/bus/pci/devices") else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(PCI_DEVICES) else { return Vec::new() };
     let mut slots: Vec<String> = dir
         .filter_map(Result::ok)
         .filter(|e| {
@@ -205,10 +224,11 @@ pub(super) fn nvidia_pci_slots() -> Vec<String> {
     slots
 }
 
-/// Is every NVIDIA GPU runtime-suspended (and is there one)? Then NVML is left alone.
+/// Is every NVIDIA GPU asleep (`asleep`: runtime-suspended or changing state), and is there one?
+/// Then NVML is left alone.
 pub(super) fn nvidia_asleep() -> bool {
     let slots = nvidia_pci_slots();
-    !slots.is_empty() && slots.iter().all(|s| suspended(s))
+    !slots.is_empty() && slots.iter().all(|s| asleep(s))
 }
 
 /// Is runtime power management off for every NVIDIA GPU (`power/control` is not `auto`)? Such a
@@ -249,7 +269,7 @@ fn amdgpu_ids_name(ids: &str, device: &str, revision: &str) -> Option<String> {
 /// with `AMDGPU_INFO_DEV_INFO`. A runtime-suspended device is a discrete GPU (and opening it
 /// would wake it). None when the question cannot be asked.
 fn amd_is_apu(card: &DrmCard) -> Option<bool> {
-    if suspended(&card.slot) {
+    if asleep(&card.slot) {
         return Some(false);
     }
     let node = render_node(&card.device)?;
@@ -306,7 +326,7 @@ fn amdgpu_ids_flags(file: &std::fs::File) -> Option<u64> {
 /// Dedicated memory in use on the adapter by all processes, MiB.
 pub(super) fn used_mb(a: &Adapter) -> u64 {
     match a.vendor {
-        Vendor::Nvidia if suspended(&a.slot) => 0,
+        Vendor::Nvidia if asleep(&a.slot) => 0,
         Vendor::Nvidia => nvml::session().and_then(|s| s.device_info(&a.slot)).map_or(0, |d| mib(d.used_bytes)),
         Vendor::Amd => read_u64(&Path::new("/sys/bus/pci/devices").join(&a.slot).join("mem_info_vram_used")).map_or(0, mib),
         Vendor::Intel => 0,
@@ -395,6 +415,21 @@ pub(super) struct Usage {
     pub vram_mb: Option<u64>,
     /// Busiest engine, summed over the processes, 0-100. NaN: not measurable.
     pub busy_percent: f32,
+    /// Not measured because the GPU has slept since the tracker was made (`busy_percent` is NaN).
+    /// The next measurement covers only the time since this call.
+    pub asleep: bool,
+}
+
+impl Usage {
+    fn measured(vram_mb: u64, busy_percent: f32) -> Usage {
+        Usage { vram_mb: Some(vram_mb), busy_percent, asleep: false }
+    }
+
+    /// A sleeping GPU holds none of the members' memory (0, measured), but its busy % is not
+    /// measured yet.
+    fn asleep() -> Usage {
+        Usage { vram_mb: Some(0), busy_percent: f32::NAN, asleep: true }
+    }
 }
 
 /// Measures GPU use over time: keeps the previous engine counters between calls.
@@ -405,11 +440,32 @@ pub(super) struct Tracker {
     nvml_since_us: u64,
     /// DRM: busy ns per engine of each client at the previous call. None before the first call.
     prev: Option<HashMap<u64, Vec<(String, u64)>>>,
+    /// NVIDIA: the previous call gave a finite busy %. Only then is a sleeping GPU a measured 0 %;
+    /// otherwise (no call yet, or NVML gave no value while the GPU was awake) a 0 % would also
+    /// cover time whose use is unknown, so a sleeping GPU is "not measured".
+    measured_last: bool,
+    /// The PCI devices in sysfs, where the GPU's runtime power state is read.
+    pci_root: PathBuf,
 }
 
 impl Tracker {
     pub fn new(adapter: Adapter) -> Tracker {
-        Tracker { adapter, last: Instant::now(), nvml_since_us: now_us(), prev: None }
+        Tracker::with_pci_root(adapter, PathBuf::from(PCI_DEVICES))
+    }
+
+    fn with_pci_root(adapter: Adapter, pci_root: PathBuf) -> Tracker {
+        Tracker { adapter, last: Instant::now(), nvml_since_us: now_us(), prev: None, measured_last: false, pci_root }
+    }
+
+    /// A tracker that reads the GPU's runtime power state below `pci_root` instead of sysfs.
+    #[cfg(test)]
+    pub(super) fn for_test(adapter: Adapter, pci_root: &Path) -> Tracker {
+        Tracker::with_pci_root(adapter, pci_root.to_path_buf())
+    }
+
+    /// Is the tracked GPU asleep now (`asleep`)?
+    fn gpu_asleep(&self) -> bool {
+        asleep_in(&self.pci_root, &self.adapter.slot)
     }
 
     /// Wall time since the previous call, ns.
@@ -437,29 +493,36 @@ impl Tracker {
         // Clients new to this call started after the previous one (or after the job began): count from 0.
         let busy = drm_busy(&clients, &prev, wall_ns);
         self.prev = Some(clients.iter().map(|c| (c.id, c.engines.clone())).collect());
-        Usage { vram_mb: Some(mib(bytes)), busy_percent: busy }
+        Usage::measured(mib(bytes), busy)
     }
 
-    /// A sleeping GPU is used by nobody: 0, measured. Without NVML or its process lists the
-    /// members' memory is unknown (None), never 0, so the planner does not learn 0 VRAM from it.
+    /// A sleeping GPU holds none of the members' memory: 0 VRAM, measured (its busy %: see
+    /// `nvidia_step`). Without NVML or its process lists the members' memory is unknown (None),
+    /// never 0, so the planner does not learn 0 VRAM from it.
     fn nvidia(&mut self, pids: &HashSet<u32>) -> Usage {
         let slot = self.adapter.slot.clone();
-        if suspended(&slot) {
+        let asleep = self.gpu_asleep();
+        self.nvidia_step(asleep, |since_us| nvml_usage(&slot, pids, since_us))
+    }
+
+    /// One NVIDIA measurement, given whether the GPU is asleep now (`asleep`). `query` reads NVML
+    /// for the samples newer than the given time (µs since the Unix epoch) and returns the usage
+    /// and the newest sample's time; it is never called while the GPU sleeps, so this never wakes it.
+    fn nvidia_step(&mut self, asleep: bool, query: impl FnOnce(u64) -> (Usage, Option<u64>)) -> Usage {
+        if asleep {
+            // NVML's samples before now were taken while the GPU slept: the next query starts here.
             self.nvml_since_us = now_us();
-            return Usage { vram_mb: Some(0), busy_percent: 0.0 };
+            // Nothing can use a sleeping GPU. Right after a measurement that is a measured 0 %.
+            // Before the first one (the job has not woken the GPU yet), or after NVML gave no value,
+            // it is no measurement: a 0 % would also cover the time whose use is unknown.
+            return if self.measured_last { Usage::measured(0, 0.0) } else { Usage::asleep() };
         }
-        let Some(s) = nvml::session() else { return Usage { vram_mb: None, busy_percent: f32::NAN } };
-        let vram_mb = s.process_memory(&slot).map(|memory| mib(pids.iter().filter_map(|p| memory.get(p)).sum()));
-        let busy = match s.process_util(&slot, self.nvml_since_us) {
-            Some((util, newest)) => {
-                self.nvml_since_us = newest;
-                let mine: Vec<nvml::ProcessUtil> = pids.iter().filter_map(|p| util.get(p).copied()).collect();
-                let sum = |f: fn(&nvml::ProcessUtil) -> f32| mine.iter().map(f).sum::<f32>();
-                sum(|u| u.sm).max(sum(|u| u.enc)).max(sum(|u| u.dec)).min(100.0)
-            }
-            None => f32::NAN,
-        };
-        Usage { vram_mb, busy_percent: busy }
+        let (usage, newest) = query(self.nvml_since_us);
+        if let Some(newest) = newest {
+            self.nvml_since_us = newest;
+        }
+        self.measured_last = usage.busy_percent.is_finite();
+        usage
     }
 
     /// Busy % per process for every process on the adapter (game detection). None on the first
@@ -467,7 +530,7 @@ impl Tracker {
     pub fn busy_by_pid(&mut self) -> Option<HashMap<u32, f32>> {
         let wall_ns = self.tick();
         if self.adapter.vendor == Vendor::Nvidia {
-            if suspended(&self.adapter.slot) {
+            if self.gpu_asleep() {
                 self.nvml_since_us = now_us();
                 return Some(HashMap::new());
             }
@@ -488,6 +551,26 @@ impl Tracker {
         let prev = self.prev.replace(by_pid.values().flatten().map(|c| (c.id, c.engines.clone())).collect())?;
         Some(by_pid.into_iter().map(|(pid, clients)| (pid, drm_busy(&clients, &prev, wall_ns))).collect())
     }
+}
+
+/// GPU memory and busy % of `pids` on the NVIDIA GPU in `slot` from NVML, with utilisation
+/// samples newer than `since_us`, and the newest sample's time when NVML gave any.
+/// Without NVML or its process lists the members' memory is unknown (None), never 0, so the
+/// planner does not learn 0 VRAM from it.
+fn nvml_usage(slot: &str, pids: &HashSet<u32>, since_us: u64) -> (Usage, Option<u64>) {
+    let Some(s) = nvml::session() else {
+        return (Usage { vram_mb: None, busy_percent: f32::NAN, asleep: false }, None);
+    };
+    let vram_mb = s.process_memory(slot).map(|memory| mib(pids.iter().filter_map(|p| memory.get(p)).sum()));
+    let (busy, newest) = match s.process_util(slot, since_us) {
+        Some((util, newest)) => {
+            let mine: Vec<nvml::ProcessUtil> = pids.iter().filter_map(|p| util.get(p).copied()).collect();
+            let sum = |f: fn(&nvml::ProcessUtil) -> f32| mine.iter().map(f).sum::<f32>();
+            (sum(|u| u.sm).max(sum(|u| u.enc)).max(sum(|u| u.dec)).min(100.0), Some(newest))
+        }
+        None => (f32::NAN, None),
+    };
+    (Usage { vram_mb, busy_percent: busy, asleep: false }, newest)
 }
 
 /// Busiest engine of `clients` since `prev`, summed over the clients, as % of `wall_ns`.
@@ -551,6 +634,100 @@ mod tests {
         assert_eq!(drm_busy(&now, &prev, 100), 100.0);
         assert_eq!(drm_busy(&[], &prev, 1000), 0.0);
         assert!(drm_busy(&[DrmClient { id: 3, ..DrmClient::default() }], &prev, 1000).is_nan());
+    }
+
+    fn nvidia(slot: &str) -> Adapter {
+        let mut a = adapter("NVIDIA GPU 10DE:2860", 0);
+        (a.slot, a.vendor) = (slot.into(), Vendor::Nvidia);
+        a
+    }
+
+    #[test]
+    fn only_an_active_gpu_is_awake() {
+        for status in ["suspended\n", "suspending", "resuming", "error"] {
+            assert!(asleep_status(Some(status)), "{status}");
+        }
+        for status in [Some("active\n"), Some("unsupported"), None] {
+            assert!(!asleep_status(status), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn sleeping_nvidia_gpu_is_unmeasured_until_it_wakes() {
+        let mut t = Tracker::new(nvidia("0000:01:00.0"));
+        let never = |_: u64| -> (Usage, Option<u64>) { panic!("NVML must not be called while the GPU sleeps") };
+        // Asleep since the job started: not measured, and NVML is left alone.
+        let u = t.nvidia_step(true, never);
+        assert!(u.asleep && u.busy_percent.is_nan() && u.vram_mb == Some(0), "{u:?}");
+        let slept_at = t.nvml_since_us;
+        assert!(t.nvidia_step(true, never).asleep);
+        assert!(t.nvml_since_us >= slept_at);
+        // The job wakes it: NVML is asked only for samples since the last check while it slept.
+        let since = t.nvml_since_us;
+        let u = t.nvidia_step(false, |from| {
+            assert_eq!(from, since);
+            (Usage::measured(1500, 80.0), Some(from + 10))
+        });
+        assert_eq!(u, Usage::measured(1500, 80.0));
+        assert_eq!(t.nvml_since_us, since + 10);
+        // Asleep right after a measurement: nothing can use it, a measured 0 %.
+        assert_eq!(t.nvidia_step(true, never), Usage::measured(0, 0.0));
+        assert_eq!(t.nvidia_step(true, never), Usage::measured(0, 0.0));
+    }
+
+    #[test]
+    fn a_gpu_awake_without_a_value_is_not_closed_as_zero() {
+        let never = |_: u64| -> (Usage, Option<u64>) { panic!("NVML must not be called while the GPU sleeps") };
+        let no_value = |_: u64| (Usage::measured(0, f32::NAN), None);
+        // Awake, but NVML gave nothing (init failed, no utilisation samples), then asleep.
+        let mut t = Tracker::new(nvidia("0000:01:00.0"));
+        let since = t.nvml_since_us;
+        assert!(t.nvidia_step(false, no_value).busy_percent.is_nan());
+        assert_eq!(t.nvml_since_us, since, "a failed query keeps the window open");
+        assert!(t.nvidia_step(true, never).asleep);
+        // Measured, then no value, then asleep: still not a 0 % over the unknown time.
+        let mut t = Tracker::new(nvidia("0000:01:00.0"));
+        assert_eq!(t.nvidia_step(false, |f| (Usage::measured(10, 40.0), Some(f))).busy_percent, 40.0);
+        assert!(t.nvidia_step(false, no_value).busy_percent.is_nan());
+        assert!(t.nvidia_step(true, never).asleep);
+        // The next measurement counts again.
+        assert_eq!(t.nvidia_step(false, |f| (Usage::measured(10, 5.0), Some(f))).busy_percent, 5.0);
+        assert_eq!(t.nvidia_step(true, never), Usage::measured(0, 0.0));
+    }
+
+    #[test]
+    fn unread_nvidia_memory_stays_unread_and_a_sleeping_gpu_holds_none() {
+        let never = |_: u64| -> (Usage, Option<u64>) { panic!("NVML must not be called while the GPU sleeps") };
+        let mut t = Tracker::new(nvidia("0000:01:00.0"));
+        // Asleep before the first measurement: busy not measured, VRAM 0.
+        assert_eq!(t.nvidia_step(true, never).vram_mb, Some(0));
+        // Awake, utilisation read but no process lists: VRAM unknown, not 0.
+        let unread = Usage { vram_mb: None, busy_percent: 30.0, asleep: false };
+        assert_eq!(t.nvidia_step(false, |f| (unread, Some(f))), unread);
+        // Asleep after that measurement: a measured 0, VRAM included.
+        assert_eq!(t.nvidia_step(true, never), Usage::measured(0, 0.0));
+    }
+
+    #[test]
+    fn measure_reads_the_power_state_of_the_tracked_gpu() {
+        let root = std::env::temp_dir().join(format!("rigsem-pci-{}", std::process::id()));
+        let slot = "0000:7f:00.0";
+        let power = root.join(slot).join("power");
+        std::fs::create_dir_all(&power).unwrap();
+        let mut t = Tracker::for_test(nvidia(slot), &root);
+        // Only sleeping states: an awake GPU here would reach the real NVML.
+        for status in ["suspended\n", "suspending\n", "resuming\n", "error\n"] {
+            std::fs::write(power.join("runtime_status"), status).unwrap();
+            assert!(t.gpu_asleep(), "{status}");
+            let u = t.measure(&HashSet::from([std::process::id()]));
+            assert!(u.asleep && u.busy_percent.is_nan() && u.vram_mb == Some(0), "{status}: {u:?}");
+            assert_eq!(t.busy_by_pid(), Some(HashMap::new()), "{status}");
+        }
+        std::fs::write(power.join("runtime_status"), "active\n").unwrap();
+        assert!(!t.gpu_asleep());
+        std::fs::remove_file(power.join("runtime_status")).unwrap();
+        assert!(!t.gpu_asleep(), "no runtime power management: awake");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

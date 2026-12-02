@@ -90,6 +90,35 @@ pub struct SystemSnapshot {
     pub ram_available_mb: u64,
     pub logical_cpus: u32,
     pub gpu: Option<GpuSnapshot>,
+    /// Power state; read only on macOS and only while a `[power]` rule is on, else all unknown.
+    #[serde(default)]
+    pub power: PowerState,
+}
+
+/// What the machine reports about heat and power. Every field is None when it is unknown, not
+/// read, or not supported on this system; an unknown value never holds a job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerState {
+    /// macOS thermal pressure: 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping.
+    pub thermal_level: Option<u8>,
+    /// True when the Mac runs on its battery, false on AC power.
+    pub on_battery: Option<bool>,
+    /// Charge of the internal battery, 0-100.
+    pub battery_percent: Option<u8>,
+    pub low_power_mode: Option<bool>,
+}
+
+impl PowerState {
+    /// Name of a thermal pressure level, as macOS names it.
+    pub fn thermal_name(level: u8) -> &'static str {
+        match level {
+            0 => "nominal",
+            1 => "moderate",
+            2 => "heavy",
+            3 => "trapping",
+            _ => "sleeping",
+        }
+    }
 }
 
 /// One measurement of a running job's whole process tree.
@@ -114,6 +143,12 @@ pub struct JobSample {
     /// `vram_dedicated_mb` is not a measurement (the runner then records VRAM as unmeasured).
     #[serde(default)]
     pub vram_unmeasured: bool,
+    /// The job's GPU use is not measured yet: the GPU has slept since the job started (Linux: a
+    /// runtime-suspended laptop dGPU, which rigsem does not wake). `gpu_util_percent` is then NaN,
+    /// and the next measurement covers only the time since this sample. Always false on Windows
+    /// and macOS.
+    #[serde(default)]
+    pub gpu_asleep: bool,
 }
 
 fn measured_by_default() -> bool {
@@ -168,4 +203,33 @@ pub struct RunRecord {
     pub vram_measured: bool,
     /// The run used more than it reserved (beyond the warn tolerance) on any resource.
     pub overuse: bool,
+    /// Set when rigsem stopped the job at an opt-in runaway limit (`windows.memory_limit_*`,
+    /// `windows.active_process_limit`). Its measurements end where the limit cut it off, so the
+    /// planner does not learn from it. Records written before this field existed read as None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_hit: Option<LimitKind>,
+    /// rigsem stopped the job because it reached its maximum run time (`--max-time`,
+    /// `defaults.max_run_s`). Its usage says nothing about what the job needs, so the planner
+    /// does not learn from it. Records written before this field existed read as false.
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
+/// Which opt-in runaway limit stopped a job (Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitKind {
+    /// The job-wide committed memory reached `windows.memory_limit_*`.
+    Memory,
+    /// More processes than `windows.active_process_limit` were alive in the job at once.
+    Processes,
+}
+
+impl LimitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitKind::Memory => "memory",
+            LimitKind::Processes => "processes",
+        }
+    }
 }

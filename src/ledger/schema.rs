@@ -43,6 +43,15 @@ const MIGRATIONS: &[&str] = &[
         message TEXT    NOT NULL
     );
     CREATE INDEX events_at ON events (at DESC, id DESC);",
+    // 2: opt-in dedupe of identical concurrent runs (`rigsem run --dedupe`).
+    "ALTER TABLE tickets ADD COLUMN dedupe_key TEXT;
+    CREATE INDEX tickets_dedupe ON tickets (dedupe_key);
+
+    CREATE TABLE dedupe_results (
+        ticket_id   INTEGER PRIMARY KEY,
+        exit_code   INTEGER NOT NULL,
+        finished_at INTEGER NOT NULL
+    );",
 ];
 
 /// The schema version this build writes.
@@ -72,7 +81,7 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     }
 }
 
-fn is_busy(e: &rusqlite::Error) -> bool {
+pub(super) fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
 }
 
