@@ -592,8 +592,9 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not
   heavy. `is_heavy`: split the command into simple commands on `&&`, `||`, `;`, `|`, newlines
-  (respecting quotes), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
-  each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
+  (respecting quotes), strip leading `VAR=value` assignments and wrapper commands with their
+  options (`sudo -u bob`, `time -p`, `env -i`, `nice -n 5`, `timeout 600`, `ionice -c3`,
+  `taskset -c 0-3`, `stdbuf -oL`, `caffeinate -i`), and test each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
 - Kind = `derive_kind_from_shell(command)`.
 - Permission mode: rewriting with `allow` would skip the user's prompt for the whole command line
   (e.g. `cargo build && rm -rf x`). So the hook rewrites only when `permission_mode` is
