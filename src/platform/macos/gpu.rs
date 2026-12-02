@@ -62,13 +62,13 @@ pub struct GpuStats {
 }
 
 /// Owns a CoreFoundation object and releases it on drop.
-struct Cf(CFTypeRef);
+pub(super) struct Cf(pub(super) CFTypeRef);
 
 impl Cf {
-    fn new(p: CFTypeRef) -> Option<Cf> {
+    pub(super) fn new(p: CFTypeRef) -> Option<Cf> {
         (!p.is_null()).then_some(Cf(p))
     }
-    fn string(s: &str) -> Option<Cf> {
+    pub(super) fn string(s: &str) -> Option<Cf> {
         let c = CString::new(s).ok()?;
         // SAFETY: `c` is NUL-terminated; a null allocator means the default one.
         Cf::new(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8) })
@@ -93,7 +93,7 @@ impl Drop for Io {
 }
 
 /// A number stored under `key` in a CFDictionary, as f64.
-fn dict_number(dict: &Cf, key: &str) -> Option<f64> {
+pub(super) fn dict_number(dict: &Cf, key: &str) -> Option<f64> {
     let key = Cf::string(key)?;
     // SAFETY: both are valid CF objects; the returned value is borrowed from the dictionary.
     let value = unsafe { CFDictionaryGetValue(dict.0, key.0) };
@@ -111,6 +111,18 @@ fn dict_number(dict: &Cf, key: &str) -> Option<f64> {
     unsafe { CFNumberGetValue(value, K_CF_NUMBER_FLOAT64_TYPE, (&mut float as *mut f64).cast()) }.then_some(float)
 }
 
+/// A string stored under `key` in a CFDictionary.
+pub(super) fn dict_string(dict: &Cf, key: &str) -> Option<String> {
+    let key = Cf::string(key)?;
+    // SAFETY: both are valid CF objects; the returned value is borrowed from the dictionary.
+    let value = unsafe { CFDictionaryGetValue(dict.0, key.0) };
+    if value.is_null() {
+        return None;
+    }
+    // Borrowed, so it must not be released here.
+    cf_string(&std::mem::ManuallyDrop::new(Cf(value)))
+}
+
 /// A property of a registry entry as an owned CF object.
 fn property(entry: MachPort, name: &str) -> Option<Cf> {
     let key = Cf::string(name)?;
@@ -118,13 +130,13 @@ fn property(entry: MachPort, name: &str) -> Option<Cf> {
     Cf::new(unsafe { IORegistryEntryCreateCFProperty(entry, key.0, std::ptr::null(), 0) })
 }
 
-fn is_type(cf: &Cf, id: usize) -> bool {
+pub(super) fn is_type(cf: &Cf, id: usize) -> bool {
     // SAFETY: `cf` is a valid CF object.
     unsafe { CFGetTypeID(cf.0) == id }
 }
 
 /// A CFString as a Rust string.
-fn cf_string(cf: &Cf) -> Option<String> {
+pub(super) fn cf_string(cf: &Cf) -> Option<String> {
     // SAFETY: type ids are plain calls.
     if !is_type(cf, unsafe { CFStringGetTypeID() }) {
         return None;
