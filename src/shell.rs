@@ -193,6 +193,39 @@ fn redirection(tok: &str) -> Option<bool> {
 }
 
 /// `NAME=value` (a leading environment assignment).
+/// A PowerShell assignment at the start of `w`: how many words it takes. `$env:X="1"` and
+/// `$x = 5` are setup and take all their words; in `$out = cargo build 2>&1` the right side is a
+/// command, so only `$out =` is taken. POSIX `$CC -o x a.c` is not an assignment.
+fn ps_assignment(w: &[String]) -> Option<usize> {
+    const OPS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "??="];
+    let first = w.first()?;
+    if let Some((lhs, _)) = first.split_once('=')
+        && ps_variable(lhs.trim_end_matches(['+', '-', '*', '/', '%', '?']))
+    {
+        return Some(1);
+    }
+    if ps_variable(first) && w.get(1).is_some_and(|op| OPS.contains(&op.as_str())) {
+        return Some(if w.len() <= 3 { w.len() } else { 2 });
+    }
+    None
+}
+
+/// `$x`, `$env:PATH`, `$global:n` (a PowerShell variable, optionally with a scope).
+fn ps_variable(w: &str) -> bool {
+    let Some(name) = w.strip_prefix('$') else { return false };
+    let name = match name.split_once(':') {
+        Some((scope, rest))
+            if ["env", "global", "script", "local", "private"].iter().any(|s| scope.eq_ignore_ascii_case(s)) =>
+        {
+            rest
+        }
+        Some(_) => return false,
+        None => name,
+    };
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 pub fn is_assignment(w: &str) -> bool {
     let Some((name, _)) = w.split_once('=') else { return false };
     let mut chars = name.chars();
@@ -201,7 +234,7 @@ pub fn is_assignment(w: &str) -> bool {
 
 /// Drop leading assignments, shell keywords and `sudo`/`env`/`time`/`nice` prefixes.
 pub fn strip_prefixes(w: &[String]) -> &[String] {
-    let mut i = 0;
+    let mut i = ps_assignment(w).unwrap_or(0);
     while let Some(word) = w.get(i) {
         let s = word.as_str();
         if is_assignment(s) || KEYWORDS.contains(&s) {
@@ -399,5 +432,20 @@ mod tests {
         assert!(!is_assignment("--x=1"));
         assert!(!is_assignment("1A=2"));
         assert!(!is_assignment("plain"));
+    }
+
+    #[test]
+    fn strips_powershell_assignments() {
+        let s = |line: &str| strip_prefixes(&w(line)).to_vec();
+        assert!(s(r#"$env:RUST_LOG="debug""#).is_empty());
+        assert!(s(r#"$env:CUDA_VISIBLE_DEVICES = "0""#).is_empty());
+        assert!(s("$x = 5").is_empty());
+        assert!(s(r#"$env:PATH += ";C:\x""#).is_empty());
+        assert!(s("$n++").len() == 1, "not an assignment");
+        assert_eq!(s("$out = cargo build --release"), ["cargo", "build", "--release"]);
+        assert_eq!(s("$global:r = npm run build"), ["npm", "run", "build"]);
+        // POSIX: a command in a variable, not an assignment.
+        assert_eq!(s("$CC -o x a.c"), ["$CC", "-o", "x", "a.c"]);
+        assert_eq!(s("$foo:bar = 1"), ["$foo:bar", "=", "1"]);
     }
 }

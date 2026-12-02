@@ -855,4 +855,15 @@ mod tests {
         assert_eq!(parse_gpu_class("none"), Ok(GpuClass::None));
         assert!(parse_gpu_class("max").is_err());
     }
+
+    #[test]
+    fn kinds_skip_powershell_assignments() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s(r#"$env:RUST_LOG="debug"; python tools/gen.py"#), "python:gen.py");
+        assert_eq!(s("$x = 5; ./tool.exe --n $x"), "tool");
+        assert_eq!(s(r#"$env:PATH += ";C:\x"; ./build.ps1"#), "build.ps1");
+        assert_eq!(s("$r = ./gen.exe -n 3"), "gen");
+        let re = anchored(&default_hook_patterns());
+        assert!(simple_commands("$out = cargo build --release 2>&1").iter().any(|w| matches_heavy(w, &re)));
+    }
 }

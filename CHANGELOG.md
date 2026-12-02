@@ -7,6 +7,15 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- PowerShell assignments were taken as the program. `$env:RUST_LOG="debug"; python tools/gen.py`
+  had kind `$env:rust_log=debug` and `$x = 5; ./tool.exe --n $x` had kind `$x`, so every such
+  line shared one history. An assignment at the start of a command (`$x = 5`, `$env:X="1"`,
+  `$env:PATH += ...`) is now passed over like `X=1` in POSIX shells; these give `python:gen.py`
+  and `tool`. With a command on the right (`$out = cargo build 2>&1`) the command counts, so the
+  hook sees it as heavy.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).
