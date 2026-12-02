@@ -200,6 +200,21 @@ pub fn is_alive(p: &ProcId) -> bool {
     creation_time(raw(&h)).map_or(true, |t| t == p.start_time)
 }
 
+/// This process's live parent chain from one Toolhelp snapshot, nearest first: see
+/// `platform::parent_chain`. Windows keeps a parent PID after the parent exits and may reuse it,
+/// so the chain ends at a parent that has exited, cannot be opened or was created after its child.
+pub fn ancestors() -> Vec<ProcId> {
+    let Ok(entries) = process_entries() else { return Vec::new() };
+    let parents: std::collections::HashMap<u32, u32> = entries.iter().map(|e| (e.pid, e.parent)).collect();
+    let parent = |c: &ProcId| {
+        let pid = *parents.get(&c.pid)?;
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).ok()?;
+        let start_time = creation_time(raw(&h)).ok()?;
+        (is_running(raw(&h)) && (c.start_time == 0 || start_time <= c.start_time)).then_some(ProcId { pid, start_time })
+    };
+    super::super::parent_chain(current_process(), parent)
+}
+
 /// Survive Ctrl+C and Ctrl+Break in rigsem itself while the job decides for itself: the child
 /// shares the console, so it gets the same event; rigsem keeps waiting for it, records the run
 /// and exits with its exit code.

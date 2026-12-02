@@ -38,10 +38,14 @@ pub struct Job {
 }
 
 impl Job {
-    /// Start `program args` with inherited stdio, cwd and environment. `opts` is ignored.
-    pub fn spawn(program: &Path, args: &[OsString], _opts: &LaunchOptions) -> Result<Job> {
-        let child =
-            Command::new(program).args(args).spawn().with_context(|| format!("cannot start {}", program.display()))?;
+    /// Start `program args` with inherited stdio, cwd and environment plus `opts.env`; the other
+    /// options are ignored.
+    pub fn spawn(program: &Path, args: &[OsString], opts: &LaunchOptions) -> Result<Job> {
+        let child = Command::new(program)
+            .args(args)
+            .envs(opts.env.iter().map(|(k, v)| (k, v)))
+            .spawn()
+            .with_context(|| format!("cannot start {}", program.display()))?;
         let root = ProcId { pid: child.id(), start_time: 0 };
         Ok(Job { child, root, exit_code: None })
     }
@@ -102,6 +106,18 @@ pub fn current_process() -> ProcId {
 
 pub fn is_alive(p: &ProcId) -> bool {
     p.pid == std::process::id()
+}
+
+/// Ancestry cannot be read here: a nested run is recognised only through `RIGSEM_JOB`, and
+/// `is_alive` cannot confirm another process, so nested runs keep the normal behaviour.
+pub fn ancestors() -> Vec<ProcId> {
+    Vec::new()
+}
+
+pub fn plain_command(program: &Path, args: &[OsString]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
 }
 
 pub fn resolve_program(name: &str) -> Option<PathBuf> {

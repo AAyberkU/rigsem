@@ -43,6 +43,8 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   leading space keeps Git Bash from rewriting a script that starts with `/`), from PowerShell
   `rigsem run -- pwsh -NoProfile -Command "a; b"`; on macOS use `rigsem run -- zsh -c "a && b"`
   (or `sh -c`), on Linux `rigsem run -- bash -c "a && b"` (or `sh -c`).
+- A `rigsem run` inside a running job (a script that calls it) runs inline under the parent's
+  reservation: no second reservation, no queue, no history row of its own.
 - rigsem exits with the job's exit code. The job's stdout and stderr pass through unchanged;
   rigsem's own lines start with `rigsem:` and go to stderr.
 - `--max-time 30m` (also `2h`, `1h30m`; `0` = none): stops the job if it runs longer, counted from
