@@ -69,6 +69,11 @@ impl KeepAwake {
         }
         Ok(KeepAwake { id })
     }
+
+    /// Release the assertion now (dropping the guard does the same).
+    pub fn release(self) {
+        drop(self);
+    }
 }
 
 impl Drop for KeepAwake {

@@ -5,7 +5,7 @@
 //! - `gpu`: GPU busy % and memory from IOKit (no root).
 //! - `probe`: machine snapshot (RAM, CPUs, the Apple GPU) and game detection.
 //! - `job`: spawning a child with soft background priorities and sampling its process tree.
-//! - `awake`: the power assertion that keeps the Mac awake while a job runs (opt-in).
+//! - `awake`: the power assertion that keeps the Mac awake while a job runs (on by default).
 //! - `doctor`: `rigsem doctor` checks and the GPU entry.
 //!
 //! Apple Silicon has one pool of unified memory, so the GPU is reported as an integrated
@@ -20,9 +20,9 @@ mod process;
 
 pub use awake::KeepAwake;
 pub use doctor::{doctor, list_gpus};
-pub use job::Job;
+pub use job::{Job, plain_command};
 pub use probe::Probe;
-pub use process::{current_process, ignore_ctrl_c, is_alive, resolve_program};
+pub use process::{ancestors, current_process, ignore_ctrl_c, is_alive, resolve_program};
 
 use std::ffi::CString;
 

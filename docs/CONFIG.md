@@ -60,12 +60,13 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 
 ## `[defaults]`
 
-The reservation for a job with no history and no estimate.
+The reservation for a job with no history and no estimate, and the optional run time limit.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `ram_mb` | `1024` | RAM to reserve. |
 | `cpu_threads` | `1` | CPU threads to reserve. |
+| `max_run_s` | `0` | Stop a job that runs longer than this many seconds, counted from when it starts (time in the queue does not count). rigsem stops the whole process tree (Linux and macOS: SIGTERM, up to 5 s to exit, then SIGKILL; Windows: `TerminateJobObject` at once), prints `rigsem: <kind> hit the max run time ..., stopped` and exits 124. `0` = no limit, which is the only behavior without this key. `rigsem run --max-time 30m` overrides it for one job (`--max-time 0` lifts it). A stopped run is not learned by the planner. Known gaps: on Linux and macOS a process that fully detached from the job (double fork plus `setsid`) is not found and keeps running, also with `linux.systemd_scope`; if rigsem itself is killed, the limit is gone. See DESIGN.md, "Maximum run time". |
 
 ## `[history]`
 
@@ -82,6 +83,7 @@ The reservation for a job with no history and no estimate.
 | `starvation_s` | `300` | After the oldest waiting job has waited this long, younger jobs may no longer pass it. |
 | `notify_every_s` | `60` | While waiting, print a progress line this often. `0` prints only the first line. |
 | `idle_admit_s` | `600` | When no rigsem job runs and the oldest waiting job has waited this long, start it even though the machine reports less free RAM or VRAM than it reserved (memory held by programs outside rigsem). The CPU, heavy-GPU-slot and game rules still apply. The job prints a note when it starts this way. `0` disables. |
+| `dedupe` | `false` | Same as `rigsem run --dedupe` on every run: a run identical to one that is already queued or running waits for it and exits with its exit code instead of starting again. Identical means the same kind, program, arguments and directory in a git repository with a clean working tree on the same commit (see [DESIGN.md](DESIGN.md), "Dedupe"). Only the exit code is shared, never the output. With the config key alone a job that cannot be shared runs without a message; with the flag rigsem says why. |
 
 ## `[sampling]`
 
@@ -135,17 +137,56 @@ Ignored on macOS and Linux.
 | --- | --- | --- |
 | `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
 
+Runaway limits, both **off by default**. Like `defaults.max_run_s` they are limits you ask for;
+without them rigsem stops no job for its memory or process count. These
+keys are machine-wide settings with no command-line flag. With one on, the job object caps the whole process tree (every descendant is in it, see `allow_breakaway`),
+which protects the PC from a leak or a fork bomb in a build, install or test run that grows until
+the machine freezes. When a limit is hit, the system refuses the allocation or the new process,
+rigsem ends the rest of the job, prints one line (it also shows with `--quiet`) and exits with code
+`125`:
+
+```
+rigsem: stopped npm:install: its processes reached the job memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it off)
+rigsem: stopped k: more than 50 processes were active in the job; raise windows.active_process_limit (0 turns it off)
+```
+
+`rigsem history` marks such a run `stopped (memory limit)` (JSON: `"limit_hit": "memory"` or
+`"processes"`), and the planner does not learn from it, because its peaks end where the limit cut
+the job off. The next run of the kind keeps the same reservation, so raise the limit or declare a
+larger `--ram`. With a maximum run time (`defaults.max_run_s`, `--max-time`) also set, the limit
+that fires first is the one reported: exit 124 and `timed out`, or exit 125 and `stopped (...
+limit)`, never both.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `memory_limit_factor` | `0.0` | The whole job may commit at most this many times its RAM reservation. `0` turns the limit off. The limit counts committed private memory (what the processes allocated, whether it sits in RAM or in the page file), not the working set the reservation is learned from. Commit is usually well above the working set (much more for CUDA and other GPU programs), so start with `3` or more. |
+| `memory_limit_min_mb` | `2048` | The factor limit is never lower than this, so a job with a small reservation (a first run with the 1 GB default) is not stopped. |
+| `memory_limit_max_mb` | `0` | Absolute ceiling for every job. `0` means none. It also works alone, with `memory_limit_factor = 0`, and it wins over the floor. |
+| `active_process_limit` | `0` | At most this many processes may be alive in the job at once. `0` turns the limit off. Build tools start many short-lived processes, so pick a number well above what your normal jobs use (a few hundred). |
+
+The memory limit is `max(reservation x factor, memory_limit_min_mb)`, then at most
+`memory_limit_max_mb` when that is set. For example `memory_limit_factor = 4` with a 2 GB
+reservation gives 8 GB, and with a 100 MB reservation gives the 2 GB floor. If rigsem cannot create
+or assign the job object, the job runs without the limits (fail open).
+
+The limits hold only inside the job object. Processes that leave it (children started with
+breakaway when `allow_breakaway` is on, packaged Microsoft Store apps) are neither limited nor
+stopped, although rigsem still measures them. A process that outlives the job's main program (a
+build server or daemon) stays in the job object and keeps its limits after rigsem exits; rigsem
+no longer watches it, so a hit then only makes that allocation or process start fail.
+
 ## `[macos]`
 
 Ignored on Windows and Linux.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `keep_awake` | `false` | Hold an IOKit power assertion (`PreventUserIdleSystemSleep`) while a job runs, so macOS does not idle-sleep the system in the middle of a build or encode. The display may still sleep. The assertion exists only between the job's start and its end and is listed by `pmset -g assertions` as `rigsem: <kind>`. `rigsem run --keep-awake` turns it on for one job. If the assertion cannot be created, rigsem prints one warning and runs the job anyway. It does not stop sleep that the user starts (lid closed on battery, Apple menu, power button). |
+| `keep_awake` | `true` | Hold an IOKit power assertion (`PreventUserIdleSystemSleep`) while a job runs, so macOS does not idle-sleep the system in the middle of a build or encode. It only prevents idle system sleep: the display may still sleep, and closing the lid, the Apple menu or the power button still put the Mac to sleep. The assertion exists only between the job's start and its end and is listed by `pmset -g assertions` as `rigsem: <kind>`. A job that hangs therefore keeps an open Mac awake, also on battery, until it ends: set a maximum run time (`defaults.max_run_s`, `--max-time`) or turn this off. `false` turns it off for every job; `rigsem run --no-keep-awake` turns it off for one job and `--keep-awake` on (the flag wins over this key). If the assertion cannot be created, rigsem prints one warning and runs the job anyway. A nested run that runs inline and a `--dedupe` duplicate that only waits take none of their own. |
 
 ## Example
 
-A gaming PC that shares its GPU with games, where agents may use more threads than cores:
+A gaming PC that shares its GPU with games, where agents may use more threads than cores
+(`[windows]` shows the runaway limits as an opt-in):
 
 ```toml
 [ram]
@@ -172,4 +213,9 @@ notify_every_s = 120
 [hook]
 extra_patterns = ['mytool\s+bake\b']
 ignore_patterns = ['^cargo\s+check\b']
+
+[windows]
+memory_limit_factor = 4.0
+memory_limit_max_mb = 24000
+active_process_limit = 400
 ```

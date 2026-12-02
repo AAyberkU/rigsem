@@ -49,11 +49,12 @@ fn gpu_load_check() -> Check {
     Check { name: "gpu-load".into(), ok: true, detail }
 }
 
-/// Informational: can rigsem hold a power assertion (`macos.keep_awake`)? Creates one and drops it.
+/// Informational: can rigsem hold a power assertion (`macos.keep_awake`, on by default)? Creates
+/// one and drops it.
 fn keep_awake_check() -> Check {
     let detail = match super::awake::KeepAwake::acquire("doctor") {
-        Ok(_) => "power assertions can be created (macos.keep_awake would work)".to_string(),
-        Err(e) => format!("power assertions cannot be created ({e:#}); macos.keep_awake would only warn"),
+        Ok(_) => "power assertions can be created (macos.keep_awake works)".to_string(),
+        Err(e) => format!("power assertions cannot be created ({e:#}); with macos.keep_awake jobs only warn"),
     };
     Check { name: "keep-awake".into(), ok: true, detail }
 }
