@@ -687,6 +687,7 @@ mod tests {
             avg_gpu_util: 71.0,
             gpu_heavy: true,
             gpu_measured: true,
+            vram_measured: true,
             overuse: true,
             limit_hit: None,
             timed_out: false,

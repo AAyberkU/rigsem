@@ -643,7 +643,11 @@ fn gpu_for_vram(vram_mb: u64) -> GpuClass {
 fn from_history(h: &[&RunRecord], headroom: f64) -> Resources {
     let headroom = headroom.max(0.0);
     let ram_p90 = p90(h.iter().map(|r| r.peak_ram_mb).collect(), u64::cmp);
-    let vram_p90 = p90(h.iter().map(|r| r.peak_vram_mb).collect(), u64::cmp);
+    // A run whose GPU memory could not be read counts with at least the VRAM it was planned with.
+    let vram_p90 = p90(
+        h.iter().map(|r| if r.vram_measured { r.peak_vram_mb } else { r.peak_vram_mb.max(r.planned.vram_mb) }).collect(),
+        u64::cmp,
+    );
     let cores_p90 = p90(h.iter().map(|r| r.avg_cores).collect(), f32::total_cmp);
     // A run whose GPU load was not measured votes with the class it was planned with.
     let heavy_runs =
@@ -1059,6 +1063,7 @@ mod tests {
             avg_gpu_util: util,
             gpu_heavy: heavy,
             gpu_measured: true,
+            vram_measured: true,
             overuse: false,
             limit_hit: None,
             timed_out: false,
@@ -1156,6 +1161,20 @@ mod tests {
         // The same numbers measured as 0 % teach None, as before.
         let measured_zero = RunRecord { gpu_measured: true, ..unmeasured(GpuClass::Heavy) };
         assert_eq!(class(&[measured_zero]), GpuClass::None);
+    }
+
+    /// A run whose GPU memory could not be read (NVML without process lists) teaches at least the
+    /// VRAM it was planned with, never 0 from the unread value.
+    #[test]
+    fn unmeasured_vram_keeps_the_planned_vram() {
+        let planned = Resources { vram_mb: 2048, gpu: GpuClass::Heavy, ..Resources::default() };
+        let unread = |peak| RunRecord { planned, vram_measured: false, ..run(100, peak, 1.0, 90.0, true) };
+        let vram = |h: &[RunRecord]| plan("k", &Declared::default(), h, &cfg()).resources.vram_mb;
+        assert_eq!(vram(&[unread(0)]), vram(&[run(100, 2048, 1.0, 90.0, true)]));
+        // What it did read still counts when it is more.
+        assert_eq!(vram(&[unread(4096)]), vram(&[run(100, 4096, 1.0, 90.0, true)]));
+        // Measured 0 still teaches 0.
+        assert_eq!(vram(&[RunRecord { vram_measured: true, ..unread(0) }]), 0);
     }
 
     /// A run rigsem stopped at a runaway limit ends where the limit cut it off; its peak is no plan.

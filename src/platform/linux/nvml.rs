@@ -41,7 +41,11 @@ struct PciInfo {
     bus_id: [c_char; 32],
 }
 
-/// `nvmlProcessInfo_t` as the `_v3` process queries fill it.
+/// `nvmlProcessInfo_t` (`nvmlProcessInfo_v2_t`) as the `_v3` and `_v2` process queries fill it.
+/// Every nvml.h that declares `_v2` (API 11, drivers from R450 on, the R470 legacy branch
+/// included) gives it these four fields; `_v3` (R510 on) takes the same struct. Only the
+/// unversioned query uses the shorter `nvmlProcessInfo_v1_t` (pid and memory), and rigsem does not
+/// call it.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct ProcessInfo {
@@ -117,8 +121,13 @@ fn load() -> Option<Api> {
             memory: as_fn::<MemoryFn>(sym(c"nvmlDeviceGetMemoryInfo")?),
             pci: as_fn::<PciFn>(sym(c"nvmlDeviceGetPciInfo_v3")?),
             driver_version: sym(c"nvmlSystemGetDriverVersion").map(|p| as_fn::<VersionFn>(p)),
-            compute_procs: sym(c"nvmlDeviceGetComputeRunningProcesses_v3").map(|p| as_fn::<ProcsFn>(p)),
-            graphics_procs: sym(c"nvmlDeviceGetGraphicsRunningProcesses_v3").map(|p| as_fn::<ProcsFn>(p)),
+            // Drivers before R510 (the 470 legacy branch) have no `_v3`; their `_v2` fills the same struct.
+            compute_procs: sym(c"nvmlDeviceGetComputeRunningProcesses_v3")
+                .or_else(|| sym(c"nvmlDeviceGetComputeRunningProcesses_v2"))
+                .map(|p| as_fn::<ProcsFn>(p)),
+            graphics_procs: sym(c"nvmlDeviceGetGraphicsRunningProcesses_v3")
+                .or_else(|| sym(c"nvmlDeviceGetGraphicsRunningProcesses_v2"))
+                .map(|p| as_fn::<ProcsFn>(p)),
             process_util: sym(c"nvmlDeviceGetProcessUtilization").map(|p| as_fn::<UtilFn>(p)),
         })
     }
@@ -290,7 +299,8 @@ impl Session {
     }
 
     /// GPU memory per PID on the GPU in `slot`, bytes. A process that shows up as both a compute
-    /// and a graphics client is counted once. None when NVML cannot list processes.
+    /// and a graphics client is counted once. None when NVML cannot list processes (neither list
+    /// function exists, or both fail): the memory is then unknown, not 0.
     pub fn process_memory(&self, slot: &str) -> Option<HashMap<u32, u64>> {
         let (dev, _) = self.device(slot)?;
         let lists = [self.api.compute_procs, self.api.graphics_procs];
@@ -340,7 +350,7 @@ impl Session {
     }
 }
 
-/// Call one of the `_v3` process list functions, growing the buffer when NVML asks for more.
+/// Call one of the `_v3` (or `_v2`) process list functions, growing the buffer when NVML asks for more.
 fn list_processes(f: ProcsFn, dev: Device) -> Option<Vec<ProcessInfo>> {
     let mut size = 64usize;
     for _ in 0..4 {
@@ -409,7 +419,10 @@ mod tests {
 
     #[test]
     fn struct_layouts_match_nvml_h() {
+        // nvmlProcessInfo_v2_t: pid, usedGpuMemory, gpuInstanceId, computeInstanceId (also `_v3`'s).
         assert_eq!(size_of::<ProcessInfo>(), 24);
+        assert_eq!(std::mem::offset_of!(ProcessInfo, used_gpu_memory), 8);
+        assert_eq!(std::mem::offset_of!(ProcessInfo, compute_instance_id), 20);
         assert_eq!(size_of::<UtilSample>(), 32);
         assert_eq!(size_of::<PciInfo>(), 68);
         assert_eq!(size_of::<Memory>(), 24);
