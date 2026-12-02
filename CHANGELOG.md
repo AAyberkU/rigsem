@@ -111,6 +111,13 @@ may change between minor versions; every such change is listed here.
 - macOS and Linux: without `HOME`, `rigsem run` did not start the job ("HOME is not set") even
   with both XDG variables set. `HOME` is now only needed when an XDG variable is not usable, and
   when it is missing, empty or relative the home directory comes from the user database.
+### Fixed
+
+- `install.sh` replaced a working rigsem with a binary that cannot run and still exited 0
+  ("rigsem: installed  at ..."). This happens on Raspberry Pi OS 32-bit on a Pi 4 or 5, whose
+  64-bit kernel reports `aarch64`. The script now runs the downloaded binary before it replaces
+  anything; when it does not run, nothing is installed, the script exits 1 and says so (and
+  names a 32-bit userland when that is the reason).
 
 ## [0.3.1] - 2026-11-30
 
