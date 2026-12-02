@@ -8,9 +8,9 @@ use super::process::os_version;
 use anyhow::{Context, Result};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-pub fn doctor() -> Vec<Check> {
+pub fn doctor(cfg: &crate::config::Config) -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check()];
-    let selected = gpu_checks(&mut checks);
+    let selected = gpu_checks(&mut checks, cfg.vram.adapter.as_deref());
     checks.push(pdh_adapter_check(selected.as_deref()));
     checks.push(pdh_process_check(selected.is_some()));
     checks.push(job_check());
@@ -52,7 +52,7 @@ fn ram_check() -> Check {
 }
 
 /// One check per adapter; returns the adapter id rigsem would manage by default.
-fn gpu_checks(checks: &mut Vec<Check>) -> Option<String> {
+fn gpu_checks(checks: &mut Vec<Check>, wanted: Option<&str>) -> Option<String> {
     let adapters = match gpu::list_gpus() {
         Ok(a) => a,
         Err(e) => {
@@ -64,7 +64,13 @@ fn gpu_checks(checks: &mut Vec<Check>) -> Option<String> {
         checks.push(check("gpu", Ok("no hardware GPU found; VRAM requests count as RAM".into())));
         return None;
     }
-    let selected = gpu::select(adapters.clone(), None).map(|g| g.adapter_id);
+    let chosen = gpu::select(adapters.clone(), wanted);
+    let selected = chosen.as_ref().map(|g| g.adapter_id.clone());
+    checks.extend(super::super::adapter_warning(
+        wanted,
+        adapters.iter().map(|a| a.name.as_str()),
+        chosen.as_ref().map(|g| g.name.as_str()),
+    ));
     for a in adapters {
         let kind = if a.integrated { "integrated" } else { "discrete" };
         let mark = if selected.as_deref() == Some(a.adapter_id.as_str()) { ", default" } else { "" };
@@ -119,7 +125,7 @@ fn job_check() -> Check {
 mod tests {
     #[test]
     fn doctor_reports() {
-        let checks = super::doctor();
+        let checks = super::doctor(&crate::config::Config::default());
         for c in &checks {
             eprintln!("{} {}: {}", if c.ok { "ok  " } else { "FAIL" }, c.name, c.detail);
         }

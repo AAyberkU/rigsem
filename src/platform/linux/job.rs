@@ -241,7 +241,9 @@ impl Job {
     /// Measure the tree. Memory is the summed PSS of the live members. CPU time counts every
     /// member that ever lived, without counting a child twice once its parent has reaped it
     /// (the parent's children time then holds it). With `with_gpu`, VRAM and GPU busy % of the
-    /// members on the selected GPU (NVML or DRM fdinfo); NaN busy % when it cannot be measured.
+    /// members on the selected GPU (NVML or DRM fdinfo); NaN busy % when it cannot be measured, or
+    /// while a sleeping NVIDIA GPU has not been awake since the job started (`gpu_asleep`), and
+    /// `vram_unmeasured` when the members' GPU memory cannot be read.
     pub fn sample(&mut self, with_gpu: bool) -> Result<JobSample> {
         let all = entries();
         let by_pid: HashMap<u32, &ProcessEntry> = all.iter().map(|e| (e.pid, e)).collect();
@@ -271,22 +273,24 @@ impl Job {
             seen.ppid = e.ppid;
         }
         // Members that vanished since the last sample: reaped by a tracked parent (fold their time
-        // into it) or by someone else (keep their last time).
+        // into it, see `fold_vanished`) or by someone else (keep their last time).
         let member_pids: HashSet<u32> = members.iter().map(|m| m.pid).collect();
-        let root_reaped = self.exit_code.is_some();
-        let root = self.root;
-        for (id, seen) in self.tracked.iter_mut().filter(|(id, s)| !s.gone && !members.contains(id)) {
-            seen.gone = true;
-            seen.folded = *id != root && (member_pids.contains(&seen.ppid) || (root_reaped && seen.ppid == root.pid));
+        let vanished: Vec<ProcId> =
+            self.tracked.iter().filter(|(id, s)| !s.gone && !members.contains(id)).map(|(id, _)| *id).collect();
+        let folded = fold_vanished(&vanished, &self.tracked, &member_pids, self.root, self.exit_code.is_some());
+        for (id, fold) in vanished.iter().zip(folded) {
+            if let Some(seen) = self.tracked.get_mut(id) {
+                (seen.gone, seen.folded) = (true, fold);
+            }
         }
         let mut cpu_ns: u64 = 0;
         for (id, seen) in &self.tracked {
             if seen.folded {
                 continue;
             }
-            cpu_ns += if *id == root { seen.cpu_ns.max(self.root_cpu_ns) } else { seen.cpu_ns };
+            cpu_ns += if *id == self.root { seen.cpu_ns.max(self.root_cpu_ns) } else { seen.cpu_ns };
         }
-        if !self.tracked.contains_key(&root) {
+        if !self.tracked.contains_key(&self.root) {
             cpu_ns += self.root_cpu_ns;
         }
         let mut memory = 0u64;
@@ -297,23 +301,67 @@ impl Job {
         }
         procs.sort_by_key(|p| p.pid);
         self.peak_memory = self.peak_memory.max(memory);
-        let (vram_dedicated_mb, gpu_util_percent) = match (&mut self.gpu, with_gpu) {
+        let (vram_mb, gpu_util_percent, gpu_asleep) = match (&mut self.gpu, with_gpu) {
             (Some(t), true) => {
                 let u = t.measure(&procs.iter().map(|p| p.pid).collect());
-                (u.vram_mb, u.busy_percent)
+                (u.vram_mb, u.busy_percent, u.asleep)
             }
-            _ => (0, 0.0),
+            _ => (Some(0), 0.0, false),
         };
         Ok(JobSample {
             procs,
             cpu_time_ms: cpu_ns / 1_000_000,
             working_set_mb: memory >> 20,
             peak_commit_mb: self.peak_memory >> 20,
-            vram_dedicated_mb,
+            vram_dedicated_mb: vram_mb.unwrap_or(0),
+            vram_unmeasured: vram_mb.is_none(),
             gpu_util_percent,
+            gpu_asleep,
             ..JobSample::default()
         })
     }
+}
+
+/// Which of the processes that vanished since the last sample have their CPU time in a tracked
+/// ancestor's children time already, in the order of `vanished`. One whose parent is still a
+/// member, or is the root rigsem itself reaped, was reaped by it. So was one whose parent vanished
+/// in the same interval and folds itself: a parent's children time includes the children time of
+/// the children it waited for, so a chain that ends between two samples (make → sh → gcc → as)
+/// reaches the surviving ancestor in full. Without that, each lower link would be added again with
+/// its last seen time. A process orphaned in that same interval (its parent exited first and init
+/// reaped it) cannot be told apart from a waited one; its last seen time is then left out, which
+/// undercounts that rare case instead of overcounting the common one.
+fn fold_vanished(
+    vanished: &[ProcId],
+    tracked: &HashMap<ProcId, Seen>,
+    member_pids: &HashSet<u32>,
+    root: ProcId,
+    root_reaped: bool,
+) -> Vec<bool> {
+    let by_pid: HashMap<u32, ProcId> = vanished.iter().map(|id| (id.pid, *id)).collect();
+    let reaped_by_ancestor = |ppid: u32| member_pids.contains(&ppid) || (root_reaped && ppid == root.pid);
+    vanished
+        .iter()
+        .map(|&start| {
+            let mut id = start;
+            // A chain of parents can be at most as long as the vanished set; the bound also stops a
+            // loop built from stale parent PIDs.
+            for _ in 0..=vanished.len() {
+                let Some(seen) = tracked.get(&id) else { return false };
+                if id == root {
+                    return false;
+                }
+                if reaped_by_ancestor(seen.ppid) {
+                    return true;
+                }
+                match by_pid.get(&seen.ppid) {
+                    Some(&parent) if parent != id => id = parent,
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .collect()
 }
 
 /// A plain child for a nested run (see `platform::plain_command`). rigsem ignores SIGINT while it
@@ -486,6 +534,69 @@ mod tests {
     }
 
     #[test]
+    fn cpu_time_of_a_chain_ending_together_is_counted_once() {
+        // root sh → sh mid.sh → sh leaf.sh → python (0.8 s CPU), like make → sh → gcc → as. The
+        // burner is sampled while it runs; then it and both shells above it end before the next
+        // sample. The root's children time holds all of it (each shell waited for its child), so
+        // the burner's and the leaf shell's last seen times must not be added on top.
+        let dir = std::env::temp_dir().join(format!("rigsem-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let burn = dir.join("burn.py");
+        std::fs::write(&burn, "import time\nt = time.process_time()\nwhile time.process_time() - t < 0.8: pass\n").unwrap();
+        // `; true` keeps bash from exec-ing the last command, which would shorten the chain.
+        std::fs::write(dir.join("leaf.sh"), format!("python3 '{}'; true\n", burn.display())).unwrap();
+        std::fs::write(dir.join("mid.sh"), format!("/bin/sh '{}'; true\n", dir.join("leaf.sh").display())).unwrap();
+        let mut job = sh(&format!("/bin/sh '{}'; sleep 1; true", dir.join("mid.sh").display()));
+        let root = job.root();
+        let mut chain = Vec::new();
+        for _ in 0..200 {
+            let s = job.sample(false).unwrap();
+            if s.procs.len() >= 4 && s.cpu_time_ms >= 400 {
+                chain = s.procs.into_iter().filter(|p| *p != root).collect();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(chain.len(), 3, "the chain was not sampled while the burner ran: {chain:?}");
+        // Wait without sampling until all three are reaped (gone from /proc, not zombies).
+        for _ in 0..500 {
+            if chain.iter().all(|p| !Path::new(&format!("/proc/{}", p.pid)).exists()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after = job.sample(false).unwrap().cpu_time_ms;
+        assert_eq!(wait_exit(&mut job), 0);
+        let last = job.sample(false).unwrap().cpu_time_ms;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(last >= 780, "{last} ms");
+        // Counted once: about 0.85 s. Twice would be 0.8 s plus the burner's last seen 0.4 s or more.
+        assert!(after < 1100 && last < 1100, "{after} ms, then {last} ms");
+    }
+
+    #[test]
+    fn vanished_chains_fold_into_the_surviving_ancestor() {
+        let id = |pid| ProcId { pid, start_time: u64::from(pid) };
+        let seen = |ppid| Seen { cpu_ns: 1, ppid, gone: false, folded: false };
+        let root = id(1);
+        // 1 (member) → 2 → 3 → 4 vanished together; 7 → 8 vanished, 7's parent 6 is not tracked
+        // (reaped elsewhere); 9 and 10 name each other as parent (stale PIDs).
+        let tracked: HashMap<ProcId, Seen> = [(2, 1), (3, 2), (4, 3), (7, 6), (8, 7), (9, 10), (10, 9)]
+            .into_iter()
+            .map(|(p, pp)| (id(p), seen(pp)))
+            .collect();
+        let vanished: Vec<ProcId> = [4, 3, 2, 8, 7, 9, 10].into_iter().map(id).collect();
+        let members: HashSet<u32> = [1].into();
+        let folded = fold_vanished(&vanished, &tracked, &members, root, false);
+        assert_eq!(folded, vec![true, true, true, false, false, false, false]);
+        // The root itself never folds; its children do once rigsem reaped it.
+        let tracked: HashMap<ProcId, Seen> = [(id(1), seen(99)), (id(2), seen(1)), (id(3), seen(2))].into();
+        let vanished = vec![id(1), id(2), id(3)];
+        assert_eq!(fold_vanished(&vanished, &tracked, &HashSet::new(), root, true), vec![false, true, true]);
+        assert_eq!(fold_vanished(&vanished, &tracked, &HashSet::new(), root, false), vec![false, false, false]);
+    }
+
+    #[test]
     fn child_runs_at_lower_cpu_and_io_priority() {
         let mut job = sh("sleep 2");
         assert_eq!(nice_of(job.root().pid), Some(own_nice().max(BACKGROUND_NICE)));
@@ -585,6 +696,30 @@ mod tests {
             }
         }
         assert_eq!(wait_exit(&mut job), 4);
+    }
+
+    #[test]
+    fn a_sleeping_gpu_makes_an_unmeasured_sample() {
+        use super::super::gpu::{Adapter, Vendor};
+        let root = std::env::temp_dir().join(format!("rigsem-job-pci-{}", std::process::id()));
+        let slot = "0000:7e:00.0";
+        std::fs::create_dir_all(root.join(slot).join("power")).unwrap();
+        std::fs::write(root.join(slot).join("power").join("runtime_status"), "suspended\n").unwrap();
+        let info = crate::types::GpuInfo {
+            name: "NVIDIA GPU 10DE:2860".into(),
+            adapter_id: format!("pci-{slot}"),
+            dedicated_total_mb: 0,
+            integrated: false,
+        };
+        let mut job = sh("sleep 2");
+        job.gpu = Some(Tracker::for_test(Adapter { info, slot: slot.into(), vendor: Vendor::Nvidia }, &root));
+        let s = job.sample(true).unwrap();
+        assert!(s.gpu_asleep && s.gpu_util_percent.is_nan() && s.vram_dedicated_mb == 0, "{s:?}");
+        // Without a GPU sample nothing is said about the GPU.
+        let s = job.sample(false).unwrap();
+        assert!(!s.gpu_asleep && s.gpu_util_percent == 0.0, "{s:?}");
+        assert_eq!(wait_exit(&mut job), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

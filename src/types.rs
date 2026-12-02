@@ -139,10 +139,24 @@ pub struct JobSample {
     /// Highest per-engine GPU utilisation summed over the members, 0-100. NaN: the platform cannot
     /// measure the job's own GPU load (the runner then leaves the GPU class unmeasured).
     pub gpu_util_percent: f32,
+    /// The platform could not read the members' GPU memory in this sample, so the 0 in
+    /// `vram_dedicated_mb` is not a measurement (the runner then records VRAM as unmeasured).
+    #[serde(default)]
+    pub vram_unmeasured: bool,
+    /// The job's GPU use is not measured yet: the GPU has slept since the job started (Linux: a
+    /// runtime-suspended laptop dGPU, which rigsem does not wake). `gpu_util_percent` is then NaN,
+    /// and the next measurement covers only the time since this sample. Always false on Windows
+    /// and macOS.
+    #[serde(default)]
+    pub gpu_asleep: bool,
 }
 
 fn measured_by_default() -> bool {
     true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// Current usage of a running lease, written to the ledger by its wrapper.
@@ -182,6 +196,11 @@ pub struct RunRecord {
     /// this field existed read as measured.
     #[serde(default = "measured_by_default")]
     pub gpu_measured: bool,
+    /// Every GPU sample read the job's GPU memory. When false, `peak_vram_mb` is only a lower
+    /// bound and planning takes at least the VRAM the run was planned with. Written only when
+    /// false, so records stay as they were where VRAM is always measured; missing reads as true.
+    #[serde(default = "measured_by_default", skip_serializing_if = "is_true")]
+    pub vram_measured: bool,
     /// The run used more than it reserved (beyond the warn tolerance) on any resource.
     pub overuse: bool,
     /// Set when rigsem stopped the job at an opt-in runaway limit (`windows.memory_limit_*`,

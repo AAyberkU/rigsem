@@ -5,7 +5,9 @@ use crate::config::{Config, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, DedupeEnqueue, Event, Ledger, NewTicket, Original, OriginalState, TicketId, TicketState};
 use crate::platform::{self, Job, LIMIT_EXIT_CODE, LaunchOptions, Probe};
-use crate::types::{Declared, GpuClass, JobSample, LimitKind, LiveUsage, Plan, ProcId, Resources, RunRecord};
+use crate::types::{
+    Declared, GpuClass, JobSample, LimitKind, LiveUsage, Plan, ProcId, Resources, RunRecord, SystemSnapshot,
+};
 use crate::{dedupe, format, nested, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
@@ -23,6 +25,12 @@ const MAX_COMMAND_CHARS: usize = 200;
 const REAP_WAIT: Duration = Duration::from_secs(5);
 /// Lower bound for configured intervals, so a zero in the config cannot spin a core.
 const MIN_INTERVAL_MS: u64 = 50;
+/// Waits before the memory-only samples of a job's first moments (cumulative 50, 150, 350 and
+/// 750 ms), as long as they come before the first full sample at `sampling.interval_ms`.
+/// Without them a job shorter than the interval is only sampled after its exit, when its
+/// processes are gone, and its run is learned as 0 MB.
+const EARLY_SAMPLES_MS: [u64; 4] = [50, 100, 200, 400];
+
 /// `--dedupe`: how long ledger calls may keep failing with a lock error (another process held
 /// the write lock past the busy timeout) before a duplicate gives up and runs the job itself.
 /// Without it a long lock would make every duplicate run the expensive job in parallel.
@@ -134,7 +142,7 @@ pub fn run(a: RunArgs) -> Result<i32> {
         }
     };
     let waited_ms = millis(enqueued.elapsed());
-    let gpu_present = gpu_present.unwrap_or_else(|| platform::list_gpus().is_ok_and(|g| !g.is_empty()));
+    let gpu_present = gpu_present.unwrap_or_else(listed_gpu);
 
     // Every process of the job knows which job it is inside (see `nested`). Passed to the child
     // only: rigsem's own environment stays untouched (other threads may read it).
@@ -307,6 +315,19 @@ fn load_config(paths: &Paths) -> Config {
     })
 }
 
+/// The waits of `EARLY_SAMPLES_MS` that end before `interval`.
+fn early_waits(interval: Duration) -> impl Iterator<Item = Duration> {
+    let interval = millis(interval);
+    EARLY_SAMPLES_MS
+        .into_iter()
+        .scan(0, |sum, d| {
+            *sum += d;
+            Some((d, *sum))
+        })
+        .take_while(move |&(_, sum)| sum < interval)
+        .map(|(d, _)| Duration::from_millis(d))
+}
+
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
@@ -402,7 +423,7 @@ impl Drop for Lease {
 struct Admission {
     /// The job had to wait at least once.
     waited: bool,
-    /// Whether the machine has a GPU (from the last snapshot), when known.
+    /// Whether the job's GPU is sampled (`gpu_present`), when known.
     gpu_present: Option<bool>,
     /// Started by the idle rule although real free memory was short, e.g.
     /// "only 3.1 GB RAM is free".
@@ -433,11 +454,11 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         let game = if defer_for_games { probe.detect_game(&rigsem_pids(ledger)?)? } else { None };
         match ledger.try_admit(id, &snap, game.as_deref(), cfg, now_ms(), &platform::is_alive)? {
             AdmitOutcome::Admitted => {
-                let gpu_present = Some(snap.gpu.is_some());
+                let gpu_present = Some(gpu_present(&snap, LISTED_GPU_COUNTS, listed_gpu));
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: None });
             }
             AdmitOutcome::AdmittedIdle { short } => {
-                let gpu_present = Some(snap.gpu.is_some());
+                let gpu_present = Some(gpu_present(&snap, LISTED_GPU_COUNTS, listed_gpu));
                 return Ok(Admission { waited: last_note.is_some(), gpu_present, idle_short: Some(short) });
             }
             AdmitOutcome::Waiting(info) => {
@@ -461,6 +482,21 @@ fn acquire(lease: &mut Lease, t: &NewTicket, cfg: &Config) -> Result<Admission> 
         }
         std::thread::sleep(poll);
     }
+}
+
+/// Linux leaves a sleeping NVIDIA dGPU out of the snapshot until it wakes (its memory size is
+/// unknown until then), and a job that starts GPU work wakes it. Windows and macOS put every GPU
+/// they list in the snapshot.
+const LISTED_GPU_COUNTS: bool = cfg!(target_os = "linux");
+
+fn listed_gpu() -> bool {
+    platform::list_gpus().is_ok_and(|g| !g.is_empty())
+}
+
+/// Whether the job's GPU is sampled: the snapshot shows a GPU, or, with `listed_counts` (Linux),
+/// `listed()` finds one that the snapshot left out.
+fn gpu_present(snap: &SystemSnapshot, listed_counts: bool, listed: impl FnOnce() -> bool) -> bool {
+    snap.gpu.is_some() || (listed_counts && listed())
 }
 
 /// The dedupe key of this job, or None when it cannot be shared. `say` prints why (one line).
@@ -611,9 +647,15 @@ fn monitor(
     let mut last_gpu: Option<u64> = None;
     let mut last_update = 0;
     let mut timed_out = false;
+    let mut early = early_waits(interval);
+    // The first full sample still comes at `interval` after the start: the early waits are
+    // taken off the first full wait.
+    let mut full_wait = interval.saturating_sub(early_waits(interval).sum());
     let code = loop {
+        let early_wait = early.next();
+        let base = early_wait.unwrap_or(full_wait);
         // Wake exactly when the limit is reached, not at the next sampling tick.
-        let wait = limit.map_or(interval, |l| interval.min(l.saturating_sub(started.elapsed())));
+        let wait = limit.map_or(base, |l| base.min(l.saturating_sub(started.elapsed())));
         if let Some(code) = job.wait_timeout(wait)? {
             break code;
         }
@@ -621,6 +663,14 @@ fn monitor(
             timed_out = true;
             break stop_tree(job, &plan.kind);
         }
+        if early_wait.is_some() {
+            // Memory only: CPU and GPU windows this short would be noise.
+            if let Ok(sample) = job.sample(false) {
+                meter.add_memory(&sample);
+            }
+            continue;
+        }
+        full_wait = interval;
         let t = millis(started.elapsed());
         let with_gpu = gpu_present && last_gpu.is_none_or(|g| t.saturating_sub(g) >= gpu_every);
         let Ok(sample) = job.sample(with_gpu) else { continue };
@@ -688,9 +738,18 @@ struct Meter {
     gpu_weighted: f64,
     gpu_ms: u64,
     last_gpu_t: u64,
+    /// A GPU sample could not read the job's GPU memory (its VRAM 0 was not a measurement).
+    vram_unmeasured: bool,
 }
 
 impl Meter {
+    /// Only the memory of a sample (the early samples of a job).
+    fn add_memory(&mut self, s: &JobSample) {
+        self.cur_ram_mb = s.working_set_mb;
+        self.peak_ram_mb = self.peak_ram_mb.max(s.working_set_mb);
+        self.peak_commit_mb = self.peak_commit_mb.max(s.peak_commit_mb);
+    }
+
     fn add(&mut self, s: &JobSample, t_ms: u64, with_gpu: bool) {
         self.cur_ram_mb = s.working_set_mb;
         self.peak_ram_mb = self.peak_ram_mb.max(s.working_set_mb);
@@ -707,8 +766,15 @@ impl Meter {
             self.cur_vram_mb = s.vram_dedicated_mb;
             self.peak_vram_mb = self.peak_vram_mb.max(s.vram_dedicated_mb);
             self.peak_shared_mb = self.peak_shared_mb.max(s.vram_shared_mb);
-            // NaN = the platform cannot measure this job's GPU load: leave the mean unmeasured.
-            if s.gpu_util_percent.is_finite() {
+            self.vram_unmeasured |= s.vram_unmeasured;
+            if s.gpu_asleep {
+                // A sleeping GPU (Linux laptop dGPU): not measured yet. The first measurement once
+                // it wakes covers only the time from here, so it is weighted from here, not from
+                // the start of the job.
+                self.last_gpu_t = t_ms;
+            } else if s.gpu_util_percent.is_finite() {
+                // NaN = the platform cannot measure this job's GPU load now: leave the mean alone;
+                // the next finite value covers the time since the last one.
                 let dt = t_ms.saturating_sub(self.last_gpu_t);
                 self.gpu_weighted += f64::from(s.gpu_util_percent) * dt as f64;
                 self.gpu_ms += dt;
@@ -807,6 +873,7 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
         gpu_heavy: m.gpu_ms > 0 && avg_gpu_util >= cfg.gpu.heavy_threshold_percent,
         // Only finite GPU samples add to gpu_ms (see Meter::add).
         gpu_measured: m.gpu_ms > 0,
+        vram_measured: !m.vram_unmeasured,
         overuse: w.overuse(),
         limit_hit: None,
         timed_out: false,
@@ -853,6 +920,8 @@ mod tests {
             vram_dedicated_mb: vram,
             vram_shared_mb: shared,
             gpu_util_percent: util,
+            vram_unmeasured: false,
+            gpu_asleep: false,
         }
     }
 
@@ -941,6 +1010,21 @@ mod tests {
     }
 
     #[test]
+    fn unmeasured_vram_is_recorded_as_unmeasured() {
+        let p = plan(Resources { ram_mb: 1024, vram_mb: 2048, cpu_threads: 1, gpu: GpuClass::Heavy });
+        let unread = JobSample { vram_unmeasured: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let mut m = Meter::default();
+        // A sample without GPU reading says nothing about VRAM either way.
+        m.add(&unread, 1000, false);
+        m.add(&sample(0, 100, 300, 0, 10.0), 2000, true);
+        assert!(run_record(&p, &m, &Warner::default(), &Config::default(), 2000, 0, 0).vram_measured);
+        m.add(&unread, 3000, true);
+        let rec = run_record(&p, &m, &Warner::default(), &Config::default(), 3000, 0, 0);
+        assert!(!rec.vram_measured);
+        assert_eq!(rec.peak_vram_mb, 300);
+    }
+
+    #[test]
     fn run_limit_prefers_the_flag_and_zero_means_none() {
         let mut cfg = Config::default();
         let with = |max_time_s| RunArgs { max_time_s, ..RunArgs::default() };
@@ -971,6 +1055,107 @@ mod tests {
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
         m.add(&sample(0, 100, 0, 0, 50.0), 3000, true);
         assert_eq!((m.gpu_ms, m.avg_gpu_util()), (3000, 50.0));
+    }
+
+    #[test]
+    fn a_sleeping_gpu_is_measured_from_when_it_wakes() {
+        let asleep = JobSample { gpu_asleep: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let mut m = Meter::default();
+        m.add(&asleep, 2000, true);
+        m.add(&asleep, 4000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (0, 0.0));
+        // Awake at 6000 ms: 80% over the 2000 ms since the last check, not over the whole 6000 ms.
+        m.add(&sample(0, 100, 1500, 0, 80.0), 6000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util(), m.peak_vram_mb), (2000, 80.0, 1500));
+        // A CPU-only sample in between does not move the GPU clock.
+        m.add(&sample(0, 100, 0, 0, 0.0), 7000, false);
+        // Asleep again after it was awake is a measured 0% (see the Linux tracker).
+        m.add(&sample(0, 100, 0, 0, 0.0), 8000, true);
+        assert_eq!(m.gpu_ms, 4000);
+        assert!((m.avg_gpu_util() - 40.0).abs() < 1e-4);
+        let p = plan(Resources { ram_mb: 1024, cpu_threads: 1, gpu: GpuClass::Heavy, ..Resources::default() });
+        assert!(run_record(&p, &m, &Warner::default(), &Config::default(), 8000, 0, 0).gpu_measured);
+
+        // A GPU that never wakes during the job leaves its GPU use unmeasured.
+        let mut never = Meter::default();
+        never.add(&asleep, 2000, true);
+        never.add(&asleep, 60_000, true);
+        let rec = run_record(&p, &never, &Warner::default(), &Config::default(), 61_000, 0, 0);
+        assert!(!rec.gpu_measured && !rec.gpu_heavy);
+        assert_eq!(rec.avg_gpu_util, 0.0);
+    }
+
+    #[test]
+    fn a_gpu_awake_without_a_value_then_asleep_stays_unmeasured() {
+        // What the Linux tracker gives when the GPU wakes but NVML has no value, then sleeps again.
+        let awake_nan = sample(0, 100, 0, 0, f32::NAN);
+        let asleep = JobSample { gpu_asleep: true, ..sample(0, 100, 0, 0, f32::NAN) };
+        let p = plan(Resources { ram_mb: 1024, cpu_threads: 1, gpu: GpuClass::Heavy, ..Resources::default() });
+        let mut m = Meter::default();
+        m.add(&asleep, 2000, true);
+        m.add(&awake_nan, 4000, true);
+        m.add(&awake_nan, 30_000, true);
+        m.add(&asleep, 32_000, true);
+        m.add(&asleep, 61_000, true);
+        let rec = run_record(&p, &m, &Warner::default(), &Config::default(), 61_000, 0, 0);
+        assert!(!rec.gpu_measured, "the heavy class is kept, not learned as 0 %");
+        // After a measurement: the unknown stretch is dropped, not averaged in as 0 %.
+        let mut m = Meter::default();
+        m.add(&sample(0, 100, 900, 0, 90.0), 2000, true);
+        m.add(&awake_nan, 20_000, true);
+        m.add(&asleep, 22_000, true);
+        m.add(&sample(0, 100, 900, 0, 90.0), 24_000, true);
+        assert_eq!((m.gpu_ms, m.avg_gpu_util()), (4000, 90.0));
+    }
+
+    #[test]
+    fn a_gpu_left_out_of_the_snapshot_is_sampled_on_linux_only() {
+        let snap = |gpu: bool| SystemSnapshot {
+            ram_total_mb: 16_000,
+            ram_available_mb: 8000,
+            logical_cpus: 8,
+            gpu: gpu.then(|| crate::types::GpuSnapshot {
+                info: crate::types::GpuInfo {
+                    name: "g".into(),
+                    adapter_id: "a".into(),
+                    dedicated_total_mb: 8188,
+                    integrated: false,
+                },
+                dedicated_used_mb: 0,
+            }),
+            power: Default::default(),
+        };
+        let unasked = || -> bool { panic!("list_gpus is not needed") };
+        assert!(gpu_present(&snap(true), true, unasked));
+        assert!(gpu_present(&snap(true), false, unasked));
+        // Linux: a sleeping NVIDIA dGPU is listed but not in the snapshot.
+        assert!(gpu_present(&snap(false), true, || true));
+        assert!(!gpu_present(&snap(false), true, || false));
+        // Windows and macOS: the snapshot decides, as before.
+        assert!(!gpu_present(&snap(false), false, unasked));
+        assert_eq!(LISTED_GPU_COUNTS, cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn early_samples_come_before_the_first_full_one() {
+        let ms = |i: u64| early_waits(Duration::from_millis(i)).map(millis).collect::<Vec<_>>();
+        assert_eq!(ms(1000), [50, 100, 200, 400]);
+        assert_eq!(ms(300), [50, 100]);
+        assert_eq!(ms(50), Vec::<u64>::new());
+        // What is left of the interval for the first full wait.
+        let left = |i: u64| millis(Duration::from_millis(i).saturating_sub(early_waits(Duration::from_millis(i)).sum()));
+        assert_eq!((left(1000), left(300), left(50)), (250, 150, 50));
+    }
+
+    #[test]
+    fn early_samples_only_count_memory() {
+        let mut m = Meter::default();
+        m.add_memory(&sample(900, 700, 600, 0, 99.0));
+        assert_eq!((m.peak_ram_mb, m.cur_ram_mb, m.peak_commit_mb), (700, 700, 710));
+        assert_eq!((m.cpu_time_ms, m.window_cores, m.peak_cores, m.peak_vram_mb, m.gpu_ms), (0, 0.0, 0.0, 0, 0));
+        // The job then exits: the sample after its exit sees no live process, the peak stays.
+        m.add(&sample(950, 0, 0, 0, 0.0), 400, false);
+        assert_eq!((m.peak_ram_mb, m.cur_ram_mb, m.cpu_time_ms), (700, 0, 950));
     }
 
     #[test]
