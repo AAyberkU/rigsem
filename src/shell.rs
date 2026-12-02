@@ -21,6 +21,14 @@ const KEYWORDS: &[&str] =
 /// commands, and is left out, unless a shell on that line reads it (`bash <<EOF`,
 /// `cat <<EOF | sh`): then its lines are commands. `<<` inside `((...))` is a shift.
 pub fn split_commands(cmd: &str) -> Vec<String> {
+    split_commands_at(cmd, 0)
+}
+
+/// How deep here-documents read by a shell are split again (`bash <<A` holding `bash <<B` ...);
+/// deeper bodies are skipped, so absurd nesting cannot overflow the stack.
+const MAX_HEREDOC_DEPTH: u8 = 8;
+
+fn split_commands_at(cmd: &str, depth: u8) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -78,9 +86,9 @@ pub fn split_commands(cmd: &str) -> Vec<String> {
                     flush(&mut cur, &mut out);
                     let line: String = chars[line_start..i].iter().collect();
                     let (end, bodies) = skip_heredoc_bodies(&chars, i + 1, &mut heredocs);
-                    if line_may_feed_a_shell(&line) {
+                    if depth < MAX_HEREDOC_DEPTH && line_may_feed_a_shell(&line) {
                         for (a, b) in bodies {
-                            out.extend(split_commands(&chars[a..b].iter().collect::<String>()));
+                            out.extend(split_commands_at(&chars[a..b].iter().collect::<String>(), depth + 1));
                         }
                     }
                     i = end - 1;
@@ -489,6 +497,18 @@ mod tests {
         assert_eq!(sp("cat > build.sh <<EOF\nmake\nEOF"), ["cat > build.sh <<EOF"]);
         assert_eq!(sp("tee run.sh <<EOF\nmake\nEOF"), ["tee run.sh <<EOF"]);
         assert_eq!(sp("python3 - <<EOF\nmake = 1\nEOF"), ["python3 - <<EOF"]);
+    }
+
+    #[test]
+    fn deeply_nested_here_documents_do_not_overflow() {
+        let nested = |n: usize| {
+            let open: String = (0..n).map(|i| format!("bash <<D{i}\n")).collect();
+            let close: String = (0..n).rev().map(|i| format!("D{i}\n")).collect();
+            format!("{open}cargo build\n{close}")
+        };
+        assert!(split_commands(&nested(3)).contains(&"cargo build".to_string()));
+        // Far deeper than any real line: the innermost bodies are skipped, nothing overflows.
+        assert!(!split_commands(&nested(5000)).contains(&"cargo build".to_string()));
     }
 
     #[test]
