@@ -7,6 +7,15 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Here-document bodies were read as commands. An agent writing a file with
+  `cat > NOTES.md <<'EOF'` whose text had a line `cargo build --release` got the heavy advice,
+  and with `bypassPermissions` the file write ran through `rigsem run --kind cargo:build`, could
+  wait in the queue, and taught `cargo:build` a run of almost nothing. The lines after a `<<`,
+  `<<'EOF'` or `<<-EOF` operator, up to the delimiter, are now skipped (a here-string `<<<`
+  and a shift such as `$((1<<4))` are not here-documents).
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

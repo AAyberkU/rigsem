@@ -16,12 +16,16 @@ const KEYWORDS: &[&str] =
 
 /// Split a command line into simple commands on `&&`, `||`, `;`, `|`, `&`, parentheses and
 /// newlines, outside quotes. Redirections such as `2>&1` and `&>` are not separators.
-/// Comments (`#` at the start of a word) are dropped.
+/// Comments (`#` at the start of a word) are dropped. The body of a here-document (`<<EOF`,
+/// `<<'EOF'`, `<<-EOF`: the lines after the operator's line, up to the delimiter) is input, not
+/// commands, and is left out.
 pub fn split_commands(cmd: &str) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
     let (mut single, mut double) = (false, false);
+    // Here-documents opened on the current line: (delimiter, strip leading tabs).
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -61,6 +65,16 @@ pub fn split_commands(cmd: &str) -> Vec<String> {
                         i += 1;
                     }
                 }
+                '<' if next == Some('<') && chars.get(i + 2) != Some(&'<') && !cur.ends_with('<') => {
+                    let (heredoc, end) = heredoc_operator(&chars, i);
+                    cur.extend(&chars[i..end]);
+                    heredocs.extend(heredoc);
+                    i = end - 1;
+                }
+                '\n' if !heredocs.is_empty() => {
+                    flush(&mut cur, &mut out);
+                    i = skip_heredoc_bodies(&chars, i + 1, &mut heredocs) - 1;
+                }
                 '\n' | '\r' | ';' | '(' | ')' => flush(&mut cur, &mut out),
                 '&' if next == Some('&') => {
                     flush(&mut cur, &mut out);
@@ -81,6 +95,71 @@ pub fn split_commands(cmd: &str) -> Vec<String> {
     }
     flush(&mut cur, &mut out);
     out
+}
+
+/// The `<<` operator at `chars[at]`: its delimiter (quotes removed) with whether `<<-` strips
+/// leading tabs, and the index after the delimiter word. A delimiter must start with a letter,
+/// `_` or a quote, so the shift in `$((1<<4))` is not taken for one.
+fn heredoc_operator(chars: &[char], at: usize) -> (Option<(String, bool)>, usize) {
+    let mut j = at + 2;
+    let strip_tabs = chars.get(j) == Some(&'-');
+    if strip_tabs {
+        j += 1;
+    }
+    while chars.get(j).is_some_and(|c| *c == ' ' || *c == '\t') {
+        j += 1;
+    }
+    let starts_word = chars.get(j).is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '\'' | '"' | '\\'));
+    if !starts_word {
+        return (None, at + 2);
+    }
+    let mut delim = String::new();
+    while let Some(&c) = chars.get(j) {
+        match c {
+            '\'' | '"' => {
+                j += 1;
+                while let Some(&q) = chars.get(j) {
+                    j += 1;
+                    if q == c {
+                        break;
+                    }
+                    delim.push(q);
+                }
+                continue;
+            }
+            '\\' => {
+                if let Some(&n) = chars.get(j + 1) {
+                    delim.push(n);
+                }
+                j += 2;
+                continue;
+            }
+            c if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')') => break,
+            c => delim.push(c),
+        }
+        j += 1;
+    }
+    let end = j.min(chars.len());
+    ((!delim.is_empty()).then_some((delim, strip_tabs)), end)
+}
+
+/// Skip the bodies of `heredocs` (in order) starting at `start`, the first line after the
+/// operators' line; returns the index of the first line after the last delimiter line.
+fn skip_heredoc_bodies(chars: &[char], start: usize, heredocs: &mut Vec<(String, bool)>) -> usize {
+    let mut pos = start;
+    for (delim, strip_tabs) in heredocs.drain(..) {
+        while pos < chars.len() {
+            let end = chars[pos..].iter().position(|&c| c == '\n').map_or(chars.len(), |p| pos + p);
+            let line: String = chars[pos..end].iter().collect();
+            let line = line.trim_end_matches('\r');
+            let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
+            pos = end + 1;
+            if line == delim {
+                break;
+            }
+        }
+    }
+    pos.min(chars.len())
 }
 
 fn flush(cur: &mut String, out: &mut Vec<String>) {
@@ -315,6 +394,30 @@ mod tests {
         );
         assert_eq!(split_commands("a\nb\r\nc"), ["a", "b", "c"]);
         assert_eq!(split_commands(r#"echo "x;y" ; z"#), [r#"echo "x;y""#, "z"]);
+    }
+
+    #[test]
+    fn here_document_bodies_are_not_commands() {
+        let sp = split_commands;
+        assert_eq!(sp("cat > NOTES.md <<'EOF'\n## Build\ncargo build --release\nEOF\nls"), ["cat > NOTES.md <<'EOF'", "ls"]);
+        assert_eq!(sp("cat <<EOF > a.txt && make\nmake -j8\nEOF"), ["cat <<EOF > a.txt", "make"]);
+        assert_eq!(
+            sp("python3 - <<\"PY\"\nimport os; os.system('make')\nPY\ncargo test"),
+            ["python3 - <<\"PY\"", "cargo test"]
+        );
+        // <<- strips leading tabs from the delimiter line; an unquoted body may hold a lone quote.
+        assert_eq!(
+            sp("if true; then\n\tcat <<-END\n\tdon't run make\n\tEND\nfi; go build"),
+            ["if true", "then", "cat <<-END", "fi", "go build"]
+        );
+        // Two on one line, read in order; CRLF line ends.
+        assert_eq!(sp("paste <<A <<B\r\n1\r\nA\r\n2\r\nB\r\nnpm test"), ["paste <<A <<B", "npm test"]);
+        // An unterminated body runs to the end.
+        assert_eq!(sp("cat <<EOF\ncargo build"), ["cat <<EOF"]);
+        // Not here-documents: a here-string, an arithmetic shift, `<<` inside quotes.
+        assert_eq!(sp("grep x <<< \"$v\"\nmake"), ["grep x <<< \"$v\"", "make"]);
+        assert_eq!(sp("echo $((1<<4))\nmake"), ["echo $", "1<<4", "make"]);
+        assert_eq!(sp("echo '<<EOF'\nmake"), ["echo '<<EOF'", "make"]);
     }
 
     #[test]
