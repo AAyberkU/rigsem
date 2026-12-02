@@ -323,9 +323,12 @@ fn monitor(
     let mut last_gpu: Option<u64> = None;
     let mut last_update = 0;
     let mut early = early_waits(interval);
+    // The first full sample still comes at `interval` after the start: the early waits are
+    // taken off the first full wait.
+    let mut full_wait = interval.saturating_sub(early_waits(interval).sum());
     let code = loop {
         let early_wait = early.next();
-        if let Some(code) = job.wait_timeout(early_wait.unwrap_or(interval))? {
+        if let Some(code) = job.wait_timeout(early_wait.unwrap_or(full_wait))? {
             break code;
         }
         if early_wait.is_some() {
@@ -335,6 +338,7 @@ fn monitor(
             }
             continue;
         }
+        full_wait = interval;
         let t = millis(started.elapsed());
         let with_gpu = gpu_present && last_gpu.is_none_or(|g| t.saturating_sub(g) >= gpu_every);
         let Ok(sample) = job.sample(with_gpu) else { continue };
@@ -582,6 +586,9 @@ mod tests {
         assert_eq!(ms(1000), [50, 100, 200, 400]);
         assert_eq!(ms(300), [50, 100]);
         assert_eq!(ms(50), Vec::<u64>::new());
+        // What is left of the interval for the first full wait.
+        let left = |i: u64| millis(Duration::from_millis(i).saturating_sub(early_waits(Duration::from_millis(i)).sum()));
+        assert_eq!((left(1000), left(300), left(50)), (250, 150, 50));
     }
 
     #[test]
