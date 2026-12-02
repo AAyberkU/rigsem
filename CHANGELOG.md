@@ -7,6 +7,12 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- A very large `history.headroom` (for example `1e30`) made the RAM plan wrap around to 64 MiB
+  (and panicked in debug builds) instead of staying very large. Plans now saturate at 1 EiB,
+  which the existing "larger than the machine, runs alone" rule handles.
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).

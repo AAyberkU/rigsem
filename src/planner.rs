@@ -475,8 +475,14 @@ fn scale(mb: u64, factor: f64) -> u64 {
     (mb as f64 * factor).ceil() as u64
 }
 
+/// The largest plan in MiB (1 EiB): far above any machine, and small enough that sums of a few
+/// reservations cannot overflow.
+const MAX_PLAN_MB: u64 = 1 << 40;
+
+/// Up to a multiple of `ROUND_MB`, at most `MAX_PLAN_MB`. A huge value (from a huge
+/// `history.headroom`) stays huge instead of wrapping to 0 and becoming 64 MiB.
 fn round_up(mb: u64) -> u64 {
-    mb.div_ceil(ROUND_MB) * ROUND_MB
+    mb.div_ceil(ROUND_MB).saturating_mul(ROUND_MB).min(MAX_PLAN_MB)
 }
 
 /// Parse sizes like "4G", "4GB", "512M", "1.5g", "800mb"; a bare number means GiB.
@@ -516,6 +522,13 @@ mod tests {
     fn k(cmd: &[&str]) -> String {
         let args: Vec<String> = cmd[1..].iter().map(|s| s.to_string()).collect();
         derive_kind(cmd[0], &args)
+    }
+
+    #[test]
+    fn huge_headroom_saturates_instead_of_wrapping() {
+        assert_eq!(round_up(1), ROUND_MB);
+        assert_eq!(round_up(u64::MAX), MAX_PLAN_MB);
+        assert_eq!(round_up(scale(200, 1e30)), MAX_PLAN_MB);
     }
 
     #[test]
