@@ -365,6 +365,37 @@ AMD Radeon 780M APU).
       so VRAM requests are charged to RAM.
     - Intel integrated GPUs (i915, xe at `00:02.0`) are listed as integrated with no dedicated
       memory. Discrete Intel GPUs are not listed yet.
+    - DRM fdinfo per client (`/proc/<pid>/fdinfo/<fd>` of open `/dev/dri` files), after the
+      kernel's `Documentation/gpu/drm-usage-stats.rst`; keys rigsem does not use are ignored.
+      Memory per region: `drm-resident-<region>`, else the deprecated `drm-memory-<region>`
+      (older amdgpu), else `drm-total-<region>`. VRAM is `vram` (amdgpu), `vram0` and `vram1`
+      (xe). GTT is `gtt` (amdgpu, xe; system memory mapped for the GPU), counted only on an
+      integrated adapter. Not counted: `cpu` (amdgpu) and `system` (xe), which hold buffers not
+      mapped for the GPU (TTM's system placement: evicted); xe's `stolen`, memory the firmware
+      reserves (outside `MemTotal` on an integrated GPU) that only the kernel allocates from;
+      `memory` (panfrost, msm); i915's `system0`, `local0`, `stolen-*` (i915 per-job memory reads
+      0, as in 0.3). Busy: `drm-engine-<e>` in ns (amdgpu, i915) over the wall time since the
+      previous sample. xe reports `drm-cycles-<e>` (busy cycles) and `drm-total-cycles-<e>` (the
+      device's GPU timestamp, the same for every client): per client the busy cycles since the
+      previous sample over the timestamp's advance times `drm-engine-capacity-<e>` (engines in the
+      class, 1 without the key, 0 read as 1), summed per class over the clients, busiest class,
+      capped at 100. The tracker keeps the device's newest timestamp per class from every sample;
+      a job's tracker starts with one read from the first readable client on the device when the
+      job starts (only the device's own `/dev/dri` nodes are read). A client seen for the first
+      time counts its cycles from 0 against that timestamp, so a job's first window is measured.
+      When no client on the device was readable at the start (only the compositor, which this user
+      cannot read, or none), the job's first client only gives the baseline: its first window is
+      NaN and a job shorter than two GPU samples (`sampling.gpu_interval_ms`, 2 s by default) gets
+      no GPU %. A known client missing a class in one sample (xe prints no cycles when it cannot
+      wake an engine) only gives the baseline and keeps its previous counts. A busy cycle count
+      lower than before is held at the larger value until the driver catches up; a timestamp that
+      did not advance measures nothing, one that went back (reset) starts a new baseline. An
+      engine with a ns time ignores its cycles (panfrost, msm report both); cycles without
+      `drm-total-cycles-<e>` (`drm-maxfreq-<e>` instead) are not used. With ns times
+      `drm-engine-capacity-<e>` (i915's video engines) is not applied, as in 0.3: a class's summed
+      time over the wall time is capped at 100, so one of two busy video engines reads 100 % on
+      i915 and 50 % on xe. Busy % is NaN when nothing is measurable. xe
+      support follows the kernel documentation and nvtop; it has not been run on Intel hardware.
     - A laptop dGPU that is asleep is not queried: its `power/runtime_status` is `suspended`, or
       `suspending`, `resuming` or `error` (querying it mid-transition could wake it again). Only
       `active`, `unsupported` or no such file (no runtime power management) count as awake.
@@ -466,10 +497,11 @@ AMD Radeon 780M APU).
   R510, such as the 470 legacy branch, only have `_v2`, which fills the same
   `nvmlProcessInfo_v2_t`) and per-process
   utilisation (`nvmlDeviceGetProcessUtilization`, busiest of SM, encoder and decoder); AMD and
-  Intel from DRM fdinfo of the members' open `/dev/dri` files (`drm-resident-vram`, plus GTT on
-  an integrated GPU; busiest `drm-engine-*` time over the wall time). Busy % is NaN when it
-  cannot be measured. When the members' GPU memory cannot be read (NVML does not start, or has
-  neither process list), the sample sets `vram_unmeasured` instead of reporting 0 VRAM; a
+  Intel from DRM fdinfo of the members' open `/dev/dri` files (VRAM regions, plus GTT on an
+  integrated GPU; busiest `drm-engine-*` time over the wall time, or on xe busiest
+  `drm-cycles-*` over `drm-total-cycles-*`; see GPU above). Busy % is NaN when it cannot be
+  measured. When the members' GPU memory cannot be read (NVML does not start, or has neither
+  process list), the sample sets `vram_unmeasured` instead of reporting 0 VRAM; a
   runtime-suspended GPU is used by nobody and reads a measured 0.
 - **Job::wait_timeout.** Non-blocking `wait4(WNOHANG)` every 20 ms. A normal exit gives its code,
   a death by signal gives 128 + signal.

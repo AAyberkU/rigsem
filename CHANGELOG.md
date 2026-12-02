@@ -9,6 +9,14 @@ may change between minor versions; every such change is listed here.
 
 ### Added
 
+- Linux: GPU use of jobs on Intel's `xe` driver (integrated GPUs). xe reports per-client engine
+  use in GPU cycles (`drm-cycles-<e>` over the GPU timestamp `drm-total-cycles-<e>`, divided by
+  `drm-engine-capacity-<e>`) and memory per region; before, an xe job's GPU % was unmeasured and
+  its GPU memory 0. On an integrated xe GPU `gtt` counts as GPU memory; the evicted `system`
+  region and the firmware's `stolen` memory do not. When no other client on the GPU is readable
+  as the job starts, a job's first GPU sample is unmeasured. Discrete Intel GPUs are still not
+  listed; the `vram0`/`vram1` parsing is ready for when they are. amdgpu and i915 read as before.
+  Written from the kernel's drm-usage-stats documentation; not tested on Intel hardware.
 - Optional maximum run time, by @Bilaxten in #15: `rigsem run --max-time <duration>` (for
   example `30m`, `2h`, `1h30m`; a bare number means seconds) and `[defaults] max_run_s`
   (seconds, `0` = no limit, the default) stop a job that runs too long, so a hung job (a test
