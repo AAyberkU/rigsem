@@ -460,32 +460,14 @@ mod tests {
             "memory_limit_max_mb = 0",
             "active_process_limit = 0",
         ] {
-            assert!(
-                text.contains(&format!(
-                    "{line}
-"
-                )),
-                "{line}: {text}"
-            );
+            assert!(text.contains(&format!("{line}\n")), "{line}: {text}");
         }
-        let w = Config::parse(
-            "[windows]
-memory_limit_factor = 4
-memory_limit_max_mb = 16000
-active_process_limit = 50
-",
-        )
-        .unwrap()
-        .windows;
+        let w =
+            Config::parse("[windows]\nmemory_limit_factor = 4\nmemory_limit_max_mb = 16000\nactive_process_limit = 50\n")
+                .unwrap()
+                .windows;
         assert_eq!((w.memory_limit_factor, w.memory_limit_max_mb, w.process_limit()), (4.0, 16000, Some(50)));
-        assert!(
-            Config::parse(
-                "[windows]
-memory_limit = 4
-"
-            )
-            .is_err()
-        );
+        assert!(Config::parse("[windows]\nmemory_limit = 4\n").is_err());
     }
 
     #[test]

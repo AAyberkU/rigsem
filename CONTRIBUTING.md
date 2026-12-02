@@ -11,8 +11,8 @@ maintainer develops on Windows with an NVIDIA GPU and cannot test other hardware
 
 - For anything larger than a small fix, open an issue first so we can agree on the approach.
 - Read [docs/DESIGN.md](docs/DESIGN.md). It is the spec: commands, output formats, admission rules.
-- Keep the principles: rigsem never kills, throttles or rejects a job (except the opt-in Windows
-  runaway limits, off by default), it fails open, and its output stays short.
+- Keep the principles: rigsem never kills a job unless you ask for a limit, never throttles or
+  rejects one, fails open, and keeps its output short.
 
 ## Build and test
 
@@ -59,9 +59,9 @@ exist. To add another system (for example FreeBSD):
    `current_process`, `is_alive`, `resolve_program`, `ignore_ctrl_c`, `list_gpus` and `doctor`.
 3. Switch the `cfg` lines in `src/platform/mod.rs` so your module is used on your OS and
    `unsupported.rs` stays the fallback for the rest.
-4. Keep it soft: lower priority only. Never kill, freeze or cap a job. (The Windows runaway
-   limits are the opt-in exception; `Job::limit_hit` is answered by every platform, `None` where
-   there are none.)
+4. Keep it soft: lower priority only. Never freeze a job, and never kill or cap one unless the
+   user asks for a limit (today only the opt-in Windows runaway limits; `Job::limit_hit` answers
+   `None` on platforms without them).
 
 Linux is done in `src/platform/linux/`: `/proc` for memory, CPU time and the process tree,
 `setpriority`, `ioprio_set` and `sched_setaffinity` for priority, NVML (via `dlopen`) and DRM fdinfo for

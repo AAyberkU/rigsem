@@ -42,10 +42,11 @@ packaged copy of the published source instead of `src` and silently run a stale 
 
 ## Invariants
 
-- **Never kill, suspend, throttle or reject a job.** No kill-on-close, no CPU-rate limit.
-  Waiting in the queue is the only lever. Overuse only warns. The one exception is the opt-in
-  Windows runaway limits (`windows.memory_limit_*`, `windows.active_process_limit`), off by
-  default; with none configured the job object carries no memory or process-count limit.
+- **Never kill a job unless the user asks for a limit; never suspend, throttle or reject one.**
+  No kill-on-close, no CPU-rate limit. Waiting in the queue is the only lever. Overuse only warns.
+  The limits are opt-in config keys, off by default: the Windows runaway limits
+  (`windows.memory_limit_*`, `windows.active_process_limit`); with none configured the job object
+  carries no memory or process-count limit.
 - **Fail open.** If the ledger or the platform layer fails, the job runs anyway with a warning.
   The hook prints nothing and exits 0 on any error.
 - **No stale locks.** A lease belongs to a live process (PID plus start time).

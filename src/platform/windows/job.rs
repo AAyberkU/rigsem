@@ -900,11 +900,10 @@ mod tests {
 
     #[test]
     fn process_limit_stops_a_job_that_starts_too_many_processes() {
-        // cmd.exe plus four pings, each running 20 s: the limit of 3 is passed at the third ping.
-        let (program, args) = cmd(&[
-            "/c",
-            "start /b ping -n 20 127.0.0.1 >nul & start /b ping -n 20 127.0.0.1 >nul &              start /b ping -n 20 127.0.0.1 >nul & start /b ping -n 20 127.0.0.1 >nul & ping -n 20 127.0.0.1 >nul",
-        ]);
+        // cmd.exe plus five pings, each running 20 s: the limit of 3 is passed at the third ping.
+        let ping = "start /b ping -n 20 127.0.0.1 >nul";
+        let script = format!("{ping} & {ping} & {ping} & {ping} & ping -n 20 127.0.0.1 >nul");
+        let (program, args) = cmd(&["/c", &script]);
         let opts = LaunchOptions { active_process_limit: Some(3), ..LaunchOptions::default() };
         let mut job = Job::spawn(&program, &args, &opts).unwrap();
         let started = Instant::now();

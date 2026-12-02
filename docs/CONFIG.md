@@ -135,8 +135,8 @@ Ignored on macOS and Linux.
 | --- | --- | --- |
 | `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
 
-Runaway limits, both **off by default**. rigsem never stops a job unless you turn one on. With one
-on, the job object caps the whole process tree (every descendant is in it, see `allow_breakaway`),
+Runaway limits, both **off by default**. rigsem never kills a job unless you ask for a limit. These
+keys are machine-wide settings with no command-line flag. With one on, the job object caps the whole process tree (every descendant is in it, see `allow_breakaway`),
 which protects the PC from a leak or a fork bomb in a build, install or test run that grows until
 the machine freezes. When a limit is hit, the system refuses the allocation or the new process,
 rigsem ends the rest of the job, prints one line (it also shows with `--quiet`) and exits with code
@@ -154,7 +154,7 @@ larger `--ram`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `memory_limit_factor` | `0.0` | The whole job may commit at most this many times its RAM reservation. `0` turns the limit off. The limit counts committed memory (what a process asked for, not only what is resident), which is usually above the working set the reservation is based on, so start with `3` or more. |
+| `memory_limit_factor` | `0.0` | The whole job may commit at most this many times its RAM reservation. `0` turns the limit off. The limit counts committed private memory (what the processes allocated, whether it sits in RAM or in the page file), not the working set the reservation is learned from. Commit is usually well above the working set (much more for CUDA and other GPU programs), so start with `3` or more. |
 | `memory_limit_min_mb` | `2048` | The factor limit is never lower than this, so a job with a small reservation (a first run with the 1 GB default) is not stopped. |
 | `memory_limit_max_mb` | `0` | Absolute ceiling for every job. `0` means none. It also works alone, with `memory_limit_factor = 0`, and it wins over the floor. |
 | `active_process_limit` | `0` | At most this many processes may be alive in the job at once. `0` turns the limit off. Build tools start many short-lived processes, so pick a number well above what your normal jobs use (a few hundred). |
@@ -163,6 +163,12 @@ The memory limit is `max(reservation x factor, memory_limit_min_mb)`, then at mo
 `memory_limit_max_mb` when that is set. For example `memory_limit_factor = 4` with a 2 GB
 reservation gives 8 GB, and with a 100 MB reservation gives the 2 GB floor. If rigsem cannot create
 or assign the job object, the job runs without the limits (fail open).
+
+The limits hold only inside the job object. Processes that leave it (children started with
+breakaway when `allow_breakaway` is on, packaged Microsoft Store apps) are neither limited nor
+stopped, although rigsem still measures them. A process that outlives the job's main program (a
+build server or daemon) stays in the job object and keeps its limits after rigsem exits; rigsem
+no longer watches it, so a hit then only makes that allocation or process start fail.
 
 ## Example
 

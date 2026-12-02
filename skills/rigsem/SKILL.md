@@ -8,8 +8,8 @@ when_to_use: Also use when the PC feels frozen, a build or model run waits in a 
 
 rigsem is a local resource semaphore for this PC. A job reserves CPU threads, RAM and VRAM,
 waits in a queue when the machine is full, runs at Below Normal priority, and its real usage is
-remembered for the next job of the same kind. It is soft: it never kills, throttles or rejects a
-job. A queued job only waits.
+remembered for the next job of the same kind. It is soft: it never throttles or rejects a job,
+and it never kills a job unless the user asked for a limit. A queued job only waits.
 
 ## When to use it
 
@@ -102,7 +102,8 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
 - Exit code 127: program not found. Exit 1 with `rigsem: error:`: rigsem could not start the job.
 - Exit code 125 with `rigsem: stopped ...` (Windows, only when the user turned on a runaway limit in
   `[windows]`): the job passed its memory or process limit and was ended. Do not re-run it unchanged;
-  tell the user, who can raise or remove the limit.
+  tell the user, who can raise or remove the limit. These keys are the user's machine-wide choice:
+  never change `memory_limit_*` or `active_process_limit` in the config yourself.
 
 ## Waiting jobs
 

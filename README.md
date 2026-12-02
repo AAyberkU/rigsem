@@ -5,9 +5,10 @@
 Below Normal priority (nice +10 on macOS and Linux), and its real usage is measured and remembered for the next job of the same
 kind.
 
-rigsem is **soft**: it never kills, throttles or rejects a job. Overuse only produces a warning.
-The one opt-in exception, off by default: Windows runaway limits that stop a job which leaks
-memory or forks without end ([docs/CONFIG.md](docs/CONFIG.md#windows)).
+rigsem is **soft**: it never throttles or rejects a job, and it never kills a job unless you ask
+for a limit. Overuse only produces a warning. On Windows you can turn on runaway limits (off by
+default) that stop a job which leaks memory or forks without end
+([docs/CONFIG.md](docs/CONFIG.md#windows)).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml/badge.svg)](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml)
@@ -91,8 +92,8 @@ The test is `python3 docs/research/load_test.py` (see its header).
 
 ## Principles
 
-1. **Soft.** Never kill, suspend, cap or refuse a job. Waiting in the queue is the only lever.
-   (Opt-in and off by default: Windows runaway limits end a job that leaks or forks without end.)
+1. **Soft.** Never suspend or refuse a job, and never kill one unless you ask for a limit (the
+   Windows runaway limits, off by default). Waiting in the queue is the only lever.
 2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
 3. **Learn.** Plans come from measured history first, your estimate second, safe defaults last.
 4. **Cheap.** One static exe, no daemon, zero idle cost. A running job costs one wrapper process
@@ -244,11 +245,11 @@ If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
 
 ## FAQ
 
-**Does it kill my jobs?** No. rigsem never kills, suspends, throttles or refuses a job. A job that
-uses more than it reserved only gets a warning, and the next run reserves the measured amount.
-Only if you turn on a Windows runaway limit (`memory_limit_factor`, `memory_limit_max_mb` or
-`active_process_limit`, all off by default) does rigsem end a job that passes it: one line
-`rigsem: stopped ...`, exit code 125, and the run is not learned.
+**Does it kill my jobs?** Not unless you ask for a limit. rigsem never suspends, throttles or
+refuses a job. A job that uses more than it reserved only gets a warning, and the next run reserves
+the measured amount. Only if you turn on a Windows runaway limit (`memory_limit_factor`,
+`memory_limit_max_mb` or `active_process_limit`, all off by default) does rigsem end a job that
+passes it: one line `rigsem: stopped ...`, exit code 125, and the run is not learned.
 
 **What does it cost?** No background service. While a job runs, one wrapper process polls once a
 second. Measured on a Ryzen 5 7500F with an RTX 5060 Ti (release build): the wrapper uses about

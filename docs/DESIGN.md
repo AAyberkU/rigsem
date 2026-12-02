@@ -3,10 +3,10 @@
 rigsem is a local resource semaphore for AI coding agents. Heavy jobs (builds, level generation,
 local AI models, video encodes) run through `rigsem run`. Each job reserves CPU threads, RAM and
 VRAM; when the machine is full the job waits in a queue until enough is free. rigsem never rejects,
-kills, suspends or throttles a job: overuse only produces a warning, and the measured peak is
-remembered so the next job of the same kind reserves the real number. The one exception is opt-in
-and off by default: on Windows, a configured runaway limit (see "Runaway limits") ends a job that
-leaks memory or forks without end.
+suspends or throttles a job, and it never kills a job unless you ask for a limit: overuse only
+produces a warning, and the measured peak is remembered so the next job of the same kind reserves
+the real number. The Windows runaway limits (see "Runaway limits") are such a limit: opt-in, off
+by default, they end a job that leaks memory or forks without end.
 
 The primary users are AI agents (Claude Code, Codex, Cursor, ...). Humans install it and can look
 at `rigsem status`. Output is short and factual so it costs agents few tokens; every command also
@@ -14,8 +14,9 @@ has `--json`.
 
 ## Principles
 
-1. **Soft.** Never kill, suspend, cap or refuse. Waiting in the queue is the only lever. Only
-   the opt-in Windows runaway limits (see "Runaway limits"; none is set by default) end a job.
+1. **Soft.** Never suspend or refuse a job, and never kill one unless you ask for a limit (the
+   Windows runaway limits, see "Runaway limits"; none is set by default). Waiting in the queue is
+   the only lever.
 2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
 3. **No stale locks.** A lease belongs to a live process; dead owners are cleaned up by whoever
    looks next.
@@ -118,9 +119,11 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   `.cmd`/`.bat` programs: Rust's `Command` runs them through cmd.exe with safe quoting.
 - **Runaway limits (opt-in).** `LaunchOptions { memory_limit_mb, active_process_limit }` come
   from `windows.memory_limit_mb(plan.ram_mb)` and `windows.process_limit()`; both default to
-  None and then nothing below happens. Set `JOB_OBJECT_LIMIT_JOB_MEMORY` (`JobMemoryLimit`, the
-  job-wide committed memory, bytes) and `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (`ActiveProcessLimit`)
-  through `JobObjectExtendedLimitInformation`, together with the other limits. The system makes
+  None and then nothing below happens. Set `JOB_OBJECT_LIMIT_JOB_MEMORY` (`JobMemoryLimit`, in
+  bytes: the private memory all processes of the job have committed together, whether it sits in
+  RAM or in the page file; not the working set the reservation is learned from) and
+  `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (`ActiveProcessLimit`) through
+  `JobObjectExtendedLimitInformation`, together with the other limits. The system makes
   the commit or the process creation fail by itself. To report it, associate the job with an I/O
   completion port (`JobObjectAssociateCompletionPortInformation`; created only when a limit is
   set; if that fails the limits still hold, only the message is lost). `wait_timeout` then waits
@@ -128,9 +131,13 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` (10) gives `LimitKind::Memory`,
   `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` (3) gives `LimitKind::Processes`. On the first message
   the job calls `TerminateJobObject(job, 125)`, because a program that catches a failed
-  allocation or a failed spawn would otherwise go on or retry forever. The kill is the only one
-  rigsem ever does and exists only for these two limits. On macOS, Linux and the stub `limit_hit`
-  always returns None.
+  allocation or a failed spawn would otherwise go on or retry forever. This is the only place
+  rigsem kills a job, and only because the user asked for the limit. The limits cover only the
+  job object: processes outside it (breakaway with `allow_breakaway`, packaged apps, the adopted
+  descendants) are neither limited nor ended. Processes that outlive the root stay in the
+  job and keep its limits after rigsem exits, but nobody reads the port any more, so a hit then
+  only fails the allocation or the process start. On macOS, Linux and the stub `limit_hit` always
+  returns None.
 - **Job::sample.** `QueryInformationJobObject`:
   `JobObjectBasicAccountingInformation` (total user + kernel time → `cpu_time_ms`),
   `JobObjectExtendedLimitInformation.PeakJobMemoryUsed` (→ `peak_commit_mb`),
@@ -672,6 +679,6 @@ call. Target run time under 30 ms.
 ## Out of scope for 0.1
 
 Other operating systems (the stub fails open: `rigsem run` runs the job as a plain child process
-without a reservation, prints one warning line and exits with the child's code), an MCP server, killing or throttling of any kind (except the opt-in Windows runaway limits), GPU clock
+without a reservation, prints one warning line and exits with the child's code), an MCP server, throttling of any kind, killing a job without a limit the user asked for, GPU clock
 or power control, multi-GPU reservations (one adapter is managed), a GUI. Runaway limits exist for Windows only; Linux
 (cgroup `memory.max`, `pids.max`) and macOS are follow-ups.
