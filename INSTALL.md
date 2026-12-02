@@ -3,7 +3,7 @@
 Follow these steps on Windows 10 or 11, on macOS (Apple Silicon; see "macOS" below) or on Linux (see "Linux" below). They need no admin rights. Tell the user in one or two
 sentences what rigsem is first: a local queue that lets heavy jobs (builds, local AI models,
 encodes) from several agents share the PC's CPU, RAM and VRAM without freezing it. It never kills
-or throttles anything.
+a job unless the user asks for a limit, and never throttles anything.
 
 ## 1. Check for an existing install
 
