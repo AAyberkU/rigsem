@@ -134,6 +134,13 @@ may change between minor versions; every such change is listed here.
   when none of its processes were left, so it was learned as 0 MB of RAM and the next run of its
   kind reserved 64 MiB, however much it really used. Its memory is now also read at 50, 150, 350
   and 750 ms. Example: a 0.4 s job holding a 200 MB buffer was learned as 0 MB, now 200 MB.
+### Fixed
+
+- `bash build.sh -c release` was read as `bash -c release`: a `-c` anywhere in the arguments
+  made the next word the script, so the kind was `release` (`bash ./train.sh -c cfg/big.yaml`
+  gave `big.yaml`). Like the shell, rigsem now reads options only up to the first other word,
+  so these are `bash:build.sh` and `bash:train.sh`. Options after `-c` are skipped as well:
+  `bash -c -e 'cargo build'` is `cargo:build` and seen by the hook (was kind `-e`).
 
 ## [0.3.1] - 2026-11-30
 

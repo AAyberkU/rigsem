@@ -245,10 +245,7 @@ pub fn program_stem(p: &str) -> String {
 pub fn shell_script(words: &[String]) -> Option<String> {
     let (first, args) = words.split_first()?;
     match program_stem(first).as_str() {
-        "bash" | "sh" | "zsh" | "dash" | "ksh" => {
-            let pos = args.iter().position(|a| is_posix_c_flag(a))?;
-            args.get(pos + 1).cloned()
-        }
+        "bash" | "sh" | "zsh" | "dash" | "ksh" => posix_c_script(args),
         "cmd" => {
             let pos = args.iter().position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"))?;
             non_empty(args[pos + 1..].join(" "))
@@ -272,9 +269,31 @@ fn non_empty(s: String) -> Option<String> {
     (!s.trim().is_empty()).then_some(s)
 }
 
-/// `-c`, `-lc`, `-ec`, ... (a short-option cluster containing `c`).
-fn is_posix_c_flag(a: &str) -> bool {
-    a.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.contains('c') && f.chars().all(|c| c.is_ascii_alphabetic()))
+/// The script of `sh [options] -c <script>`. Options end at the first word that is not one
+/// (`bash build.sh -c release` runs `build.sh` with the arguments `-c release`), `-c` may come in
+/// a cluster (`-lc`, `-ec`), `-o`/`+o`/`-O`/`+O`, `--rcfile`/`--init-file` and zsh's
+/// `--emulate` take the next word, and the script is the first word after the options
+/// (`bash -c -e 'make'`).
+fn posix_c_script(args: &[String]) -> Option<String> {
+    let mut has_c = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" || a == "-" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            i += if matches!(long, "rcfile" | "init-file" | "emulate") { 2 } else { 1 };
+            continue;
+        }
+        let Some(cluster) = a.strip_prefix('-').or_else(|| a.strip_prefix('+')) else { break };
+        if cluster.is_empty() || !cluster.chars().all(|c| c.is_ascii_alphabetic()) {
+            break;
+        }
+        has_c |= a.starts_with('-') && cluster.contains('c');
+        i += if cluster.contains(['o', 'O']) { 2 } else { 1 };
+    }
+    if has_c { args.get(i).cloned() } else { None }
 }
 
 /// PowerShell accepts any unambiguous prefix of a parameter name, with `-` or `/`.
@@ -367,6 +386,18 @@ mod tests {
         assert_eq!(s(&["bash", "-lc", "make all"]).as_deref(), Some("make all"));
         assert_eq!(s(&["/usr/bin/sh", "-o", "pipefail", "-c", "x"]).as_deref(), Some("x"));
         assert_eq!(s(&["bash", "build.sh"]), None);
+        // `-c` after the script file is the script's own argument.
+        assert_eq!(s(&["bash", "build.sh", "-c", "release"]), None);
+        assert_eq!(s(&["bash", "./train.sh", "-c", "cfg/big.yaml"]), None);
+        // Options after `-c` come before the script.
+        assert_eq!(s(&["bash", "-c", "-e", "cargo build"]).as_deref(), Some("cargo build"));
+        assert_eq!(s(&["bash", "-euo", "pipefail", "-c", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["bash", "+o", "histexpand", "-O", "extglob", "-c", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["bash", "--norc", "--rcfile", "x.rc", "-lc", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["sh", "-c", "--", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["zsh", "--emulate", "sh", "-c", "cargo build"]).as_deref(), Some("cargo build"));
+        assert_eq!(s(&["sh", "-c"]), None);
+        assert_eq!(s(&["sh", "-e", "script.sh"]), None);
         assert_eq!(s(&["cmd.exe", "/d", "/C", "npm", "run", "build"]).as_deref(), Some("npm run build"));
         assert_eq!(s(&["pwsh", "-NoProfile", "-c", "cargo", "test"]).as_deref(), Some("cargo test"));
         let enc = encode_ps("dotnet build 'x y'");
