@@ -22,6 +22,18 @@ pub fn dur(ms: u64) -> String {
     }
 }
 
+/// A configured limit as typed: `45s`, `30m`, `2h`, `1h30m`, `1d`.
+pub fn limit(secs: u64) -> String {
+    let (d, h, m, s) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60, secs % 60);
+    let mut out = String::new();
+    for (n, unit) in [(d, 'd'), (h, 'h'), (m, 'm'), (s, 's')] {
+        if n > 0 {
+            out.push_str(&format!("{n}{unit}"));
+        }
+    }
+    if out.is_empty() { "0s".into() } else { out }
+}
+
 /// Time since `then_ms`, coarse: `40s`, `12m`, `3h`, `2d`.
 pub fn ago(now_ms: i64, then_ms: i64) -> String {
     let s = (now_ms - then_ms).max(0) / 1000;
@@ -88,6 +100,16 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits() {
+        assert_eq!(limit(0), "0s");
+        assert_eq!(limit(2), "2s");
+        assert_eq!(limit(1800), "30m");
+        assert_eq!(limit(7200), "2h");
+        assert_eq!(limit(5400), "1h30m");
+        assert_eq!(limit(90_061), "1d1h1m1s");
+    }
 
     #[test]
     fn gigabytes() {

@@ -70,6 +70,41 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
 const TRIVIAL: &[&str] =
     &["cd", "pushd", "popd", "export", "set", "source", ".", "echo", "true", "false", ":", "set-location", "sl"];
 
+/// Not the work either, when written bare (`./test` is a program): tests (`[ -f x ]`, `[[ ]]`,
+/// `test`, `read` in `while read`), the shell words that open a simple command once the line
+/// is split (`for f in ...`, `case x in`, `done`, `fi`, `esac`), and the flow and setup of a
+/// script (`|| exit 1`, `|| continue`, `sleep 1` in a wait loop, `local x`).
+const SHELL_WORDS: &[&str] = &[
+    "[", "[[", "]]", "test", "read", "for", "select", "case", "done", "fi", "esac", "exit", "return", "continue", "break",
+    "shift", "wait", "trap", "sleep", "local", "declare", "typeset", "readonly", "unset",
+];
+
+/// `i+=2`, `n*=3`, `x-=1` (arithmetic in a `for ((...))` header).
+fn compound_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(lhs, _)| {
+        let name = lhs.trim_end_matches(['+', '-', '*', '/', '%']);
+        name.len() + 1 == lhs.len()
+            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A piece of a line that is not a command: the rest of a `[[ a && b ]]` test after the split
+/// (`-f b ]]`, `$x == b ]]`), or a part of a C-style `for ((i=0; i<3; i++))` header.
+fn is_test_or_arithmetic_piece(w: &[String]) -> bool {
+    let first = w[0].as_str();
+    let step = first
+        .strip_suffix("++")
+        .or_else(|| first.strip_suffix("--"))
+        .or_else(|| first.strip_prefix("++"))
+        .or_else(|| first.strip_prefix("--"));
+    first.starts_with('-')
+        || first.contains(['<', '>'])
+        || w.last().is_some_and(|l| l == "]]")
+        || (w.len() == 1 && step.is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_')))
+        || (w.len() == 1 && compound_assignment(first))
+}
+
 /// Derive a stable kind from a command line, e.g.
 /// `cargo build --release` -> "cargo:build", `python tools/gen_level.py --n 3` -> "python:gen_level.py",
 /// `C:\x\ffmpeg.exe -i a.mp4 b.webm` -> "ffmpeg", `bash -c "npm run build && x"` -> "npm:run:build".
@@ -182,7 +217,13 @@ fn kind_from_shell_at(command: &str, heavy: &[Regex], depth: u8) -> String {
     let chosen = cmds
         .iter()
         .find(|w| matches_heavy(w, heavy))
-        .or_else(|| cmds.iter().find(|w| !TRIVIAL.contains(&program_stem(&w[0]).as_str())))
+        .or_else(|| {
+            cmds.iter().find(|w| {
+                !TRIVIAL.contains(&program_stem(&w[0]).as_str())
+                    && !SHELL_WORDS.contains(&w[0].as_str())
+                    && !is_test_or_arithmetic_piece(w)
+            })
+        })
         .or_else(|| cmds.first());
     match chosen {
         Some(words) => kind_of(words, MAX_DEPTH),
@@ -422,12 +463,21 @@ pub fn measured_almost_nothing(r: &RunRecord) -> bool {
         && !(r.gpu_measured && r.avg_gpu_util >= GPU_USE_PERCENT)
 }
 
+/// A run the planner does not learn from: one rigsem stopped at its maximum run time (it
+/// shows how far a hung job got, not what the work needs), one rigsem stopped at a runaway
+/// limit (`limit_hit`: its peaks end where the limit cut it off) or one that measured almost
+/// nothing.
+pub fn ignored_by_planner(r: &RunRecord) -> bool {
+    r.timed_out || r.limit_hit.is_some() || measured_almost_nothing(r)
+}
+
 /// Build the plan from the declaration, the kind's recent runs (newest first) and the config.
-/// Runs that measured almost nothing (`measured_almost_nothing`) are left out; when no other run
-/// is in the window, the plan comes from the declaration or the defaults.
+/// Runs the planner ignores (`ignored_by_planner`: timed out, stopped at a runaway limit, or
+/// measured almost nothing) are left out; when no other run is in the window, the plan comes
+/// from the declaration or the defaults.
 pub fn plan(kind: &str, declared: &Declared, history: &[RunRecord], cfg: &Config) -> Plan {
     let window = (cfg.history.window.max(1) as usize).min(history.len());
-    let history: Vec<&RunRecord> = history[..window].iter().filter(|r| !measured_almost_nothing(r)).collect();
+    let history: Vec<&RunRecord> = history[..window].iter().filter(|r| !ignored_by_planner(r)).collect();
     let measured = (!history.is_empty()).then(|| from_history(&history, cfg.history.headroom));
     let n = history.len() as u32;
     let anything_declared =
@@ -515,8 +565,14 @@ fn scale(mb: u64, factor: f64) -> u64 {
     (mb as f64 * factor).ceil() as u64
 }
 
+/// The largest plan in MiB (1 EiB): far above any machine, and small enough that sums of a few
+/// reservations cannot overflow.
+const MAX_PLAN_MB: u64 = 1 << 40;
+
+/// Up to a multiple of `ROUND_MB`, at most `MAX_PLAN_MB`. A huge value (from a huge
+/// `history.headroom`) stays huge instead of wrapping to 0 and becoming 64 MiB.
 fn round_up(mb: u64) -> u64 {
-    mb.div_ceil(ROUND_MB) * ROUND_MB
+    mb.div_ceil(ROUND_MB).saturating_mul(ROUND_MB).min(MAX_PLAN_MB)
 }
 
 /// Parse sizes like "4G", "4GB", "512M", "1.5g", "800mb"; a bare number means GiB.
@@ -540,6 +596,45 @@ pub fn parse_size_mb(s: &str) -> Result<u64, String> {
     Ok(mb as u64)
 }
 
+/// Parse a duration in seconds: "90", "45s", "30m", "2h", "1d", "1.5h" or a mix such as
+/// "1h30m". A bare number means seconds (like `timeout`). `0` is allowed and means no limit.
+pub fn parse_duration_s(s: &str) -> Result<u64, String> {
+    let err = || format!("invalid duration '{s}' (use e.g. 90s, 30m, 2h or 1h30m; 0 means no limit)");
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Err(err());
+    }
+    let mut total = 0.0_f64;
+    let mut parts = 0;
+    let mut rest = t.as_str();
+    while !rest.is_empty() {
+        let split = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        let (num, tail) = rest.split_at(split);
+        let value: f64 = num.parse().map_err(|_| err())?;
+        let unit_end = tail.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(tail.len());
+        let (unit, next) = tail.split_at(unit_end);
+        let factor = match unit.trim() {
+            "" | "s" | "sec" | "secs" => 1.0,
+            "m" | "min" | "mins" => 60.0,
+            "h" | "hr" | "hrs" => 3600.0,
+            "d" | "day" | "days" => 86_400.0,
+            _ => return Err(err()),
+        };
+        // A bare number is only valid on its own: "1h30" (or "0h30") is a typo.
+        if unit.is_empty() && parts > 0 {
+            return Err(err());
+        }
+        parts += 1;
+        total += value * factor;
+        rest = next;
+    }
+    let secs = total.ceil();
+    if !secs.is_finite() || secs < 0.0 || secs > 3.0e9 {
+        return Err(err());
+    }
+    Ok(secs as u64)
+}
+
 pub fn parse_gpu_class(s: &str) -> Result<GpuClass, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "none" => Ok(GpuClass::None),
@@ -556,6 +651,48 @@ mod tests {
     fn k(cmd: &[&str]) -> String {
         let args: Vec<String> = cmd[1..].iter().map(|s| s.to_string()).collect();
         derive_kind(cmd[0], &args)
+    }
+
+    #[test]
+    fn huge_headroom_saturates_instead_of_wrapping() {
+        assert_eq!(round_up(1), ROUND_MB);
+        assert_eq!(round_up(u64::MAX), MAX_PLAN_MB);
+        assert_eq!(round_up(scale(200, 1e30)), MAX_PLAN_MB);
+    }
+
+    #[test]
+    fn durations_parse() {
+        let ok = |s: &str| parse_duration_s(s).unwrap();
+        assert_eq!(ok("90"), 90);
+        assert_eq!(ok("45s"), 45);
+        assert_eq!(ok("30m"), 1800);
+        assert_eq!(ok("2h"), 7200);
+        assert_eq!(ok("1d"), 86_400);
+        assert_eq!(ok("1.5h"), 5400);
+        assert_eq!(ok("1h30m"), 5400);
+        assert_eq!(ok(" 30M "), 1800);
+        assert_eq!(ok("0"), 0);
+        assert_eq!(ok("0.2s"), 1);
+        for bad in ["", "m", "soon", "-5m", "5x", "1h30", "0h30", "1..5h", "99999999999999d"] {
+            assert!(parse_duration_s(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn timed_out_runs_are_not_learned() {
+        let real = run(800, 0, 1.0, 0.0, false);
+        let stuck = RunRecord { timed_out: true, wall_ms: 1_800_000, ..run(9000, 0, 6.0, 0.0, false) };
+        assert!(ignored_by_planner(&stuck));
+        assert!(!ignored_by_planner(&real));
+        let d = Declared { ram_mb: Some(2048), ..Default::default() };
+        // Only timed-out runs: the declaration, never the hung job's numbers.
+        let p = plan("k", &d, &[stuck.clone(), stuck.clone()], &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::Declared, 0));
+        assert_eq!(p.resources.ram_mb, 2048);
+        // Mixed: only the real run counts.
+        let p = plan("k", &Declared::default(), &[stuck.clone(), real, stuck], &cfg());
+        assert_eq!((p.source, p.runs_used), (PlanSource::History, 1));
+        assert!(p.resources.ram_mb < 2000, "{:?}", p.resources);
     }
 
     #[test]
@@ -685,6 +822,36 @@ mod tests {
     }
 
     #[test]
+    fn kinds_skip_tests_and_shell_control_words() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s("if [ -d out ]; then ./render.sh; fi"), "render.sh");
+        assert_eq!(s("[ -f scene.blend ] && ./bake.sh"), "bake.sh");
+        assert_eq!(s("[[ -n $X ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("test -d out && ./gen.sh"), "gen.sh");
+        assert_eq!(s("for f in *.png; do magick \"$f\" \"$f.webp\"; done"), "magick");
+        assert_eq!(s("while read -r f; do magick \"$f\" x.webp; done < list.txt"), "magick");
+        assert_eq!(s("case $1 in build) ./b.sh;; esac"), "b.sh");
+        assert_eq!(k(&["sh", "-c", "if [ -d out ]; then ./render.sh; fi"]), "render.sh");
+        // With nothing else on the line the first command still names it.
+        assert_eq!(s("[ -f x ]"), "[");
+        assert_eq!(s("for i in 1 2; do echo $i; done"), "for");
+        // A program that is only named like one still counts.
+        assert_eq!(s("cd build && ./test --all"), "test");
+        // `[[ ]]` with `&&`/`||` inside, guards, wait loops and C-style for headers.
+        assert_eq!(s("[[ -f a && -f b ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("[[ $x == a || $x == b ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("if [[ -n $A && -n $B ]]; then ./gen.sh; fi"), "gen.sh");
+        assert_eq!(s("[ -f out/a ] || exit 1; ./gen.sh"), "gen.sh");
+        assert_eq!(s("for f in a b; do test -f $f || continue; ./gen.sh $f; done"), "gen.sh");
+        assert_eq!(s("while [ -f lock ]; do sleep 1; done; ./gen.sh"), "gen.sh");
+        assert_eq!(s("for ((i=0;i<3;i++)); do ./r.sh $i; done"), "r.sh");
+        assert_eq!(s("for ((i=0;i<n;i+=2)); do ./r.sh $i; done"), "r.sh");
+        // Real programs with such characters still count.
+        assert_eq!(s("g++ -O2 x.cpp"), "g++");
+        assert_eq!(s("cd x && g++ main.cpp"), "g++");
+    }
+
+    #[test]
     fn kinds_are_normalized() {
         assert_eq!(normalize_kind("  My Kind\tX "), "my_kind_x");
         assert_eq!(normalize_kind(&"a".repeat(200)).chars().count(), 80);
@@ -721,6 +888,8 @@ mod tests {
             gpu_heavy: heavy,
             gpu_measured: true,
             overuse: false,
+            limit_hit: None,
+            timed_out: false,
         }
     }
 
@@ -815,6 +984,20 @@ mod tests {
         // The same numbers measured as 0 % teach None, as before.
         let measured_zero = RunRecord { gpu_measured: true, ..unmeasured(GpuClass::Heavy) };
         assert_eq!(class(&[measured_zero]), GpuClass::None);
+    }
+
+    /// A run rigsem stopped at a runaway limit ends where the limit cut it off; its peak is no plan.
+    #[test]
+    fn runs_stopped_at_a_limit_are_not_learned() {
+        let stopped = RunRecord { limit_hit: Some(crate::types::LimitKind::Memory), ..run(500, 0, 2.0, 0.0, false) };
+        let fine = run(3000, 0, 2.0, 0.0, false);
+        let c = Config { history: crate::config::HistoryConfig { headroom: 1.0, ..cfg().history }, ..cfg() };
+        let ram = |h: &[RunRecord]| plan("k", &Declared::default(), h, &c).resources.ram_mb;
+        assert!((3000..3100).contains(&ram(&[stopped.clone(), fine.clone()])));
+        // Only stopped runs: the plan falls back to the defaults.
+        let p = plan("k", &Declared::default(), &[stopped], &c);
+        assert_eq!(p.source, PlanSource::Default);
+        assert_eq!(p.resources.ram_mb, c.defaults.ram_mb);
     }
 
     /// What rigsem 0.3.0 recorded for `"$BASH" -c "pnpm exec ... > log 2>&1"` on Windows: only the
@@ -918,5 +1101,20 @@ mod tests {
         assert_eq!(parse_gpu_class("light"), Ok(GpuClass::Light));
         assert_eq!(parse_gpu_class("none"), Ok(GpuClass::None));
         assert!(parse_gpu_class("max").is_err());
+    }
+
+    #[test]
+    fn kinds_skip_powershell_assignments() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s(r#"$env:RUST_LOG="debug"; python tools/gen.py"#), "python:gen.py");
+        assert_eq!(s("$x = 5; ./tool.exe --n $x"), "tool");
+        assert_eq!(s(r#"$env:PATH += ";C:\x"; ./build.ps1"#), "build.ps1");
+        assert_eq!(s("$r = ./gen.exe -n 3"), "gen");
+        assert_eq!(s("$x = 5 + 3; python tools/gen.py"), "python:gen.py");
+        assert_eq!(s("$out=cargo build --release"), "cargo:build");
+        let re = anchored(&default_hook_patterns());
+        assert!(simple_commands("$out = cargo build --release 2>&1").iter().any(|w| matches_heavy(w, &re)));
+        assert!(simple_commands("$log = make 2>&1").iter().any(|w| matches_heavy(w, &re)));
+        assert!(!simple_commands(r#"$exe = "C:\tools\ffmpeg" + ".exe""#).iter().any(|w| matches_heavy(w, &re)));
     }
 }
