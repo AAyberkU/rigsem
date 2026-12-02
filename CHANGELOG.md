@@ -7,6 +7,14 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- `bash build.sh -c release` was read as `bash -c release`: a `-c` anywhere in the arguments
+  made the next word the script, so the kind was `release` (`bash ./train.sh -c cfg/big.yaml`
+  gave `big.yaml`). Like the shell, rigsem now reads options only up to the first other word,
+  so these are `bash:build.sh` and `bash:train.sh`. Options after `-c` are skipped as well:
+  `bash -c -e 'cargo build'` is `cargo:build` and seen by the hook (was kind `-e`).
+
 ## [0.3.1] - 2026-11-30
 
 Windows measurement fix: Git Bash jobs stay in the job object (#10).
