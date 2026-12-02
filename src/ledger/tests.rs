@@ -71,6 +71,7 @@ fn snap() -> SystemSnapshot {
             },
             dedicated_used_mb: 0,
         }),
+        power: Default::default(),
     }
 }
 

@@ -58,7 +58,24 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. On Linux the process name or, for Wine and Proton games, the `.exe` name (both case-insensitive). |
 | `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. On Linux the per-process GPU busy share from NVML (NVIDIA) or DRM fdinfo engine time (AMD, Intel; first check is a baseline); the X server and compositors never count. |
 
-## `[defaults]`
+## `[power]`
+
+Opt-in rules that hold new jobs in the queue while the machine is not in shape for heavy work. Only
+macOS reads them (the Mac's own thermal and power state); Windows and Linux ignore the keys, and
+`rigsem doctor` there does not report a power state. Everything is off by default, and nothing is
+read from the system while every rule is off. A held job waits like any queued job: `rigsem run`
+prints the reason (`power: thermal pressure heavy`, `power: on battery 18 % (below 20 %)`,
+`power: Low Power Mode is on`), and `rigsem status` shows it (also in `--json`, where `power` holds the
+readings). Jobs that already run are never touched. A reading that cannot be taken never holds a
+job. The rules apply to every new job, with or without a GPU, and they also hold a job the idle rule
+would start. There is no time limit: a job waits until the condition clears, or until you stop it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `defer_on_thermal` | `"off"` | Hold new jobs while the thermal pressure macOS reports is at this level or higher: `"off"`, `"moderate"`, `"heavy"` or `"trapping"`. `"heavy"` is the usual choice: the chip is already throttled and more work slows everything down. The levels are the ones of the system's `com.apple.system.thermalpressurelevel` notification (nominal, moderate, heavy, trapping; `ProcessInfo.thermalState` calls them nominal, fair, serious, critical). |
+| `min_battery_percent` | `0` | Hold new jobs while the Mac runs on battery and the charge is below this percent. On AC power nothing is held. `0` turns the rule off. A Mac without a battery never holds. |
+| `defer_in_low_power_mode` | `false` | Hold new jobs while Low Power Mode is on. |
+
 
 The reservation for a job with no history and no estimate, and the optional run time limit.
 
@@ -136,6 +153,7 @@ Ignored on macOS and Linux.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
+| `background_windows` | `true` | Start every job with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE` in its `STARTUPINFO`, so GUI programs a job runs (a document export, an app under test, a headed browser) open minimised and do not take focus from the person at the PC. `false` turns it off for every job; `rigsem run --focus` turns it off for one job (an app or game shown to the user, a headed browser or game that must render on screen, anything that needs the foreground window), and `--no-focus` forces it on. Minimised windows may not render: browsers, for example, throttle hidden windows. Limits: Windows applies the hint only to the first window the started process shows (it is the default of that process's first `ShowWindow` call), and a program that starts another GUI process does not pass the hint on; programs that ignore it, show their window another way (for example `SW_SHOWNORMAL` to a window they already created, or by activating it) or are not a plain executable still come to the front. Console programs and the terminal you run rigsem in are unaffected: the job shares that console. Batch files (`.bat`, `.cmd`) are started the normal way, without the hint, as are programs the hint cannot be set for. rigsem does not move or minimise windows later. |
 
 Runaway limits, both **off by default**. Like `defaults.max_run_s` they are limits you ask for;
 without them rigsem stops no job for its memory or process count. These
@@ -181,6 +199,7 @@ Ignored on Windows and Linux.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `keep_awake` | `true` | Hold an IOKit power assertion (`PreventUserIdleSystemSleep`) while a job runs, so macOS does not idle-sleep the system in the middle of a build or encode. It only prevents idle system sleep: the display may still sleep, and closing the lid, the Apple menu or the power button still put the Mac to sleep. The assertion exists only between the job's start and its end and is listed by `pmset -g assertions` as `rigsem: <kind>`. A job that hangs therefore keeps an open Mac awake, also on battery, until it ends: set a maximum run time (`defaults.max_run_s`, `--max-time`) or turn this off. `false` turns it off for every job; `rigsem run --no-keep-awake` turns it off for one job and `--keep-awake` on (the flag wins over this key). If the assertion cannot be created, rigsem prints one warning and runs the job anyway. A nested run that runs inline and a `--dedupe` duplicate that only waits take none of their own. |
 | `qos` | `"default"` | `"default"`: jobs run at nice +10 with the utility I/O policy. `"background"`: jobs also join the system background band (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`, as `taskpolicy -b`), so a long build leaves the CPU to the apps you work in. Warning: the job then only gets CPU nobody else wants, so it runs about 10 to 20 times slower, even on a mostly idle Mac (measured: a 15-thread CPU job ran at 5 to 9 % of its normal speed on a Mac that was 70 to 85 % idle, and 15 parallel compiles took 23 times longer), and its disk I/O is throttled. Admission still reserves the job's threads. `rigsem run --qos background` (or `--qos default`) sets it for one job. There is no `utility` level: macOS has no way to set a QoS clamp between `fork` and `exec`. |
 
 ## Example
@@ -203,6 +222,10 @@ reserve_threads = 2
 heavy_slots = 1
 defer_for_games = true
 game_processes = ["GTA5.exe", "eldenring.exe"]
+
+[power]
+defer_on_thermal = "heavy"
+min_battery_percent = 20
 
 [defaults]
 ram_mb = 2048

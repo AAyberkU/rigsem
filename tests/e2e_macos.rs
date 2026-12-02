@@ -104,6 +104,17 @@ fn run_passes_through_stdout_and_exit_code() {
     assert!(err.contains("oops") && err.contains("rigsem: done") && err.contains("exit 7"), "{err}");
 }
 
+/// The Windows window flags and config key are accepted and change nothing here.
+#[test]
+fn windows_focus_flags_are_no_ops() {
+    let home = Home::new("focus", "[windows]\nbackground_windows = false\n");
+    for flag in ["--focus", "--no-focus"] {
+        let out = home.output(&["run", "--quiet", flag, "--", "sh", "-c", "echo hi; exit 4"]);
+        assert_eq!(out.status.code(), Some(4), "{flag}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "hi\n", "{flag}");
+    }
+}
+
 #[test]
 fn run_missing_program_exits_127() {
     let home = Home::new("missing", "");
@@ -123,6 +134,57 @@ fn status_json_reports_the_apple_gpu_as_integrated() {
     if cfg!(target_arch = "aarch64") {
         assert_eq!(v["vram"]["integrated"], true);
         assert_eq!(v["vram"]["counts_as_ram"], true);
+    }
+}
+
+#[test]
+fn doctor_reports_the_thermal_level_and_the_power_source() {
+    let home = Home::new("doctor-power", "");
+    // The exit code is 1 when any check fails (rigsem may not be on PATH in a test run); the JSON is complete.
+    let v: Value = serde_json::from_slice(&home.output(&["doctor", "--json"]).stdout).unwrap();
+    let detail = |name: &str| {
+        let c = v["checks"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("{name}: {v}"));
+        assert_eq!(c["ok"], true, "{c}");
+        c["detail"].as_str().unwrap().to_string()
+    };
+    assert!(detail("thermal").starts_with("thermal pressure "), "{v}");
+    let power = detail("power");
+    assert!(power.contains("Low Power Mode"), "{power}");
+}
+
+#[test]
+fn status_json_has_power_readings_only_while_a_rule_is_on() {
+    let off = Home::new("power-off", "");
+    assert!(off.json(&["status", "--json"])["power"].is_null());
+    let on = Home::new(
+        "power-on",
+        "[power]\ndefer_on_thermal = \"trapping\"\nmin_battery_percent = 1\ndefer_in_low_power_mode = true\n",
+    );
+    let p = &on.json(&["status", "--json"])["power"];
+    assert!(p["thermal_level"].as_u64().unwrap() <= 4, "{p}");
+    assert!(p["on_battery"].is_boolean(), "{p}");
+    assert!(p["low_power_mode"].is_boolean(), "{p}");
+}
+
+#[test]
+fn power_rule_holds_a_job_only_while_the_mac_is_in_that_state() {
+    // Low Power Mode is usually off: then the job runs as without the rule. When it is on, the job
+    // waits and says why. Either way the answer matches what `status` reads.
+    let home = Home::new("power-lpm", "[power]\ndefer_in_low_power_mode = true\n");
+    let lpm = home.json(&["status", "--json"])["power"]["low_power_mode"].as_bool().unwrap();
+    let mut job = home.spawn_in_group(&["run", "--kind", "power", "--", "true"]);
+    if lpm {
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(job.try_wait().unwrap().is_none(), "the job must wait in Low Power Mode");
+        let status = text(&home.output(&["status"]).stdout);
+        assert!(status.contains("power: Low Power Mode is on"), "{status}");
+        // SAFETY: the job's process group leader is this child.
+        unsafe { libc::killpg(job.id() as i32, libc::SIGTERM) };
+        let _ = job.wait();
+    } else {
+        let (code, err) = finish(job);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(!err.contains("power:"), "{err}");
     }
 }
 
@@ -246,6 +308,92 @@ fn background_qos_covers_the_whole_job_tree() {
         assert_eq!(job_tree_priorities(&off, &[]), [own; 3], "default");
         assert_eq!(job_tree_priorities(&on, &["--qos", "default"]), [own; 3], "--qos default over config");
     }
+}
+
+/// The `pmset -g assertions` line of a rigsem power assertion for `kind`, if one is held.
+fn awake_assertion(kind: &str) -> Option<String> {
+    let out = Command::new("pmset").args(["-g", "assertions"]).output().ok()?;
+    let name = format!("named: \"rigsem: {kind}\"");
+    String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains(&name)).map(|l| l.trim().to_string())
+}
+
+/// Poll until `awake_assertion` equals `want` (present or not) or `WAIT_LIMIT` passes.
+fn wait_assertion(kind: &str, want: bool) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        let found = awake_assertion(kind);
+        if found.is_some() == want || start.elapsed() > WAIT_LIMIT {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_power_assertion_is_held_by_default_only_while_the_job_runs() {
+    let home = Home::new("awake-default", "");
+    let kind = format!("e2e-awake-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--", "sleep", "4"]);
+    let line = wait_assertion(&kind, true).expect("assertion not held while the job runs");
+    assert!(line.contains("PreventUserIdleSystemSleep"), "{line}");
+    assert!(!line.contains("PreventUserIdleDisplaySleep"), "{line}");
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert_eq!(awake_assertion(&kind), None, "assertion still held after the job ended");
+}
+
+#[test]
+fn keep_awake_flag_wins_over_the_config_key_off() {
+    let home = Home::new("awake-flag", "[macos]\nkeep_awake = false\n");
+    let kind = format!("e2e-awake-flag-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--keep-awake", "--", "sleep", "4"]);
+    assert!(wait_assertion(&kind, true).is_some(), "assertion not held with --keep-awake");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(awake_assertion(&kind), None);
+}
+
+#[test]
+fn no_power_assertion_with_the_config_key_off() {
+    let home = Home::new("awake-off", "[macos]\nkeep_awake = false\n");
+    let kind = format!("e2e-awake-off-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--", "sleep", "2"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(awake_assertion(&kind), None, "an assertion is held with macos.keep_awake = false");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn no_keep_awake_flag_opts_one_job_out() {
+    let home = Home::new("awake-no-flag", "");
+    let kind = format!("e2e-awake-no-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--no-keep-awake", "--", "sleep", "2"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(awake_assertion(&kind), None, "an assertion is held with --no-keep-awake");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn an_inline_nested_run_takes_no_assertion_of_its_own() {
+    let home = Home::new("awake-nested", "");
+    let outer = format!("e2e-awake-outer-{}", std::process::id());
+    let inner = format!("e2e-awake-inner-{}", std::process::id());
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child =
+        home.spawn_in_group(&["run", "--kind", &outer, "--", rigsem, "run", "--kind", &inner, "--", "sleep", "3"]);
+    assert!(wait_assertion(&outer, true).is_some(), "the outer job holds no assertion");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(awake_assertion(&inner), None, "the inline nested run took its own assertion");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(awake_assertion(&outer), None);
+}
+
+#[test]
+fn doctor_reports_whether_power_assertions_can_be_created() {
+    let home = Home::new("awake-doctor", "");
+    let out = home.output(&["doctor", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = v.to_string();
+    assert!(text.contains("keep-awake"), "{text}");
 }
 
 #[test]

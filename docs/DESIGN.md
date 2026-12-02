@@ -117,7 +117,21 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   (`AssignProcessToJobObject`; nested jobs are fine on Windows 8+), apply memory priority
   (`SetProcessInformation(ProcessMemoryPriority, MEMORY_PRIORITY_LOW)`) and I/O priority
   (`NtSetInformationProcess(ProcessIoPriority = 33, IoPriorityVeryLow = 0)`; ignore failure),
-  then resume the main thread (`NtResumeProcess`). If assigning fails, resume anyway and keep
+  then resume the main thread (`NtResumeProcess`). With `background_windows` (on by default;
+  off with `windows.background_windows = false` or `rigsem run --focus`) the root is started with
+  `CreateProcessW` instead, because std cannot set `wShowWindow`: `STARTUPINFO` flags
+  `STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES` and `wShowWindow = SW_SHOWMINNOACTIVE`. The
+  first window the root shows then opens minimised and inactive; rigsem does not touch windows
+  afterwards. Everything else matches the std start, because this path runs for nearly every
+  Windows job: the same application name and command line (std's quoting, unit for unit), the
+  same creation flags plus `CREATE_UNICODE_ENVIRONMENT`, inheritable copies of rigsem's standard
+  handles (closed once the child has its own), handle inheritance on, the same directory and
+  console, and an environment block built like std's for `LaunchOptions.env` (inherited
+  environment plus `RIGSEM_JOB`, names compared without regard to case). The job object, limits,
+  completion port, priorities and resume then follow as above while the child is still
+  suspended. Batch files, bare names and names where std would pick `<name>.exe` instead, NULs,
+  and standard handles that cannot be copied use the std start, and a failing `CreateProcessW`
+  falls back to it too (fail open). If assigning fails, resume anyway and keep
   running without the job (log nothing; sampling then covers only the root via a fallback).
   `.cmd`/`.bat` programs: Rust's `Command` runs them through cmd.exe with safe quoting.
 - **Runaway limits (opt-in).** `LaunchOptions { memory_limit_mb, active_process_limit }` come
@@ -278,10 +292,41 @@ untested.
   between `fork` and `exec` (unless rigsem itself was started with
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
+- **Keep awake (on by default).** `macos.keep_awake` (default `true`), per job `rigsem run
+  --keep-awake` / `--no-keep-awake` (the last one given wins, and the flag wins over the key;
+  `src/platform/macos/awake.rs`). After admission and before the spawn, the wrapper creates one IOKit power assertion of type
+  `PreventUserIdleSystemSleep` (`IOPMAssertionCreateWithName`, level on, name `rigsem: <kind>`),
+  linked directly against IOKit and CoreFoundation like the GPU reader. It is a guard value:
+  dropped when the job ends and on every early return, which calls `IOPMAssertionRelease`. A
+  rigsem that is killed cannot leak it, because the kernel drops the assertions of a dead process.
+  Only system idle sleep is prevented: the display may sleep, and sleep the user asks for (lid,
+  Apple menu, power button) still happens. A job that hangs keeps an open Mac awake, also on
+  battery, until it ends; the remedies are a maximum run time (`--max-time`,
+  `defaults.max_run_s`) or `keep_awake = false`. It is on by default because a user who leaves a
+  long job running wants it finished, and the guard ends with the job. Failure to create it prints one warning line and the job runs anyway
+  (fail open). A nested run that runs inline and a `--dedupe` duplicate that only waits hold no
+  assertion of their own (they return before it is taken; the parent's or the original's covers
+  the work when that one holds one). A job stopped at its maximum run time releases it once the
+  tree is stopped. Ignored on Windows and Linux (macOS only).
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
   measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
   GPU counters and the per-process GPU time are readable (informational: unavailable only means a
-  job's GPU load is unmeasured).
+  job's GPU load is unmeasured), whether a power assertion can be created (informational,
+  `keep-awake`), and the power state: `thermal` (the pressure level now) and `power`
+  (power source, battery charge, Low Power Mode), also informational.
+- **Power state** (`src/platform/macos/power.rs`, only read while a `[power]` rule is on, filling
+  `SystemSnapshot.power`; no Objective-C, no subprocess). Thermal pressure: libSystem
+  `notify_register_check("com.apple.system.thermalpressurelevel")` and `notify_get_state`, values of
+  `OSThermalPressureLevel` on macOS (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping; they
+  map to `ProcessInfo.thermalState` nominal, fair, serious, critical). Power source: IOKit
+  `IOPSCopyPowerSourcesInfo` and `IOPSGetProvidingPowerSourceType` ("Battery Power" or "AC Power");
+  charge: `Current Capacity` over `Max Capacity` of the `InternalBattery` entry of
+  `IOPSCopyPowerSourcesList`, in percent. Low Power Mode: the notify key
+  `com.apple.system.lowpowermode` (0 or 1) that powerd keeps current and that backs
+  `ProcessInfo.isLowPowerModeEnabled`; the key is not documented by Apple (it is also what the
+  `NSProcessInfoPowerStateDidChangeNotification` machinery uses), so a value other than 0 or 1 counts
+  as unknown. `pmset -g` is not used: it would be a subprocess per poll, and it only shows the
+  stored setting. Each field that cannot be read is None and never holds a job.
 
 ## Platform layer (Linux)
 
@@ -506,11 +551,20 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
    rule. The decision is `AdmitIdle`, and the runner prints
    `rigsem: started <kind> after 10m0s although only 3.1 GB RAM is free (memory held by programs
    outside rigsem)`.
-6. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
+6. **Power rules** (`power_hold`, opt-in `[power]`, read from `snap.power`; macOS only, see the
+   macOS platform layer). Checked after the order rules and before anything can admit: while a rule
+   holds, the candidate waits, whatever it needs and even if the idle rule would start it. The
+   reasons are then only the power ones, `power: thermal pressure heavy` (level at or above
+   `defer_on_thermal`), `power: on battery 18 % (below 20 %)` (on battery and charge below
+   `min_battery_percent`; AC power never holds), `power: Low Power Mode is on`, and the position
+   stays the candidate's. Running jobs are never touched, only new admissions wait. An unknown reading
+   (not macOS, unreadable key, no battery) never holds. Unlike a game, the hold applies to every job.
+   There is no maximum wait, as for games; the reason is in the queue line and in `rigsem status`.
+7. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
    blocking check, e.g. `RAM: needs 8.0 GB, 3.2 GB free`, `VRAM: needs 6.0 GB, 2.9 GB free`,
    `CPU: needs 8 threads, 4 free`, `GPU: heavy slot busy (python:train.py)`,
    `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`,
-   `queue: 2 older jobs fit first`.
+   `queue: 2 older jobs fit first`, `power: thermal pressure heavy`.
 
 ## Dedupe
 
@@ -656,7 +710,8 @@ section talks about the remaining runs.
    and skip steps 2 to 8 (and dedupe: an inline run never enqueues or waits for a duplicate).
    Derive kind; plan. With `--dedupe` (or `queue.dedupe`): look for an identical queued or
    running job first (see "Dedupe"); a duplicate waits for it and exits with its code.
-2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
+2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot` (on macOS it also reads the
+   power state when a `[power]` rule is on), game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
    then every `queue.notify_every_s` print `rigsem: still waiting (2m10s): <reasons>`. Sleep
@@ -665,9 +720,10 @@ section talks about the remaining runs.
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
-   --allow-breakaway || cfg.windows.allow_breakaway, memory_limit_mb, active_process_limit, env:
-   [RIGSEM_JOB], background_qos: (--qos or cfg.macos.qos) == background, .. }` (see "Nested runs"
-   and "Runaway limits").
+   --allow-breakaway || cfg.windows.allow_breakaway, background_windows: --focus/--no-focus
+   else cfg.windows.background_windows, memory_limit_mb, active_process_limit, env:
+   [RIGSEM_JOB], background_qos: (--qos or cfg.macos.qos) == background, .. }` (see "Nested
+   runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
@@ -808,10 +864,15 @@ All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
   [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION] [--dedupe]
-  -- <program> [args...]`.
+  [--focus|--no-focus] [--keep-awake|--no-keep-awake] -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
   Job::spawn). `--max-time` bounds the run time (see "Maximum run time"). `--dedupe` shares
   one run between identical concurrent jobs (see Dedupe).
+  `--focus` (Windows, ignored elsewhere) turns `windows.background_windows` (on by default) off
+  for this job: its `STARTUPINFO` carries no show-window hint. `--no-focus` forces it on; the
+  last of the two wins (see Job::spawn).
+  `--keep-awake` / `--no-keep-awake` (macOS, ignored elsewhere) force the power assertion on or
+  off for this job (see Keep awake).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```

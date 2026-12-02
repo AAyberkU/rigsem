@@ -34,7 +34,8 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
            [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION]
-           [--dedupe] [--qos default|background] -- <program> [args...]
+           [--dedupe] [--focus|--no-focus] [--keep-awake|--no-keep-awake]
+           [--qos default|background] -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -59,6 +60,11 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- macOS keeps the Mac from idle-sleeping while a job runs, by default (`[macos] keep_awake`).
+  Only idle system sleep: the display may still sleep and closing the lid still sleeps. A job
+  that hangs keeps an open Mac awake, also on battery, until it ends, which is one more reason
+  for `--max-time` on a job that may hang. `--no-keep-awake` lets the Mac sleep during one job,
+  `--keep-awake` forces it on when the user set `keep_awake = false`.
 - `--qos background` (macOS): runs the job in the system background band so it leaves the CPU to
   the user's apps; it then runs about 10 to 20 times slower and its disk I/O is throttled.
   Use it only when the user asked for it or the job is not time-critical (`macos.qos` sets it for
@@ -74,6 +80,13 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   - Environment variables, `--ram`, `--cpu` and `--session` are not compared: two runs that
     differ only there share one run. Give them different `--kind` values to keep them apart.
   - Without the flag every run starts.
+- Windows: job windows open minimised and unfocused by default, so they do not steal focus
+  from the person at the PC. Pass `--focus` when the window must be visible or focused:
+  showing an app or game to the user, a headed browser or game that must render on screen
+  for screenshots or tests, anything that relies on being the foreground window. Minimised
+  windows may not render (browsers throttle hidden windows). Only the first window of the
+  started program is minimised; later windows can still come forward. No effect on macOS
+  and Linux.
 
 Examples:
 
@@ -113,7 +126,7 @@ rigsem: warning: cargo:build uses 6.1 GB RAM, reserved 4.0 GB (no action taken; 
 rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB, GPU 71% heavy; reserved RAM 2.0 GB, CPU 4, VRAM 2.0 GB (from history)
 ```
 
-- `queued` and `still waiting`: the PC is busy. This is normal. Wait.
+- `queued` and `still waiting`: the PC is busy. This is normal. Wait. A reason that starts with `power:` (thermal pressure, low battery, Low Power Mode) means the user asked the queue to wait while the Mac is not in shape for heavy work; it clears on its own.
 - `started ... although only ... is free (memory held by programs outside rigsem)`: nothing of
   rigsem ran and the job had waited 10 minutes, so it started anyway. Expect it to be slower if
   the PC swaps.

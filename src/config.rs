@@ -19,6 +19,7 @@ pub struct Config {
     pub vram: VramConfig,
     pub cpu: CpuConfig,
     pub gpu: GpuConfig,
+    pub power: PowerConfig,
     pub defaults: DefaultsConfig,
     pub history: HistoryConfig,
     pub queue: QueueConfig,
@@ -103,6 +104,55 @@ impl Default for GpuConfig {
             game_processes: Vec::new(),
             game_gpu_threshold_percent: 40.0,
         }
+    }
+}
+
+/// Thermal pressure at which new jobs wait (`power.defer_on_thermal`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThermalDefer {
+    #[default]
+    Off,
+    Moderate,
+    Heavy,
+    Trapping,
+}
+
+impl ThermalDefer {
+    /// The lowest macOS thermal pressure level (0-4) that holds new jobs; None when off.
+    pub fn threshold_level(self) -> Option<u8> {
+        match self {
+            ThermalDefer::Off => None,
+            ThermalDefer::Moderate => Some(1),
+            ThermalDefer::Heavy => Some(2),
+            ThermalDefer::Trapping => Some(3),
+        }
+    }
+}
+
+/// Opt-in rules that hold new jobs in the queue while the machine is not in shape for heavy
+/// work. Only macOS reads them; other systems ignore them. Running jobs are never touched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PowerConfig {
+    /// New jobs wait while the thermal pressure is at this level or higher.
+    pub defer_on_thermal: ThermalDefer,
+    /// New jobs wait while the Mac runs on battery below this charge. 0 turns the rule off.
+    pub min_battery_percent: u8,
+    /// New jobs wait while Low Power Mode is on.
+    pub defer_in_low_power_mode: bool,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self { defer_on_thermal: ThermalDefer::Off, min_battery_percent: 0, defer_in_low_power_mode: false }
+    }
+}
+
+impl PowerConfig {
+    /// Is any rule on? When not, the power state is never read.
+    pub fn active(&self) -> bool {
+        self.defer_on_thermal != ThermalDefer::Off || self.min_battery_percent > 0 || self.defer_in_low_power_mode
     }
 }
 
@@ -291,6 +341,11 @@ pub struct WindowsConfig {
     /// runs outside the job, so those jobs measure almost nothing. `rigsem run --allow-breakaway`
     /// turns it on for one job. Ignored on macOS and Linux.
     pub allow_breakaway: bool,
+    /// Start the job's root process with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE`, so the
+    /// first window it shows opens minimised and without taking focus from the person using the
+    /// PC. On by default; `false` turns it off for every job, and `rigsem run --focus` turns it
+    /// off for one job. Ignored on macOS and Linux.
+    pub background_windows: bool,
     /// Opt-in runaway limit: the whole job (every process in it) may commit at most this many
     /// times its RAM reservation. `0` turns the limit off (the default). See `memory_limit_mb`.
     pub memory_limit_factor: f64,
@@ -308,6 +363,7 @@ impl Default for WindowsConfig {
     fn default() -> Self {
         Self {
             allow_breakaway: false,
+            background_windows: true,
             memory_limit_factor: 0.0,
             memory_limit_min_mb: 2048,
             memory_limit_max_mb: 0,
@@ -359,13 +415,31 @@ impl MacosQos {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MacosConfig {
+    /// Hold a power assertion (`PreventUserIdleSystemSleep`) while a job runs, so the Mac does not
+    /// idle-sleep in the middle of it. On by default. The display may still sleep. `rigsem run
+    /// --no-keep-awake` turns it off for one job, `--keep-awake` on. Ignored on Windows and Linux.
+    pub keep_awake: bool,
     /// `default` (nice +10, utility I/O) or `background` (also the system background band: the
-    /// job runs far slower when the machine is busy, and its I/O is throttled). `rigsem run --qos`
-    /// sets it for one job. Ignored on Windows and Linux.
+    /// job runs about 10 to 20 times slower, and its I/O is throttled). `rigsem run --qos` sets it
+    /// for one job. Ignored on Windows and Linux.
     pub qos: MacosQos,
+}
+
+impl Default for MacosConfig {
+    fn default() -> Self {
+        Self { keep_awake: true, qos: MacosQos::Default }
+    }
+}
+
+impl MacosConfig {
+    /// Whether a job keeps the machine awake: the per-run flag (`--keep-awake` /
+    /// `--no-keep-awake`) when given, else the config key. Always false off macOS.
+    pub fn wants_keep_awake(&self, flag: Option<bool>) -> bool {
+        cfg!(target_os = "macos") && flag.unwrap_or(self.keep_awake)
+    }
 }
 
 /// Resolved file locations.
@@ -389,13 +463,62 @@ impl Paths {
                 db_file: PathBuf::from(local).join("rigsem").join("rigsem.db"),
             })
         } else {
-            let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-            let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-            let data =
-                std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local").join("share"));
-            Ok(Paths { config_file: cfg.join("rigsem").join("config.toml"), db_file: data.join("rigsem").join("rigsem.db") })
+            let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+            xdg_paths(var("XDG_CONFIG_HOME"), var("XDG_DATA_HOME"), || {
+                // An absolute HOME, else the user database; a relative HOME as the last resort
+                // (rigsem used it before), so the job still runs.
+                var("HOME")
+                    .filter(|h| h.is_absolute())
+                    .or_else(passwd_home)
+                    .or_else(|| var("HOME").filter(|h| !h.as_os_str().is_empty()))
+            })
         }
     }
+}
+
+/// The home directory in the user database (`getpwuid_r`), whatever HOME says.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn passwd_home() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: zeroed passwd is a valid out-value; `buf` outlives the call and the use of `pw_dir`.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call and `buf.len()` is its size.
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: on success `pw_dir` points to a NUL-terminated string inside `buf`.
+    let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+    Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes()))).filter(|p| p.is_absolute())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn passwd_home() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
+/// macOS and Linux: `$XDG_CONFIG_HOME/rigsem/config.toml` and `$XDG_DATA_HOME/rigsem/rigsem.db`,
+/// else under `~/.config` and `~/.local/share`. The XDG spec says to ignore an empty or relative
+/// value; taking it would put the database in whatever directory rigsem runs in, a different
+/// one per project. The home directory is only needed when an XDG variable is not usable.
+fn xdg_paths(config: Option<PathBuf>, data: Option<PathBuf>, home: impl Fn() -> Option<PathBuf>) -> Result<Paths> {
+    let usable = |p: Option<PathBuf>| p.filter(|p| p.is_absolute());
+    let under_home = |rel: &[&str]| -> Result<PathBuf> {
+        let home = home().context("HOME is not set and no home directory was found")?;
+        Ok(rel.iter().fold(home, |p, part| p.join(part)))
+    };
+    let config = match usable(config) {
+        Some(p) => p,
+        None => under_home(&[".config"])?,
+    };
+    let data = match usable(data) {
+        Some(p) => p,
+        None => under_home(&[".local", "share"])?,
+    };
+    Ok(Paths { config_file: config.join("rigsem").join("config.toml"), db_file: data.join("rigsem").join("rigsem.db") })
 }
 
 impl Config {
@@ -430,6 +553,30 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_paths_ignore_empty_and_relative_values() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let home = || p("/home/u");
+        let both = xdg_paths(p("/x/cfg"), p("/x/data"), home).unwrap();
+        assert_eq!(both.config_file, PathBuf::from("/x/cfg/rigsem/config.toml"));
+        assert_eq!(both.db_file, PathBuf::from("/x/data/rigsem/rigsem.db"));
+        // XDG_CONFIG_HOME= and XDG_DATA_HOME=rel: the defaults under the home directory.
+        let bad = xdg_paths(p(""), p("rel"), home).unwrap();
+        assert_eq!(bad.config_file, PathBuf::from("/home/u/.config/rigsem/config.toml"));
+        assert_eq!(bad.db_file, PathBuf::from("/home/u/.local/share/rigsem/rigsem.db"));
+        // Without a home directory, usable XDG variables are enough...
+        assert_eq!(xdg_paths(p("/x/cfg"), p("/x/data"), || None).unwrap(), both);
+        // ...and without them it is an error.
+        assert!(xdg_paths(None, p("/x/data"), || None).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_user_database_has_an_absolute_home() {
+        assert!(passwd_home().is_some_and(|h| h.is_absolute()));
+    }
 
     #[test]
     fn empty_file_is_defaults() {
@@ -511,13 +658,80 @@ max_run_s = 1800
         let c = Config::default();
         assert_eq!(c.macos.qos, MacosQos::Default);
         let text = Config::default_toml();
-        assert!(text.contains("[macos]\nqos = \"default\"\n"), "{text}");
+        assert!(text.contains("[macos]\nkeep_awake = true\nqos = \"default\"\n"), "{text}");
         assert_eq!(Config::parse("[macos]\nqos = \"background\"\n").unwrap().macos.qos, MacosQos::Background);
         assert!(Config::parse("[macos]\nqos = \"utility\"\n").is_err());
         assert!(Config::parse("[macos]\nbackground = true\n").is_err());
         assert_eq!(MacosQos::parse("Background"), Ok(MacosQos::Background));
         assert_eq!(MacosQos::parse("default"), Ok(MacosQos::Default));
         assert!(MacosQos::parse("fast").is_err());
+    }
+
+    #[test]
+    fn power_rules_are_off_by_default() {
+        let c = Config::default();
+        assert_eq!(c.power, PowerConfig::default());
+        assert!(!c.power.active());
+        let text = Config::default_toml();
+        assert!(
+            text.contains("[power]\ndefer_on_thermal = \"off\"\nmin_battery_percent = 0\ndefer_in_low_power_mode = false\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn power_rules_parse() {
+        let c = Config::parse(
+            "[power]\ndefer_on_thermal = \"heavy\"\nmin_battery_percent = 20\ndefer_in_low_power_mode = true\n",
+        )
+        .unwrap();
+        assert!(c.power.active());
+        assert_eq!(c.power.defer_on_thermal.threshold_level(), Some(2));
+        assert_eq!(c.power.min_battery_percent, 20);
+        assert!(c.power.defer_in_low_power_mode);
+        assert_eq!(
+            Config::parse("[power]\ndefer_on_thermal = \"moderate\"\n").unwrap().power.defer_on_thermal.threshold_level(),
+            Some(1)
+        );
+        assert_eq!(
+            Config::parse("[power]\ndefer_on_thermal = \"trapping\"\n").unwrap().power.defer_on_thermal.threshold_level(),
+            Some(3)
+        );
+        assert!(Config::parse("[power]\nmin_battery_percent = 20\n").unwrap().power.active());
+        assert!(Config::parse("[power]\ndefer_on_thermal = \"serious\"\n").is_err());
+        assert!(Config::parse("[power]\nmin_battery_percent = 300\n").is_err());
+        assert!(Config::parse("[power]\ndefer_on_heat = true\n").is_err());
+    }
+
+    #[test]
+    fn keep_awake_is_on_by_default() {
+        let c = Config::default();
+        assert!(c.macos.keep_awake);
+        let text = Config::default_toml();
+        assert!(text.contains("[macos]\nkeep_awake = true\n"), "{text}");
+        assert!(!Config::parse("[macos]\nkeep_awake = false\n").unwrap().macos.keep_awake);
+        assert!(Config::parse("[queue]\n").unwrap().macos.keep_awake);
+        assert!(Config::parse("[macos]\nawake = true\n").is_err());
+        // The decision: the flag wins over the config, and only on macOS.
+        let on = cfg!(target_os = "macos");
+        assert_eq!(c.macos.wants_keep_awake(None), on);
+        assert_eq!(c.macos.wants_keep_awake(Some(true)), on);
+        assert!(!c.macos.wants_keep_awake(Some(false)));
+        let cfg_off = MacosConfig { keep_awake: false, ..MacosConfig::default() };
+        assert!(!cfg_off.wants_keep_awake(None));
+        assert_eq!(cfg_off.wants_keep_awake(Some(true)), on);
+        assert!(!cfg_off.wants_keep_awake(Some(false)));
+    }
+
+    #[test]
+    fn background_windows_is_on_by_default() {
+        let c = Config::default();
+        assert!(c.windows.background_windows);
+        let text = Config::default_toml();
+        assert!(text.contains("[windows]\nallow_breakaway = false\nbackground_windows = true\n"), "{text}");
+        assert!(Config::parse("[windows]\n").unwrap().windows.background_windows);
+        assert!(!Config::parse("[windows]\nbackground_windows = false\n").unwrap().windows.background_windows);
+        assert!(Config::parse("[windows]\nno_focus = true\n").is_err());
     }
 
     #[test]

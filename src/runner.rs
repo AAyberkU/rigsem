@@ -41,6 +41,13 @@ pub struct RunArgs {
     pub allow_breakaway: bool,
     /// macOS: scheduling of the job; overrides `macos.qos` for this job when set.
     pub qos: Option<MacosQos>,
+    /// macOS: hold a power assertion while the job runs. `None` = `macos.keep_awake` (on by
+    /// default); `Some(_)` = `--keep-awake` / `--no-keep-awake`, which wins over the config.
+    pub keep_awake: Option<bool>,
+    /// Windows: start the job's windows minimised without taking focus. `None` = use
+    /// `windows.background_windows` (on by default), `Some(true)` = `--no-focus`,
+    /// `Some(false)` = `--focus`.
+    pub background_windows: Option<bool>,
     /// Share a run with an identical job that is queued or running (also on with
     /// `queue.dedupe`). See `follow_duplicate`.
     pub dedupe: bool,
@@ -131,11 +138,16 @@ pub fn run(a: RunArgs) -> Result<i32> {
         .ticket
         .map(|id| nested::ParentJob { owner: platform::current_process(), ticket: id, kind: kind.clone() }.env());
     platform::ignore_ctrl_c();
+    // Held until the job ends; every return below drops it, and the kernel drops it if we die.
+    // Not for an inline nested run (the parent's assertion covers it) or a dedupe duplicate that
+    // only waits: both returned above.
+    let awake = hold_awake(&a, &cfg, &kind);
     let opts = LaunchOptions {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
         background_qos: a.qos.unwrap_or(cfg.macos.qos) == MacosQos::Background,
+        background_windows: a.background_windows.unwrap_or(cfg.windows.background_windows),
         memory_limit_mb: cfg.windows.memory_limit_mb(plan.resources.ram_mb),
         active_process_limit: cfg.windows.process_limit(),
         env: env.into_iter().collect(),
@@ -145,7 +157,8 @@ pub fn run(a: RunArgs) -> Result<i32> {
         Ok(job) => job,
         Err(e) => {
             lease.release();
-            eprintln!("rigsem: error: cannot start {program_name}: {e:#}");
+            // The platform's error already starts with "cannot start <program>".
+            eprintln!("rigsem: error: {e:#}");
             return Ok(1);
         }
     };
@@ -163,6 +176,10 @@ pub fn run(a: RunArgs) -> Result<i32> {
             return Ok(1);
         }
     };
+    // The job is over (also after a max-run-time stop): let the Mac sleep again.
+    if let Some(awake) = awake {
+        awake.release();
+    }
     let wall_ms = millis(started.elapsed()).max(1);
     let managed = lease.ticket.is_some();
 
@@ -206,6 +223,16 @@ pub fn run(a: RunArgs) -> Result<i32> {
         lease.event(&kind, &message);
     }
     Ok(code)
+}
+
+/// The power assertion for this job, when asked for. Fail open: one warning, the job runs anyway.
+fn hold_awake(a: &RunArgs, cfg: &Config, kind: &str) -> Option<platform::KeepAwake> {
+    if !cfg.macos.wants_keep_awake(a.keep_awake) {
+        return None;
+    }
+    platform::KeepAwake::acquire(kind)
+        .map_err(|e| eprintln!("rigsem: warning: cannot keep the Mac awake: {e:#}; running {kind} anyway"))
+        .ok()
 }
 
 /// The line printed when rigsem stopped a job at an opt-in runaway limit (`windows.*`).

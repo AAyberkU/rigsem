@@ -67,6 +67,42 @@ may change between minor versions; every such change is listed here.
   dedupes. The ledger schema moves to version 2 (a `dedupe_key` column and a `dedupe_results`
   table); an older rigsem refuses it and runs its jobs without a reservation. Linux testing and
   review notes by @KkelebekK (lock retry, the reason text, untracked outputs) are addressed.
+- Windows: job windows open minimised without taking focus, by @Bilaxten in #14. Agents run
+  programs that open windows (a document export, an app under test, Unity, a headed browser), and
+  each such window used to jump to the front while the person at the PC was typing. rigsem now
+  starts a job's root process with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE` in its
+  `STARTUPINFO`, so the first window it shows opens minimised and inactive. The pull request made
+  it opt-in; the maintainer made it the default on Windows. `rigsem run --focus` opens one job's
+  windows normally (for an app or game shown to the user, or a window that must render or be in
+  the foreground), and `[windows] background_windows = false` turns it off for every job;
+  `--no-focus` is accepted and forces it on. Console programs and the terminal rigsem runs in
+  are unaffected: the job shares that console, its standard handles, working directory and
+  environment, and gets the same command line as before. Batch files (`.bat`, `.cmd`) start the
+  normal way, without the hint, as does any program the hint cannot be set for. Windows applies
+  the hint only to the first window of the started process, so later windows, GUI programs it
+  starts, and programs that ignore the hint or activate themselves can still come to the front.
+  Minimised windows may not render (browsers throttle hidden windows). No effect on macOS and
+  Linux.
+- macOS: keep the Mac awake while a job runs, by @Bilaxten in #20: rigsem holds a
+  `PreventUserIdleSystemSleep` power assertion while a job runs, so the Mac does not idle-sleep in
+  the middle of it. It is on by default (`[macos] keep_awake = true`; the PR proposed it opt-in,
+  the maintainer changed the default to on, since a user who leaves a long job running wants it
+  finished). `keep_awake = false` turns it off for every job, `rigsem run --no-keep-awake` for one
+  job, and `--keep-awake` forces it on (the last of the two flags wins). Only idle system sleep is
+  prevented: the display may still sleep, and closing the lid still sleeps. A job that hangs keeps
+  an open Mac awake, also on battery, until it ends; `--max-time` or `keep_awake = false` are the
+  remedies. The assertion is listed by `pmset -g assertions` as `rigsem: <kind>`, released when
+  the job ends (also after a `--max-time` stop or a failed start) and dropped by the kernel if
+  rigsem dies. A nested run that runs inline and a `--dedupe` duplicate that only waits hold no
+  assertion of their own. `rigsem doctor` reports whether power assertions can be created.
+- macOS: opt-in power rules, by @Bilaxten in #21: `[power]` rules hold new jobs in the queue while
+  the Mac is not in shape for heavy work: `defer_on_thermal` (`"moderate"`, `"heavy"` or
+  `"trapping"` thermal pressure), `min_battery_percent` (on battery below this charge) and
+  `defer_in_low_power_mode`. The queue line and `rigsem status` (also `--json`) say why, e.g.
+  `power: thermal pressure heavy`. Running jobs are never touched, an unreadable value never holds a
+  job, and nothing is read or held unless a rule is on. Read without Objective-C: libSystem notify
+  keys and IOKit power sources. `rigsem doctor` reports the thermal level, power source, battery
+  charge and Low Power Mode. Windows and Linux ignore the keys.
 - macOS: opt-in background band, by @Bilaxten in #23: `[macos] qos = "background"` (default
   `"default"`) and `rigsem run --qos background|default` put a job and everything it starts in the
   system background band (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`), the closest macOS
@@ -74,6 +110,31 @@ may change between minor versions; every such change is listed here.
   throttled hard, so it runs much slower: about 10 to 20 times slower in measurements (5 to 9 % of
   its normal speed on a mostly idle Mac); use it only for work nobody waits for. `rigsem doctor`
   shows the setting.
+### Fixed
+
+- macOS and Linux: an empty or relative `XDG_CONFIG_HOME`/`XDG_DATA_HOME` was used as given, so
+  with `XDG_DATA_HOME=` the database was `./rigsem/rigsem.db` in whatever directory rigsem ran
+  in, a separate queue per project. Such values are now ignored, as the XDG spec says.
+- macOS and Linux: without `HOME`, `rigsem run` did not start the job ("HOME is not set") even
+  with both XDG variables set. `HOME` is now only needed when an XDG variable is not usable, and
+  when it is missing, empty or relative the home directory comes from the user database.
+### Fixed
+
+- `install.sh` replaced a working rigsem with a binary that cannot run and still exited 0
+  ("rigsem: installed  at ..."). This happens on Raspberry Pi OS 32-bit on a Pi 4 or 5, whose
+  64-bit kernel reports `aarch64`. The script now runs the downloaded binary before it replaces
+  anything; when it does not run, nothing is installed, the script exits 1 and says so (and
+  names a 32-bit userland when that is the reason).
+- A very large `history.headroom` (for example `1e30`) made the RAM plan wrap around to 64 MiB
+  (and panicked in debug builds) instead of staying very large. Plans now saturate at 1 EiB,
+  which the existing "larger than the machine, runs alone" rule handles.
+### Fixed
+
+- Linux: `rigsem run -- ./some-directory` exited 1 with "Permission denied" instead of 127
+  "program not found", which DESIGN describes and macOS does. A path that is a directory is now
+  not a program.
+- A program that cannot start printed its reason twice:
+  `rigsem: error: cannot start ./x: cannot start ./x: Permission denied`. Now once.
 
 ## [0.3.1] - 2026-11-30
 
