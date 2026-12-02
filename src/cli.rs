@@ -3,7 +3,7 @@
 use crate::commands;
 use crate::config::{Config, Paths};
 use crate::hook;
-use crate::planner::{parse_gpu_class, parse_size_mb};
+use crate::planner::{parse_duration_s, parse_gpu_class, parse_size_mb};
 use crate::runner::{self, RunArgs};
 use crate::types::{Declared, GpuClass};
 use anyhow::Result;
@@ -115,6 +115,15 @@ struct RunCmd {
     /// Those children may go unmeasured, and Git Bash then runs every program outside the job.
     #[arg(long)]
     allow_breakaway: bool,
+    /// If an identical job (same command, directory and clean git commit) is already queued or
+    /// running, wait for it and exit with its exit code instead of running again.
+    #[arg(long)]
+    dedupe: bool,
+    /// Stop the job after this long, counted from when it starts (not from the queue), e.g.
+    /// 30m, 2h or 1h30m (a bare number means seconds). Kills the whole process tree and exits
+    /// 124. 0 = no limit. Default: `defaults.max_run_s`.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration_s)]
+    max_time: Option<u64>,
     /// The program and its arguments, passed through untouched.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     command: Vec<OsString>,
@@ -122,7 +131,12 @@ struct RunCmd {
 
 impl RunCmd {
     fn into_run_args(self) -> RunArgs {
-        RunArgs { allow_breakaway: self.allow_breakaway, ..self.job.into_run_args(self.command, self.quiet) }
+        RunArgs {
+            allow_breakaway: self.allow_breakaway,
+            dedupe: self.dedupe,
+            max_time_s: self.max_time,
+            ..self.job.into_run_args(self.command, self.quiet)
+        }
     }
 }
 
@@ -151,6 +165,8 @@ impl JobFlags {
             session: self.session,
             quiet,
             allow_breakaway: false,
+            dedupe: false,
+            max_time_s: None,
             program: words.next().unwrap_or_default(),
             args: words.collect(),
         }
@@ -236,6 +252,15 @@ mod tests {
         assert_eq!(strs(&a.args), ["build", "--release", "-q"]);
         assert!(!a.quiet);
         assert!(!a.allow_breakaway);
+        assert!(!a.dedupe);
+    }
+
+    #[test]
+    fn run_dedupe() {
+        let a = run_args(&["run", "--dedupe", "--", "cargo", "test", "--dedupe"]);
+        assert!(a.dedupe);
+        assert_eq!(a.program, "cargo");
+        assert_eq!(strs(&a.args), ["test", "--dedupe"]);
     }
 
     #[test]
@@ -244,6 +269,18 @@ mod tests {
         assert!(a.allow_breakaway);
         assert_eq!(a.program, "setup.exe");
         assert_eq!(strs(&a.args), ["--allow-breakaway"]);
+    }
+
+    #[test]
+    fn run_max_time() {
+        assert_eq!(run_args(&["run", "--", "x"]).max_time_s, None);
+        assert_eq!(run_args(&["run", "--max-time", "30m", "--", "x"]).max_time_s, Some(1800));
+        assert_eq!(run_args(&["run", "--max-time", "1h30m", "--", "x"]).max_time_s, Some(5400));
+        assert_eq!(run_args(&["run", "--max-time", "0", "--", "x"]).max_time_s, Some(0));
+        // After `--` it belongs to the job.
+        let a = run_args(&["run", "--", "x", "--max-time", "5m"]);
+        assert_eq!((a.max_time_s, strs(&a.args)), (None, vec!["--max-time", "5m"]));
+        assert!(parse(&["run", "--max-time", "soon", "--", "x"]).is_err());
     }
 
     #[test]
