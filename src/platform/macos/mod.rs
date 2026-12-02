@@ -17,9 +17,9 @@ mod probe;
 mod process;
 
 pub use doctor::{doctor, list_gpus};
-pub use job::Job;
+pub use job::{Job, plain_command};
 pub use probe::Probe;
-pub use process::{current_process, ignore_ctrl_c, is_alive, is_ancestor, resolve_program};
+pub use process::{ancestors, current_process, ignore_ctrl_c, is_alive, resolve_program};
 
 use std::ffi::CString;
 

@@ -19,9 +19,9 @@ mod resolve;
 
 pub use doctor::doctor;
 pub use gpu::list_gpus;
-pub use job::Job;
+pub use job::{Job, plain_command};
 pub use probe::Probe;
-pub use process::{current_process, ignore_ctrl_c, is_alive, is_ancestor};
+pub use process::{ancestors, current_process, ignore_ctrl_c, is_alive};
 pub use resolve::resolve_program;
 
 /// Bytes in one MiB, the memory unit rigsem uses internally.

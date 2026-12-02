@@ -140,9 +140,14 @@ pub fn is_alive(p: &ProcId) -> bool {
     }
 }
 
-/// Is `a` alive and a real ancestor of this process? Follows the parent chain (libproc).
-pub fn is_ancestor(a: &ProcId) -> bool {
-    super::super::walk_up(std::process::id(), a.pid, |pid| entry(pid).map(|e| e.ppid)) && is_alive(a)
+/// This process's live parent chain (libproc), nearest first: see `platform::parent_chain`.
+/// A start time that no longer matches (the process exited, its PID was reused) ends the chain.
+pub fn ancestors() -> Vec<ProcId> {
+    let parent = |c: &ProcId| {
+        let me = entry(c.pid).filter(|e| e.start_time == c.start_time)?;
+        entry(me.ppid).filter(|p| !p.zombie).map(|p| p.id())
+    };
+    super::super::parent_chain(current_process(), parent)
 }
 
 /// Find an executable like a shell would: a name with a slash is used as given (unless it is

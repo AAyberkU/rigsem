@@ -200,12 +200,19 @@ pub fn is_alive(p: &ProcId) -> bool {
     creation_time(raw(&h)).map_or(true, |t| t == p.start_time)
 }
 
-/// Is `a` alive (same creation time) and a real ancestor of this process? Follows the parent
-/// PIDs of one Toolhelp snapshot. A chain broken by an exited process is not verifiable: false.
-pub fn is_ancestor(a: &ProcId) -> bool {
-    let Ok(entries) = process_entries() else { return false };
+/// This process's live parent chain from one Toolhelp snapshot, nearest first: see
+/// `platform::parent_chain`. Windows keeps a parent PID after the parent exits and may reuse it,
+/// so the chain ends at a parent that has exited, cannot be opened or was created after its child.
+pub fn ancestors() -> Vec<ProcId> {
+    let Ok(entries) = process_entries() else { return Vec::new() };
     let parents: std::collections::HashMap<u32, u32> = entries.iter().map(|e| (e.pid, e.parent)).collect();
-    super::super::walk_up(std::process::id(), a.pid, |pid| parents.get(&pid).copied()) && is_alive(a)
+    let parent = |c: &ProcId| {
+        let pid = *parents.get(&c.pid)?;
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).ok()?;
+        let start_time = creation_time(raw(&h)).ok()?;
+        (is_running(raw(&h)) && (c.start_time == 0 || start_time <= c.start_time)).then_some(ProcId { pid, start_time })
+    };
+    super::super::parent_chain(current_process(), parent)
 }
 
 /// Survive Ctrl+C and Ctrl+Break in rigsem itself while the job decides for itself: the child

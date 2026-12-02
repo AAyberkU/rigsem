@@ -231,7 +231,8 @@ untested.
   (exit 127). Otherwise search `PATH` in order for a regular file with an execute bit. The current
   directory is not searched.
 - **ignore_ctrl_c.** `signal(SIGINT, SIG_IGN)`. An ignored signal survives `exec`, so the child
-  resets SIGINT to the default between `fork` and `exec` (unless rigsem itself was started with
+  (of `Job::spawn` and of `plain_command`, the nested-run child) resets SIGINT to the default
+  between `fork` and `exec` (unless rigsem itself was started with
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
@@ -523,8 +524,8 @@ almost zero. The rest of this section talks about the remaining runs.
    job anyway with a warning (fail open: rigsem must not make work impossible).
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
-   Export `RIGSEM_JOB` (see "Nested runs"). `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
-   --allow-breakaway || cfg.windows.allow_breakaway, .. }`.
+   `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
+   --allow-breakaway || cfg.windows.allow_breakaway, env: [RIGSEM_JOB], .. }` (see "Nested runs").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
@@ -558,23 +559,46 @@ ask for a second reservation. On a full machine the inner job would queue behind
 its own parent, which waits for it: a deadlock; on a free machine it would at least be charged
 twice.
 
-- After admission the outer run sets `RIGSEM_JOB=<pid>:<start time>:<ticket id>:<kind>` (its own
-  process, its running ticket and kind) for everything the job starts. Nothing is set when the run
-  has no ticket (fail open).
-- An inner `rigsem run` honours the variable only when all of this holds: it parses; the owner
-  process is alive with the recorded start time; the owner is a real ancestor of the inner
-  process (parent PID chain: Toolhelp snapshot on Windows, `/proc` on Linux, libproc on macOS,
-  at most 64 steps); and the ledger has that ticket, running, with that owner. A forged, copied,
-  stale or unverifiable variable (broken chain, no ledger, unsupported system) is ignored and
-  the run behaves as without it.
-- A trusted inner run prints `rigsem: inside job <kind>, running inline under its reservation`,
-  starts the program as a plain child with inherited stdio and environment and exits with its
-  exit code (128 + signal on Unix). It takes no ticket, takes no lock, changes no priorities (the
-  job's are inherited) and records no history row: the outer run's measurement already includes
-  this work, and a second row would count it twice and teach the inner kind a plan that is not
-  its own. `--kind`, `--ram` and the other flags are ignored. Program not found is still exit 127.
+- The outer run gives its job `RIGSEM_JOB=<pid>:<start time>:<ticket id>:<kind>` (its own
+  process, its running ticket and kind) through `LaunchOptions::env`; rigsem's own environment
+  is not changed. Nothing is set when the run has no ticket (fail open).
+- The ledger decides, `RIGSEM_JOB` is only a hint. Before planning, an inner `rigsem run` reads
+  the tickets; when none is running it is not nested. Otherwise:
+  1. **Ancestry.** It walks its own parent chain, nearest first (`platform::ancestors`: `/proc`
+     on Linux, libproc on macOS, one Toolhelp snapshot on Windows). The first ancestor that owns
+     a running ticket, with the same PID and start time, is the parent job, whatever
+     `RIGSEM_JOB` says or whether it is set at all. A child of job A that carries the variable
+     of an unrelated job B therefore runs under A, never under B. The walk ends at a parent that
+     is unknown or has exited, whose start time no longer matches (PID reuse), on Windows at a
+     parent created after its child (Windows keeps a dead parent's PID, which may be reused), and
+     after `MAX_ANCESTORS` (64) steps.
+  2. **Reparented runs.** When no ancestor owns a running ticket, the inner run may have been
+     reparented away from its job: a double fork (`( rigsem run … & )`), `setsid -f rigsem run
+     …`, an intermediate process that exited (Windows), or a chain deeper than 64 steps. Then
+     `RIGSEM_JOB` is trusted when it parses, its owner's start time is known (not 0), the owner
+     is alive with that start time, and the ledger has that ticket running with that owner.
+  3. Anything else is not a parent job and the run reserves like any other: no variable,
+     garbage, an owner that is dead or whose PID now belongs to another process, a ticket that
+     is waiting or gone, no ledger, or an unsupported system (no ancestry; `is_alive` cannot
+     confirm another process).
+- Rule 2 trusts any process that carries a live job's variable, including one that copied it
+  on purpose. That is accepted: rigsem coordinates cooperating programs of one user and cannot
+  stop a program that bypasses it anyway; the variable is only honoured while that job runs, and
+  the work is then charged to it. Rule 1 makes sure inheritance never moves a run from its real
+  job to another one.
+- A trusted inner run prints `rigsem: inside job <kind>, running inline under its reservation`
+  (the kind from the ledger), starts the program as a plain child (`platform::plain_command`)
+  with inherited stdio and environment plus `RIGSEM_JOB` of the parent job, and exits with its
+  exit code (128 + signal on Unix). Ctrl+C behaves as in a normal run: rigsem calls
+  `ignore_ctrl_c`, and the child gets the default SIGINT action back on macOS and Linux (an
+  ignored signal survives `exec`) and receives the console event on Windows (the handler routine
+  is not inherited). It takes no ticket, takes no lock, changes no priorities (the job's are
+  inherited) and records no history row: the outer run's measurement already includes this
+  work, and a second row would count it twice and teach the inner kind a plan that is not its
+  own. `--kind`, `--ram` and the other flags are ignored. Program not found is still exit 127.
 - The hook (`rigsem hook pretooluse`) stays silent when the tool call itself runs inside a job
-  (same verification), so it does not wrap a command that the parent job already covers.
+  (same rules), so it does not wrap a command that the parent job already covers. It checks only
+  when `RIGSEM_JOB` is set, so a tool call outside any job does not open the ledger.
 
 ## Commands
 

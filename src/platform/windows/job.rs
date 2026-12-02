@@ -104,6 +104,15 @@ impl Totals {
     }
 }
 
+/// A plain child for a nested run (see `platform::plain_command`). `ignore_ctrl_c` installs a
+/// handler routine, which children do not inherit: the child shares the console and gets Ctrl+C
+/// and Ctrl+Break as usual.
+pub fn plain_command(program: &Path, args: &[OsString]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
 enum GpuState {
     NotOpened,
     Open { counters: ProcessGpuCounters, adapter: Option<String> },
@@ -120,6 +129,7 @@ impl Job {
         }
         let mut child = Command::new(program)
             .args(args)
+            .envs(opts.env.iter().map(|(k, v)| (k, v)))
             .creation_flags(flags)
             .spawn()
             .with_context(|| format!("cannot start {}", program.display()))?;

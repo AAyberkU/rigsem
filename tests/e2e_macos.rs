@@ -262,3 +262,59 @@ fn forged_job_variable_is_ignored() {
     let all = home.json(&["history", "--json"]);
     assert!(all["kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "e2e:forged"), "{all}");
 }
+
+/// Ctrl+C reaches an inline nested job as it reaches a normal one: rigsem ignores SIGINT while it
+/// waits, and that ignore must not survive into the nested program.
+#[test]
+fn ctrl_c_kills_an_inline_nested_job_with_default_handling() {
+    let home = Home::new("nested-sigint", "");
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child = home.spawn_in_group(&[
+        "run",
+        "--kind",
+        "e2e:outer",
+        "--",
+        rigsem,
+        "run",
+        "--",
+        "sh",
+        "-c",
+        "echo ready; exec sleep 30",
+    ]);
+    wait_ready(&mut child);
+    // SAFETY: signals the child's own process group: both rigsem processes and the job.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGINT) };
+    let (code, err) = finish(child);
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("running inline"), "{err}");
+    assert!(err.contains("rigsem: done e2e:outer") && err.contains("exit 130"), "{err}");
+}
+
+/// A nested run reparented away from its job (double fork) is not in the job's parent chain; a
+/// valid `RIGSEM_JOB` still makes it run inline instead of queueing behind its own parent.
+#[test]
+fn reparented_nested_run_runs_inline() {
+    let home = Home::new(
+        "nested-reparented",
+        "[ram]
+margin_percent = 0.0
+total_override_mb = 2048
+",
+    );
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let marker = home.dir.join("inner-done");
+    let marker = marker.to_str().unwrap();
+    // The subshell exits at once, so the delayed inner run is orphaned before it starts. The
+    // outer job waits for it at most 10 s; a queued inner run would only start after that.
+    let script = format!(
+        "( (sleep 0.5; exec '{rigsem}' run --kind e2e:inner --ram 1536M -- sh -c 'echo x > \"$0\"' '{marker}') & ); \
+         i=0; while [ ! -f '{marker}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; \
+         [ -f '{marker}' ] && echo inner-ran-inside"
+    );
+    let out = home.output(&["run", "--kind", "e2e:outer", "--ram", "1536M", "--", "sh", "-c", &script]);
+    let (stdout, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(stdout.contains("inner-ran-inside"), "{stdout}\n{err}");
+    assert!(err.contains("rigsem: inside job e2e:outer, running inline under its reservation"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+}

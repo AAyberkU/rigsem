@@ -418,25 +418,27 @@ fn ctrl_c_reaches_the_job() {
          sys.exit(code)\n",
     )
     .unwrap();
-    let results: Vec<(String, Option<i32>)> = [false, true]
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    // Direct, under rigsem, and inline in a nested run (rigsem inside a rigsem job).
+    let results: Vec<(String, Option<i32>)> = [&[][..], &["run", "-q", "--"], &["run", "-q", "--", rigsem, "run", "--"]]
         .into_iter()
-        .map(|wrapped| {
-            let result = home.dir.join(format!("result-{wrapped}.txt"));
-            let mut cmd = if wrapped {
-                let mut c = home.cmd(&["run", "-q", "--", python]);
-                c.arg(&child);
-                c
+        .enumerate()
+        .map(|(i, prefix)| {
+            let result = home.dir.join(format!("result-{i}.txt"));
+            let mut cmd = if prefix.is_empty() {
+                Command::new(python)
             } else {
-                let mut c = Command::new(python);
-                c.arg(&child);
+                let mut c = home.cmd(prefix);
+                c.arg(python);
                 c
             };
-            let status = cmd.arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
+            let status = cmd.arg(&child).arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
             (std::fs::read_to_string(&result).unwrap_or_default(), status.code())
         })
         .collect();
     assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
     assert_eq!(results[1], results[0], "under rigsem");
+    assert_eq!(results[2], results[0], "nested run, inline");
 }
 
 /// A run inside a job on a full machine: the inner run must not queue behind its own parent.

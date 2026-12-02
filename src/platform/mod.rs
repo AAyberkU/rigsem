@@ -51,6 +51,9 @@ pub struct LaunchOptions {
     /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
     /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
     pub allow_breakaway: bool,
+    /// Variables set in the job's environment on top of the inherited one (`RIGSEM_JOB`).
+    /// Passed to the child instead of changing rigsem's own environment.
+    pub env: Vec<(OsString, OsString)>,
 }
 
 impl Default for LaunchOptions {
@@ -62,6 +65,7 @@ impl Default for LaunchOptions {
             reserve_threads: 0,
             systemd_scope: None,
             allow_breakaway: false,
+            env: Vec::new(),
         }
     }
 }
@@ -83,19 +87,26 @@ pub struct Check {
     pub detail: String,
 }
 
-/// Does the parent chain of `start` reach `target`? `parent_of` gives the parent PID of a PID
-/// (None when unknown). Stops at PID 0/1-less roots, loops and after `MAX_DEPTH` steps.
-pub(crate) fn walk_up(start: u32, target: u32, parent_of: impl Fn(u32) -> Option<u32>) -> bool {
-    const MAX_DEPTH: usize = 64;
+/// The longest parent chain `ancestors` follows (see docs/DESIGN.md "Nested runs").
+pub(crate) const MAX_ANCESTORS: usize = 64;
+
+/// The parent chain above `start`, nearest first, without `start` itself. `parent_of` gives
+/// the parent of a process (None when unknown, exited or the chain ends). Stops at PID 0, at a
+/// loop and after `MAX_ANCESTORS` entries.
+#[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn parent_chain(start: ProcId, parent_of: impl Fn(&ProcId) -> Option<ProcId>) -> Vec<ProcId> {
+    let mut chain: Vec<ProcId> = Vec::new();
     let mut cur = start;
-    for _ in 0..MAX_DEPTH {
-        match parent_of(cur) {
-            Some(p) if p == target => return true,
-            Some(p) if p != 0 && p != cur => cur = p,
-            _ => return false,
+    while chain.len() < MAX_ANCESTORS {
+        match parent_of(&cur) {
+            Some(p) if p.pid != 0 && p.pid != start.pid && !chain.iter().any(|c| c.pid == p.pid) => {
+                chain.push(p);
+                cur = p;
+            }
+            _ => break,
         }
     }
-    false
+    chain
 }
 
 // Each platform module must provide exactly these items (checked by the compiler through use):
@@ -121,9 +132,12 @@ pub(crate) fn walk_up(start: u32, target: u32, parent_of: impl Fn(u32) -> Option
 // }
 // pub fn current_process() -> ProcId;
 // pub fn is_alive(p: &ProcId) -> bool;
-// /// Is `a` alive (same start time) and a real ancestor of this process (parent chain)?
-// /// false when it cannot be verified.
-// pub fn is_ancestor(a: &ProcId) -> bool;
+// /// This process's live parent chain with start times, nearest first, at most
+// /// `MAX_ANCESTORS` entries; it ends where a parent is unknown or has exited.
+// pub fn ancestors() -> Vec<ProcId>;
+// /// A plain child for a nested run: inherited stdio, environment and priority; Ctrl+C reaches
+// /// it as if rigsem were not there (see `ignore_ctrl_c`).
+// pub fn plain_command(program: &std::path::Path, args: &[OsString]) -> std::process::Command;
 // /// Find an executable like a shell would: absolute/relative paths as given, otherwise each
 // /// PATH entry in order, trying PATHEXT extensions when the name has none.
 // pub fn resolve_program(name: &str) -> Option<PathBuf>;
@@ -146,7 +160,8 @@ fn _signature_check() {
         let _: JobSample = job.sample(true)?;
         let _: ProcId = current_process();
         let _: bool = is_alive(&current_process());
-        let _: bool = is_ancestor(&current_process());
+        let _: Vec<ProcId> = ancestors();
+        let _: std::process::Command = plain_command(std::path::Path::new("x"), &args);
         let _: Option<PathBuf> = resolve_program("x");
         ignore_ctrl_c();
         let _: Vec<GpuInfo> = list_gpus()?;
@@ -157,23 +172,33 @@ fn _signature_check() {
 
 #[cfg(test)]
 mod tests {
-    use super::walk_up;
+    use super::{MAX_ANCESTORS, parent_chain};
+    use crate::types::ProcId;
+
+    fn id(pid: u32) -> ProcId {
+        ProcId { pid, start_time: u64::from(pid) * 10 }
+    }
 
     #[test]
-    fn walk_up_finds_ancestors_only() {
-        let parent = |p: u32| match p {
-            30 => Some(20),
-            20 => Some(10),
-            10 => Some(1),
-            1 => Some(0),
+    fn parent_chain_lists_ancestors_nearest_first() {
+        let parent = |p: &ProcId| match p.pid {
+            30 => Some(id(20)),
+            20 => Some(id(10)),
+            10 => Some(id(1)),
+            1 => Some(id(0)),
             _ => None,
         };
-        assert!(walk_up(30, 20, parent));
-        assert!(walk_up(30, 10, parent));
-        assert!(!walk_up(30, 99, parent));
-        assert!(!walk_up(10, 30, parent));
-        // A loop and an unknown PID end the walk.
-        assert!(!walk_up(5, 99, |_| Some(5)));
-        assert!(!walk_up(77, 1, parent));
+        assert_eq!(parent_chain(id(30), parent), vec![id(20), id(10), id(1)]);
+        assert_eq!(parent_chain(id(77), parent), vec![]);
+        // A loop ends the walk.
+        assert_eq!(parent_chain(id(5), |_| Some(id(5))), vec![]);
+        assert_eq!(parent_chain(id(5), |p| Some(id(if p.pid == 5 { 6 } else { 5 }))), vec![id(6)]);
+    }
+
+    #[test]
+    fn parent_chain_stops_after_max_ancestors() {
+        let chain = parent_chain(id(1000), |p| Some(id(p.pid + 1)));
+        assert_eq!(chain.len(), MAX_ANCESTORS);
+        assert_eq!(chain[0], id(1001));
     }
 }

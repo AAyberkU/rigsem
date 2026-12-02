@@ -92,15 +92,17 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let waited_ms = millis(enqueued.elapsed());
     let gpu_present = gpu_present.unwrap_or_else(|| platform::list_gpus().is_ok_and(|g| !g.is_empty()));
 
-    // From here on every process of the job knows which job it is inside (see `nested`).
-    if let Some(id) = lease.ticket {
-        nested::export(&nested::ParentJob { owner: platform::current_process(), ticket: id, kind: kind.clone() });
-    }
+    // Every process of the job knows which job it is inside (see `nested`). Passed to the child
+    // only: rigsem's own environment stays untouched (other threads may read it).
+    let env = lease
+        .ticket
+        .map(|id| nested::ParentJob { owner: platform::current_process(), ticket: id, kind: kind.clone() }.env());
     platform::ignore_ctrl_c();
     let opts = LaunchOptions {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        env: env.into_iter().collect(),
         ..LaunchOptions::default()
     };
     let mut job = match Job::spawn(&program, &a.args, &opts) {
@@ -143,10 +145,12 @@ pub fn run(a: RunArgs) -> Result<i32> {
 /// A run inside a running job: start the program as a plain child of this process, under the
 /// parent's reservation. No ticket, no lock, no history row (the parent's measurement already
 /// covers this work), no priority changes (the job's own are inherited). Exit code passes through.
+/// Ctrl+C reaches the child as in a normal run: rigsem survives it and reports the child's exit.
 fn run_inline(parent: &nested::ParentJob, program: &std::path::Path, a: &RunArgs) -> Result<i32> {
     eprintln!("rigsem: inside job {}, running inline under its reservation", parent.kind);
     platform::ignore_ctrl_c();
-    let status = match std::process::Command::new(program).args(&a.args).status() {
+    let (key, value) = parent.env();
+    let status = match platform::plain_command(program, &a.args).env(key, value).status() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("rigsem: error: cannot start {}: {e}", a.program.to_string_lossy());
