@@ -9,17 +9,23 @@ may change between minor versions; every such change is listed here.
 
 ### Added
 
-- `rigsem run --max-time <duration>` (for example `30m`, `2h`, `1h30m`; a bare number means
-  seconds) and `[defaults] max_run_s` (seconds, `0` = no limit, the default) stop a job that runs
-  too long, so a hung job (a test waiting on a dead server, a browser that never exits) no longer
-  holds its reservation and blocks the queue. The clock starts when the job is admitted, not
-  when it was queued. At the limit the whole process tree is killed (Windows
-  `TerminateJobObject`; `SIGKILL` to the root and its descendants on Linux and macOS), rigsem
-  prints `rigsem: <kind> hit the max run time 30m, stopped` and exits 124 like coreutils
-  `timeout`. `--max-time 0` lifts a configured limit for one job. Without either, no job is ever
-  stopped.
+- Optional maximum run time, by @Bilaxten in #15: `rigsem run --max-time <duration>` (for
+  example `30m`, `2h`, `1h30m`; a bare number means seconds) and `[defaults] max_run_s`
+  (seconds, `0` = no limit, the default) stop a job that runs too long, so a hung job (a test
+  waiting on a dead server, a browser that never exits) no longer holds its reservation and
+  blocks the queue. It is opt-in: rigsem never kills a job unless you ask for a limit, and
+  without either setting no job is ever stopped. The clock starts when the job is admitted, not
+  when it was queued. At the limit the whole process tree is stopped: on Linux and macOS it gets
+  SIGTERM and up to 5 seconds to exit, then SIGKILL for whatever is left; on Windows
+  `TerminateJobObject` ends it at once. rigsem prints `rigsem: <kind> hit the max run time 30m,
+  stopped` and exits 124 like coreutils `timeout`. `--max-time 0` lifts a configured limit for
+  one job.
 - The ledger marks such a run `timed_out` and the planner does not learn from it (as for an
   unmeasured run); `rigsem history` shows `timed out` (`"timed_out": true` in JSON).
+- Linux testing by @KkelebekK found that a fully detached daemon (double fork plus `setsid`)
+  survives the stop, also inside a systemd scope, that the limit is gone when rigsem itself is
+  killed, and that the job got no chance to clean up. The SIGTERM grace period addresses the
+  last; the first two are documented as known limits (DESIGN.md, "Maximum run time").
 
 ## [0.3.1] - 2026-11-30
 

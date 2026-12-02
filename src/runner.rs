@@ -19,8 +19,8 @@ const CPU_BURST_FACTOR: f64 = 1.5;
 const WARN_SLACK_MB: u64 = 64;
 /// Ticket command lines are cut to this many characters.
 const MAX_COMMAND_CHARS: usize = 200;
-/// How long to wait for the root to be reaped after its tree was killed.
-const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long to wait for the root to be reaped after its tree was stopped.
+const REAP_WAIT: Duration = Duration::from_secs(5);
 /// Lower bound for configured intervals, so a zero in the config cannot spin a core.
 const MIN_INTERVAL_MS: u64 = 50;
 
@@ -361,14 +361,15 @@ fn monitor(
     Ok((code, meter, warner, timed_out))
 }
 
-/// Kill the whole process tree of a job that reached its maximum run time. Returns the exit
-/// code the root left with (the caller reports 124 either way).
+/// Stop the whole process tree of a job that reached its maximum run time (Linux and macOS:
+/// SIGTERM, a grace period, then SIGKILL; Windows: at once). Returns the exit code the root
+/// left with (the caller reports 124 either way).
 fn stop_tree(job: &mut Job, kind: &str) -> i32 {
     if let Err(e) = job.kill_tree() {
         eprintln!("rigsem: warning: cannot stop {kind} completely: {e:#}; parts of it may still be running");
     }
-    // Reaps the root; a few seconds are plenty after a kill.
-    job.wait_timeout(STOP_GRACE).ok().flatten().unwrap_or(EXIT_TIMED_OUT)
+    // Reaps the root; a few seconds are plenty once the tree is gone.
+    job.wait_timeout(REAP_WAIT).ok().flatten().unwrap_or(EXIT_TIMED_OUT)
 }
 
 fn warn(warner: &mut Warner, meter: &Meter, plan: &Plan, cfg: &Config, lease: &mut Lease) {

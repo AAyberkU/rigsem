@@ -515,6 +515,7 @@ pub fn parse_duration_s(s: &str) -> Result<u64, String> {
         return Err(err());
     }
     let mut total = 0.0_f64;
+    let mut parts = 0;
     let mut rest = t.as_str();
     while !rest.is_empty() {
         let split = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
@@ -529,10 +530,11 @@ pub fn parse_duration_s(s: &str) -> Result<u64, String> {
             "d" | "day" | "days" => 86_400.0,
             _ => return Err(err()),
         };
-        // A bare number is only valid on its own: "1h30" is a typo.
-        if unit.is_empty() && total > 0.0 {
+        // A bare number is only valid on its own: "1h30" (or "0h30") is a typo.
+        if unit.is_empty() && parts > 0 {
             return Err(err());
         }
+        parts += 1;
         total += value * factor;
         rest = next;
     }
@@ -574,7 +576,7 @@ mod tests {
         assert_eq!(ok(" 30M "), 1800);
         assert_eq!(ok("0"), 0);
         assert_eq!(ok("0.2s"), 1);
-        for bad in ["", "m", "soon", "-5m", "5x", "1h30", "1..5h", "99999999999999d"] {
+        for bad in ["", "m", "soon", "-5m", "5x", "1h30", "0h30", "1..5h", "99999999999999d"] {
             assert!(parse_duration_s(bad).is_err(), "{bad} should be rejected");
         }
     }

@@ -12,7 +12,7 @@
 
 use super::gpu;
 use super::process::{ProcessEntry, child_should_reset_sigint, entries, entry, usage};
-use crate::platform::LaunchOptions;
+use crate::platform::{LaunchOptions, stop};
 use crate::types::{JobSample, ProcId};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -33,10 +33,6 @@ const IOPOL_UTILITY: libc::c_int = 4;
 unsafe extern "C" {
     fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
 }
-
-/// Rounds of SIGKILL in `kill_tree`, and the pause between them.
-const KILL_ROUNDS: usize = 8;
-const KILL_POLL: Duration = Duration::from_millis(25);
 
 /// How often `wait_timeout` checks whether the child has exited.
 const POLL: Duration = Duration::from_millis(20);
@@ -121,30 +117,18 @@ impl Job {
         }
     }
 
-    /// Kill the whole tree with SIGKILL: the root, the descendants found now and every earlier
-    /// member that is still alive (also after it was reparented). Used only at a job's maximum
-    /// run time. Repeats a few times because a member may fork between the scan and the signal.
+    /// Stop the whole tree at the job's maximum run time: SIGTERM to the root, its descendants
+    /// found now and every earlier member still alive (also after it was reparented), up to
+    /// `stop::GRACE` for them to exit, then SIGKILL to whatever is left (see `stop`). Every
+    /// process signalled once stays a victim, so a TERM-ignoring child whose parent exited is
+    /// still killed. A process that detached before any scan saw it is not found.
     pub fn kill_tree(&mut self) -> Result<()> {
-        for _ in 0..KILL_ROUNDS {
-            let all = entries();
-            let victims = self.live_tree(&all);
-            if victims.is_empty() {
-                return Ok(());
-            }
-            for id in &victims {
-                // SAFETY: plain syscall; the start time was checked just above, so the PID is
-                // the process we tracked (a reused PID has another start time).
-                unsafe { libc::kill(id.pid as libc::pid_t, libc::SIGKILL) };
-            }
-            std::thread::sleep(KILL_POLL);
-        }
-        let left = self.live_tree(&entries());
-        anyhow::ensure!(left.is_empty(), "{} process(es) survived SIGKILL", left.len());
-        Ok(())
+        stop::stop_tree(stop::GRACE, |known| self.live_tree(&entries(), known), stop::send)
     }
 
-    /// The root and every live descendant or earlier member, without zombies (nothing to kill).
-    fn live_tree(&self, all: &[ProcessEntry]) -> HashSet<ProcId> {
+    /// The root, every earlier member and every process in `known` that is still alive, and all
+    /// their live descendants, without zombies (nothing to signal).
+    fn live_tree(&self, all: &[ProcessEntry], known: &HashSet<ProcId>) -> HashSet<ProcId> {
         let by_pid: HashMap<u32, &ProcessEntry> = all.iter().map(|e| (e.pid, e)).collect();
         let mut members: HashSet<ProcId> = HashSet::new();
         if self.exit_code.is_none()
@@ -152,7 +136,8 @@ impl Job {
         {
             members.insert(by_pid[&self.root.pid].id());
         }
-        members.extend(self.tracked.keys().filter(|id| by_pid.get(&id.pid).is_some_and(|e| e.id() == **id)).copied());
+        let alive = |id: &&ProcId| by_pid.get(&id.pid).is_some_and(|e| e.id() == **id);
+        members.extend(self.tracked.keys().chain(known).filter(alive).copied());
         loop {
             let pids: HashSet<u32> = members.iter().map(|m| m.pid).collect();
             let new: Vec<ProcId> =

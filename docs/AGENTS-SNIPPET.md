@@ -19,8 +19,9 @@ CPU, RAM and VRAM instead of freezing the machine.
   After that rigsem uses the measured numbers. `--gpu heavy` is for jobs that keep the GPU busy.
 - If the same job runs with changing arguments, add a fixed name: `--kind video-encode`.
 - `rigsem: queued ...` means the PC is busy. Wait. Never kill, retry or re-submit a queued job.
-  rigsem only stops a job that exceeds a `--max-time` you set (exit 124); a `warning` line is
-  information only.
+  rigsem never kills a job unless you ask for a limit: it stops a job that runs past a
+  `--max-time` you set (exit 124). Use `--max-time` only for commands that may hang. A `warning`
+  line is information only.
 - A job may wait or run longer than your tool timeout (often 10 minutes). Start long jobs in the
   background and poll their output.
 - `rigsem status` shows what runs and waits. `rigsem plan -- <cmd>` shows what a run would

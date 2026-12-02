@@ -210,10 +210,7 @@ fn max_run_time_stops_the_whole_tree_with_exit_124() {
     assert!(err.contains("rigsem: e2e:hang hit the max run time 2s, stopped"), "{err}");
     assert!(err.contains("rigsem: stopped e2e:hang in "), "{err}");
     assert!(!text(&out.stdout).contains("never"));
-    // `pgrep` exits 1 when nothing matches; skip the check where it is not installed.
-    if let Ok(found) = Command::new("pgrep").args(["-f", "^sleep 4321$"]).output() {
-        assert_eq!(found.status.code(), Some(1), "survivors: {}", text(&found.stdout));
-    }
+    assert_no_process("^sleep 4321$");
 
     let one = home.json(&["history", "e2e:hang", "--json"]);
     assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
@@ -270,4 +267,59 @@ fn the_max_run_time_starts_when_the_job_is_admitted() {
     assert_eq!(b.status.code(), Some(0), "{}", text(&b.stderr));
     assert!(!text(&b.stderr).contains("max run time"), "{}", text(&b.stderr));
     assert!(a.wait().unwrap().success());
+}
+
+/// Whether a process with this PID still exists (`kill(pid, 0)`).
+fn pid_exists(pid: &str) -> bool {
+    let pid: libc::pid_t = pid.trim().parse().unwrap();
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// `pgrep -f <pattern>` finds nothing (skipped where pgrep is not installed).
+fn assert_no_process(pattern: &str) {
+    if let Ok(found) = Command::new("pgrep").args(["-f", pattern]).output() {
+        assert_eq!(found.status.code(), Some(1), "survivors of {pattern}: {}", text(&found.stdout));
+    }
+}
+
+#[test]
+fn max_run_time_sends_sigterm_first_so_the_job_can_clean_up() {
+    let home = Home::new("maxtime-term", "");
+    let marker = home.dir.join("cleaned");
+    // The shell keeps a background child and loops on short sleeps; on SIGTERM its trap writes
+    // the marker and exits 0. The background child dies of the same SIGTERM.
+    let script =
+        format!("trap 'echo cleaned > \"{}\"; exit 0' TERM; sleep 4323 & while :; do sleep 0.1; done", marker.display());
+    let out = home.output(&["run", "--kind", "e2e:term", "--max-time", "2s", "--", "sh", "-c", &script]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(err.contains("rigsem: e2e:term hit the max run time 2s, stopped"), "{err}");
+    assert!(!err.contains("cannot stop"), "{err}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap_or_default().trim(), "cleaned", "{err}");
+    assert_no_process("^sleep 4323$");
+    // The tree was gone well within the 5 s grace period, so no SIGKILL round was needed.
+    let one = home.json(&["history", "e2e:term", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    let wall = one["runs"][0]["wall_ms"].as_u64().unwrap();
+    assert!((2000..6000).contains(&wall), "wall {wall} ms: {one}");
+}
+
+#[test]
+fn max_run_time_kills_a_tree_that_ignores_sigterm_after_the_grace_period() {
+    let home = Home::new("maxtime-kill", "");
+    let pidfile = home.dir.join("root.pid");
+    // `trap '' TERM` is inherited, so the shell and every child ignore SIGTERM.
+    let script = format!("trap '' TERM; echo $$ > \"{}\"; sleep 4324 & while :; do sleep 1; done", pidfile.display());
+    let out = home.output(&["run", "--kind", "e2e:stubborn", "--max-time", "2s", "--", "sh", "-c", &script]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(err.contains("rigsem: e2e:stubborn hit the max run time 2s, stopped"), "{err}");
+    assert!(!err.contains("cannot stop"), "{err}");
+    assert!(!pid_exists(&std::fs::read_to_string(&pidfile).unwrap()), "the root survived");
+    assert_no_process("^sleep 4324$");
+    // 2 s limit plus the full 5 s grace before SIGKILL.
+    let one = home.json(&["history", "e2e:stubborn", "--json"]);
+    let wall = one["runs"][0]["wall_ms"].as_u64().unwrap();
+    assert!(wall >= 6900, "wall {wall} ms: {one}");
 }
