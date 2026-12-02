@@ -42,8 +42,11 @@ packaged copy of the published source instead of `src` and silently run a stale 
 
 ## Invariants
 
-- **Never kill, suspend, throttle or reject a job.** No kill-on-close, no CPU-rate or memory
-  limits. Waiting in the queue is the only lever. Overuse only warns.
+- **Never kill a job unless the user asks for a limit; never suspend, throttle or reject one.**
+  No kill-on-close and no limit the user did not ask for. Waiting in the queue is the only lever.
+  Overuse only warns. Limits are opt-in and off by default: no flag and no config key means
+  nothing is ever stopped. Today that is the maximum run time (`--max-time`,
+  `defaults.max_run_s`), which stops the job's tree.
 - **Fail open.** If the ledger or the platform layer fails, the job runs anyway with a warning.
   The hook prints nothing and exits 0 on any error.
 - **No stale locks.** A lease belongs to a live process (PID plus start time).

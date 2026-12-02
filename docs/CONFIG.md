@@ -60,12 +60,13 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 
 ## `[defaults]`
 
-The reservation for a job with no history and no estimate.
+The reservation for a job with no history and no estimate, and the optional run time limit.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `ram_mb` | `1024` | RAM to reserve. |
 | `cpu_threads` | `1` | CPU threads to reserve. |
+| `max_run_s` | `0` | Stop a job that runs longer than this many seconds, counted from when it starts (time in the queue does not count). rigsem stops the whole process tree (Linux and macOS: SIGTERM, up to 5 s to exit, then SIGKILL; Windows: `TerminateJobObject` at once), prints `rigsem: <kind> hit the max run time ..., stopped` and exits 124. `0` = no limit, which is the only behavior without this key. `rigsem run --max-time 30m` overrides it for one job (`--max-time 0` lifts it). A stopped run is not learned by the planner. Known gaps: on Linux and macOS a process that fully detached from the job (double fork plus `setsid`) is not found and keeps running, also with `linux.systemd_scope`; if rigsem itself is killed, the limit is gone. See DESIGN.md, "Maximum run time". |
 
 ## `[history]`
 

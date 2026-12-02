@@ -111,11 +111,14 @@ pub struct DefaultsConfig {
     /// Reservation for a job with no history and no estimate.
     pub ram_mb: u64,
     pub cpu_threads: u32,
+    /// Stop a job that runs longer than this many seconds, counted from its start (not from
+    /// the queue). `0` = no limit. `rigsem run --max-time` overrides it.
+    pub max_run_s: u64,
 }
 
 impl Default for DefaultsConfig {
     fn default() -> Self {
-        Self { ram_mb: 1024, cpu_threads: 1 }
+        Self { ram_mb: 1024, cpu_threads: 1, max_run_s: 0 }
     }
 }
 
@@ -376,6 +379,19 @@ mod tests {
         assert_eq!(Config::default().queue.idle_admit_s, 600);
         assert!(Config::default_toml().contains("idle_admit_s = 600"));
         assert_eq!(Config::parse("[queue]\nidle_admit_s = 0\n").unwrap().queue.idle_admit_s, 0);
+    }
+
+    #[test]
+    fn max_run_default_and_override() {
+        assert_eq!(Config::default().defaults.max_run_s, 0);
+        assert!(Config::default_toml().contains("max_run_s = 0"));
+        let c = Config::parse(
+            "[defaults]
+max_run_s = 1800
+",
+        )
+        .unwrap();
+        assert_eq!((c.defaults.max_run_s, c.defaults.ram_mb), (1800, 1024));
     }
 
     #[test]

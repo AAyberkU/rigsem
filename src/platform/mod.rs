@@ -24,6 +24,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+// SIGTERM, grace period, SIGKILL at a job's maximum run time (Linux and macOS; tested everywhere).
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod stop;
+
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod unsupported;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -126,6 +130,11 @@ pub(crate) fn parent_chain(start: ProcId, parent_of: impl Fn(&ProcId) -> Option<
 //     pub fn root(&self) -> ProcId;
 //     /// Wait up to `timeout` for the root process to exit; Some(exit code) when it has.
 //     pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> anyhow::Result<Option<i32>>;
+//     /// Stop the whole tree: the root and every descendant, however deep. Used only when a job
+//     /// reaches its maximum run time (`--max-time`). Linux and macOS: SIGTERM, up to 5 s for the
+//     /// tree to exit, then SIGKILL (see `stop`); Windows: `TerminateJobObject` at once. Returns
+//     /// once nothing is left; the root is reaped by a later `wait_timeout`.
+//     pub fn kill_tree(&mut self) -> anyhow::Result<()>;
 //     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).
 //     /// Also applies memory/IO priority to members that joined since the last call.
 //     pub fn sample(&mut self, with_gpu: bool) -> anyhow::Result<JobSample>;
@@ -157,6 +166,7 @@ fn _signature_check() {
         let mut job = Job::spawn(std::path::Path::new("x"), &args, &LaunchOptions::default())?;
         let _: ProcId = job.root();
         let _: Option<i32> = job.wait_timeout(std::time::Duration::from_millis(1))?;
+        job.kill_tree()?;
         let _: JobSample = job.sample(true)?;
         let _: ProcId = current_process();
         let _: bool = is_alive(&current_process());
