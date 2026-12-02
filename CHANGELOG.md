@@ -105,6 +105,19 @@ may change between minor versions; every such change is listed here.
   charge and Low Power Mode. Windows and Linux ignore the keys.
 ### Fixed
 
+- macOS and Linux: an empty or relative `XDG_CONFIG_HOME`/`XDG_DATA_HOME` was used as given, so
+  with `XDG_DATA_HOME=` the database was `./rigsem/rigsem.db` in whatever directory rigsem ran
+  in, a separate queue per project. Such values are now ignored, as the XDG spec says.
+- macOS and Linux: without `HOME`, `rigsem run` did not start the job ("HOME is not set") even
+  with both XDG variables set. `HOME` is now only needed when an XDG variable is not usable, and
+  when it is missing, empty or relative the home directory comes from the user database.
+### Fixed
+
+- `install.sh` replaced a working rigsem with a binary that cannot run and still exited 0
+  ("rigsem: installed  at ..."). This happens on Raspberry Pi OS 32-bit on a Pi 4 or 5, whose
+  64-bit kernel reports `aarch64`. The script now runs the downloaded binary before it replaces
+  anything; when it does not run, nothing is installed, the script exits 1 and says so (and
+  names a 32-bit userland when that is the reason).
 - A very large `history.headroom` (for example `1e30`) made the RAM plan wrap around to 64 MiB
   (and panicked in debug builds) instead of staying very large. Plans now saturate at 1 EiB,
   which the existing "larger than the machine, runs alone" rule handles.
