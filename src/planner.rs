@@ -157,14 +157,48 @@ pub fn simple_commands(command: &str) -> Vec<Vec<String>> {
 fn simple_commands_at(command: &str, depth: u8) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for seg in shell::split_commands(command) {
-        let all = shell::words(&seg);
-        let ws = shell::strip_prefixes(&all);
-        if ws.is_empty() {
-            continue;
+        push_simple(&mut out, &shell::words(&seg), depth);
+    }
+    out
+}
+
+/// Add one simple command. A shell wrapper adds the commands of its script instead; the
+/// commands `find -exec` runs come before the `find` (they are the work, `find` only lists).
+fn push_simple(out: &mut Vec<Vec<String>>, words: &[String], depth: u8) {
+    let ws = shell::strip_prefixes(words);
+    if ws.is_empty() {
+        return;
+    }
+    if depth < MAX_DEPTH {
+        if let Some(script) = shell::shell_script(ws) {
+            out.extend(simple_commands_at(&script, depth + 1));
+            return;
         }
-        match shell::shell_script(ws).filter(|_| depth < MAX_DEPTH) {
-            Some(script) => out.extend(simple_commands_at(&script, depth + 1)),
-            None => out.push(ws.to_vec()),
+        for exec in find_exec_commands(ws) {
+            push_simple(out, exec, depth + 1);
+        }
+    }
+    out.push(ws.to_vec());
+}
+
+/// The commands of `find ... -exec cmd {} ;` (also `-execdir`, `-ok`, `-okdir`; ended by `;`
+/// or `+`, which reach here unquoted from `\;` and `';'`).
+fn find_exec_commands(ws: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    if program_stem(&ws[0]) != "find" {
+        return out;
+    }
+    let mut i = 1;
+    while i < ws.len() {
+        if matches!(ws[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = i + 1;
+            let end = ws[start..].iter().position(|w| w == ";" || w == "+").map_or(ws.len(), |p| start + p);
+            if end > start {
+                out.push(&ws[start..end]);
+            }
+            i = end + 1;
+        } else {
+            i += 1;
         }
     }
     out
@@ -206,6 +240,12 @@ fn kind_of(words: &[String], depth: u8) -> String {
         && let Some(script) = shell::shell_script(words)
     {
         return kind_from_shell_at(&script, default_regexes(), depth + 1);
+    }
+    // `rigsem run -- find . -exec ffmpeg ... ;` (no shell): the command `find` runs is the work,
+    // the heavy-looking one when there are several, as in a shell line.
+    let execs = if depth < MAX_DEPTH { find_exec_commands(words) } else { Vec::new() };
+    if let Some(exec) = execs.iter().find(|e| matches_heavy(e, default_regexes())).or(execs.first()) {
+        return kind_of(exec, depth + 1);
     }
     normalize_kind(&raw_kind(words, depth))
 }
@@ -755,6 +795,30 @@ mod tests {
         assert_eq!(s("& 'C:\\Program Files\\dotnet\\dotnet.exe' build x.sln"), "dotnet:build");
         assert_eq!(s("if cargo test; then echo ok; fi"), "cargo:test");
         assert_eq!(s("bash -c \"cd x && make -j8\""), "make");
+    }
+
+    #[test]
+    fn find_exec_runs_are_seen() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s("find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \\;"), "ffmpeg");
+        assert_eq!(s("find src -name '*.png' -execdir magick {} {}.webp ';'"), "magick");
+        assert_eq!(s("find . -name '*.blend' -exec blender -b {} -a +"), "blender");
+        assert_eq!(s("find . -type f -exec sh -c 'cd \"$(dirname \"$1\")\" && make' _ {} \\;"), "make");
+        assert_eq!(s("find . -name '*.o' -delete"), "find");
+        assert_eq!(s("find . -exec"), "find");
+        let re = anchored(&default_hook_patterns());
+        let heavy = |c: &str| simple_commands(c).iter().any(|w| matches_heavy(w, &re));
+        assert!(heavy("find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \\;"));
+        assert!(heavy("find . -name Cargo.toml -execdir cargo build \\; -print"));
+        assert!(!heavy("find . -name '*.mp4' -exec ls -l {} +"));
+        // Without a shell (`rigsem run -- find ...`) too.
+        assert_eq!(k(&["find", ".", "-name", "*.mp4", "-exec", "ffmpeg", "-i", "{}", "{}.webm", ";"]), "ffmpeg");
+        assert_eq!(k(&["find", ".", "-name", "*.o", "-delete"]), "find");
+        let two = ["find", ".", "-exec", "echo", "{}", ";", "-exec", "ffmpeg", "-i", "{}", "{}.webm", ";"];
+        assert_eq!(k(&two), "ffmpeg");
+        assert_eq!(s("find . -exec echo {} \\; -exec ffmpeg -i {} {}.webm \\;"), "ffmpeg");
+        // Windows find.exe searches text; it has no -exec.
+        assert_eq!(s("find \"error\" log.txt"), "find");
     }
 
     #[test]

@@ -655,6 +655,8 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
   and the like, not a test such as `[ -f x ]`, `[[ a && b ]]` or `while read`, not the
   `for f in ...`, `for ((...))` or `case x in` part of a loop, not `exit`, `continue`, `sleep`
   and other script flow), else its first simple command.
+- `find ... -exec|-execdir|-ok|-okdir <cmd> ;` (or `+`): the command it runs counts as a simple
+  command of its own, before the `find`, for the kind and for the hook's heavy patterns.
 - Interpreters take the script file name: `python|python3|py|node|deno|bun|ruby|perl [flags]
   <file>` → `python:gen_level.py`; `python -m module` → `python:-m:module`; `uv run <x>`,
   `npx <x>`, `pnpm exec <x>` → `npx:<x>`.
