@@ -99,7 +99,7 @@ struct Token {
 /// Split one simple command into words, removing quotes and escapes, and dropping
 /// redirections (`> out.txt`, `2>&1`, `<in`) and standalone braces.
 pub fn words(segment: &str) -> Vec<String> {
-    let tokens = tokenize(segment);
+    let tokens = without_ps_assignment(tokenize(segment));
     let mut out = Vec::new();
     let mut skip_next = false;
     for t in tokens {
@@ -190,6 +190,82 @@ fn redirection(tok: &str) -> Option<bool> {
     }
     let target = rest.trim_start_matches(['>', '<', '&', '|']);
     Some(target.is_empty())
+}
+
+/// `NAME=value` (a leading environment assignment).
+/// A PowerShell assignment at the start of a simple command: `$var = <value>` is setup and
+/// leaves no words; `$var = <command> ...` leaves the command (`$out = cargo build 2>&1`). Also
+/// `$var=...` in one word and the other assignment operators. The right side is a value when it
+/// is quoted, a number, a variable, `@(...)`, `(...)` or `[...]`; the quotes are still known here.
+/// POSIX `$CC -o x a.c` is not an assignment.
+fn without_ps_assignment(mut tokens: Vec<Token>) -> Vec<Token> {
+    const OPS: &[&str] = &["??=", "+=", "-=", "*=", "/=", "%=", "="];
+    // `$env:X="1"` is one token, quoted for its value part.
+    let Some(first) = tokens.first().filter(|t| t.text.starts_with('$')) else { return tokens };
+    // The operator around the first `=`: `=`, `+=`, ..., `??=`.
+    let split_op = |text: &str| {
+        let eq = text.find('=')?;
+        let before = &text[..eq];
+        let prefix = if before.ends_with("??") { 2 } else { usize::from(before.ends_with(['+', '-', '*', '/', '%'])) };
+        Some((eq - prefix, prefix + 1))
+    };
+    // `$x = ...`, `$x =...`, `$x=...`: the variable, then what follows the operator.
+    let (var, rest_of_first) = match split_op(&first.text) {
+        Some((at, len)) if !first.text[at + len..].starts_with('=') => {
+            (first.text[..at].to_string(), Some(first.text[at + len..].to_string()))
+        }
+        Some(_) => return tokens, // `$x==3` compares
+        None => (first.text.clone(), None),
+    };
+    if !ps_variable(&var) {
+        return tokens;
+    }
+    let first_quoted = first.quoted;
+    let mut rhs: Vec<Token> = match rest_of_first {
+        Some(rest) => {
+            let mut v = tokens.split_off(1);
+            if !rest.is_empty() {
+                v.insert(0, Token { text: rest, quoted: first_quoted });
+            }
+            v
+        }
+        None => {
+            let Some(op_token) = tokens.get(1).filter(|t| !t.quoted) else { return tokens };
+            let Some(op) = OPS.iter().find(|op| op_token.text.starts_with(**op)) else { return tokens };
+            let rest = op_token.text[op.len()..].to_string();
+            if rest.starts_with('=') {
+                return tokens; // `$x == 3` compares
+            }
+            let mut v = tokens.split_off(2);
+            if !rest.is_empty() {
+                v.insert(0, Token { text: rest, quoted: false });
+            }
+            v
+        }
+    };
+    let is_value = |t: &Token| {
+        t.quoted || t.text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '$' | '@' | '(' | '[' | '-' | '+'))
+    };
+    if rhs.first().is_none_or(is_value) {
+        rhs.clear();
+    }
+    rhs
+}
+
+/// `$x`, `$env:PATH`, `$global:n` (a PowerShell variable, optionally with a scope).
+fn ps_variable(w: &str) -> bool {
+    let Some(name) = w.strip_prefix('$') else { return false };
+    let name = match name.split_once(':') {
+        Some((scope, rest))
+            if ["env", "global", "script", "local", "private"].iter().any(|s| scope.eq_ignore_ascii_case(s)) =>
+        {
+            rest
+        }
+        Some(_) => return false,
+        None => name,
+    };
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// `NAME=value` (a leading environment assignment).
@@ -555,5 +631,34 @@ mod tests {
         assert!(!is_assignment("--x=1"));
         assert!(!is_assignment("1A=2"));
         assert!(!is_assignment("plain"));
+    }
+
+    #[test]
+    fn strips_powershell_assignments() {
+        let s = |line: &str| strip_prefixes(&w(line)).to_vec();
+        assert!(s(r#"$env:RUST_LOG="debug""#).is_empty());
+        assert!(s(r#"$env:CUDA_VISIBLE_DEVICES = "0""#).is_empty());
+        assert!(s("$x = 5").is_empty());
+        assert!(s(r#"$env:PATH += ";C:\x""#).is_empty());
+        assert!(s("$n++").len() == 1, "not an assignment");
+        assert_eq!(s("$out = cargo build --release"), ["cargo", "build", "--release"]);
+        assert_eq!(s("$global:r = npm run build"), ["npm", "run", "build"]);
+        // A command on the right is kept; a value (quoted, number, variable) is not.
+        assert_eq!(s("$log = make 2>&1"), ["make"]);
+        assert!(s(r#"$x = "make""#).is_empty());
+        assert_eq!(s("$out=cargo build"), ["cargo", "build"]);
+        assert_eq!(s("$x =cargo build"), ["cargo", "build"]);
+        assert!(s("$x = 5 + 3").is_empty());
+        assert!(s(r#"$exe = "C:\tools\ffmpeg" + ".exe""#).is_empty());
+        assert!(s("$ErrorActionPreference = 'Stop'").is_empty());
+        assert!(s("$y = $x").is_empty());
+        assert!(s("$a = @(1, 2)").is_empty());
+        assert_eq!(s(r"$r = .\gen.exe -n 3"), [r".\gen.exe", "-n", "3"]);
+        // POSIX: a command in a variable, not an assignment.
+        assert_eq!(s("$CC -o x a.c"), ["$CC", "-o", "x", "a.c"]);
+        assert_eq!(s("$foo:bar = 1"), ["$foo:bar", "=", "1"]);
+        // A comparison is not an assignment.
+        assert_eq!(s("$x == 3"), ["$x", "==", "3"]);
+        assert_eq!(s("$x==3"), ["$x==3"]);
     }
 }
