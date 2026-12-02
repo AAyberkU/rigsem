@@ -67,6 +67,34 @@ may change between minor versions; every such change is listed here.
   dedupes. The ledger schema moves to version 2 (a `dedupe_key` column and a `dedupe_results`
   table); an older rigsem refuses it and runs its jobs without a reservation. Linux testing and
   review notes by @KkelebekK (lock retry, the reason text, untracked outputs) are addressed.
+- Windows: job windows open minimised without taking focus, by @Bilaxten in #14. Agents run
+  programs that open windows (a document export, an app under test, Unity, a headed browser), and
+  each such window used to jump to the front while the person at the PC was typing. rigsem now
+  starts a job's root process with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE` in its
+  `STARTUPINFO`, so the first window it shows opens minimised and inactive. The pull request made
+  it opt-in; the maintainer made it the default on Windows. `rigsem run --focus` opens one job's
+  windows normally (for an app or game shown to the user, or a window that must render or be in
+  the foreground), and `[windows] background_windows = false` turns it off for every job;
+  `--no-focus` is accepted and forces it on. Console programs and the terminal rigsem runs in
+  are unaffected: the job shares that console, its standard handles, working directory and
+  environment, and gets the same command line as before. Batch files (`.bat`, `.cmd`) start the
+  normal way, without the hint, as does any program the hint cannot be set for. Windows applies
+  the hint only to the first window of the started process, so later windows, GUI programs it
+  starts, and programs that ignore the hint or activate themselves can still come to the front.
+  Minimised windows may not render (browsers throttle hidden windows). No effect on macOS and
+  Linux.
+- macOS: keep the Mac awake while a job runs, by @Bilaxten in #20: rigsem holds a
+  `PreventUserIdleSystemSleep` power assertion while a job runs, so the Mac does not idle-sleep in
+  the middle of it. It is on by default (`[macos] keep_awake = true`; the PR proposed it opt-in,
+  the maintainer changed the default to on, since a user who leaves a long job running wants it
+  finished). `keep_awake = false` turns it off for every job, `rigsem run --no-keep-awake` for one
+  job, and `--keep-awake` forces it on (the last of the two flags wins). Only idle system sleep is
+  prevented: the display may still sleep, and closing the lid still sleeps. A job that hangs keeps
+  an open Mac awake, also on battery, until it ends; `--max-time` or `keep_awake = false` are the
+  remedies. The assertion is listed by `pmset -g assertions` as `rigsem: <kind>`, released when
+  the job ends (also after a `--max-time` stop or a failed start) and dropped by the kernel if
+  rigsem dies. A nested run that runs inline and a `--dedupe` duplicate that only waits hold no
+  assertion of their own. `rigsem doctor` reports whether power assertions can be created.
 - macOS: opt-in power rules, by @Bilaxten in #21: `[power]` rules hold new jobs in the queue while
   the Mac is not in shape for heavy work: `defer_on_thermal` (`"moderate"`, `"heavy"` or
   `"trapping"` thermal pressure), `min_battery_percent` (on battery below this charge) and

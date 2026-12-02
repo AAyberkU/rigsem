@@ -34,7 +34,8 @@ hook does not know (your own scripts, unusual tools) you wrap yourself.
 ```
 rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
            [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION]
-           [--dedupe] -- <program> [args...]
+           [--dedupe] [--focus|--no-focus] [--keep-awake|--no-keep-awake]
+           -- <program> [args...]
 ```
 
 - Everything after `--` is the command, started directly (no shell). Put the heavy program
@@ -59,6 +60,11 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
   almost nothing, so put that program directly after `--`.
+- macOS keeps the Mac from idle-sleeping while a job runs, by default (`[macos] keep_awake`).
+  Only idle system sleep: the display may still sleep and closing the lid still sleeps. A job
+  that hangs keeps an open Mac awake, also on battery, until it ends, which is one more reason
+  for `--max-time` on a job that may hang. `--no-keep-awake` lets the Mac sleep during one job,
+  `--keep-awake` forces it on when the user set `keep_awake = false`.
 - `--dedupe`: when several agents start the same long job (same command, same directory, same
   clean git commit), only the first runs. The others print `rigsem: same job already running
   (pid N, started X ago), waiting for its result` and exit with its exit code.
@@ -70,6 +76,13 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   - Environment variables, `--ram`, `--cpu` and `--session` are not compared: two runs that
     differ only there share one run. Give them different `--kind` values to keep them apart.
   - Without the flag every run starts.
+- Windows: job windows open minimised and unfocused by default, so they do not steal focus
+  from the person at the PC. Pass `--focus` when the window must be visible or focused:
+  showing an app or game to the user, a headed browser or game that must render on screen
+  for screenshots or tests, anything that relies on being the foreground window. Minimised
+  windows may not render (browsers throttle hidden windows). Only the first window of the
+  started program is minimised; later windows can still come forward. No effect on macOS
+  and Linux.
 
 Examples:
 

@@ -153,6 +153,7 @@ Ignored on macOS and Linux.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
+| `background_windows` | `true` | Start every job with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE` in its `STARTUPINFO`, so GUI programs a job runs (a document export, an app under test, a headed browser) open minimised and do not take focus from the person at the PC. `false` turns it off for every job; `rigsem run --focus` turns it off for one job (an app or game shown to the user, a headed browser or game that must render on screen, anything that needs the foreground window), and `--no-focus` forces it on. Minimised windows may not render: browsers, for example, throttle hidden windows. Limits: Windows applies the hint only to the first window the started process shows (it is the default of that process's first `ShowWindow` call), and a program that starts another GUI process does not pass the hint on; programs that ignore it, show their window another way (for example `SW_SHOWNORMAL` to a window they already created, or by activating it) or are not a plain executable still come to the front. Console programs and the terminal you run rigsem in are unaffected: the job shares that console. Batch files (`.bat`, `.cmd`) are started the normal way, without the hint, as are programs the hint cannot be set for. rigsem does not move or minimise windows later. |
 
 Runaway limits, both **off by default**. Like `defaults.max_run_s` they are limits you ask for;
 without them rigsem stops no job for its memory or process count. These
@@ -191,6 +192,14 @@ breakaway when `allow_breakaway` is on, packaged Microsoft Store apps) are neith
 stopped, although rigsem still measures them. A process that outlives the job's main program (a
 build server or daemon) stays in the job object and keeps its limits after rigsem exits; rigsem
 no longer watches it, so a hit then only makes that allocation or process start fail.
+
+## `[macos]`
+
+Ignored on Windows and Linux.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_awake` | `true` | Hold an IOKit power assertion (`PreventUserIdleSystemSleep`) while a job runs, so macOS does not idle-sleep the system in the middle of a build or encode. It only prevents idle system sleep: the display may still sleep, and closing the lid, the Apple menu or the power button still put the Mac to sleep. The assertion exists only between the job's start and its end and is listed by `pmset -g assertions` as `rigsem: <kind>`. A job that hangs therefore keeps an open Mac awake, also on battery, until it ends: set a maximum run time (`defaults.max_run_s`, `--max-time`) or turn this off. `false` turns it off for every job; `rigsem run --no-keep-awake` turns it off for one job and `--keep-awake` on (the flag wins over this key). If the assertion cannot be created, rigsem prints one warning and runs the job anyway. A nested run that runs inline and a `--dedupe` duplicate that only waits take none of their own. |
 
 ## Example
 

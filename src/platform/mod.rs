@@ -33,6 +33,21 @@ mod unsupported;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub use self::unsupported::*;
 
+/// Stand-in where there is no power assertion (`macos.keep_awake` is macOS only).
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+pub struct KeepAwake;
+
+#[cfg(not(target_os = "macos"))]
+impl KeepAwake {
+    pub fn acquire(_reason: &str) -> anyhow::Result<KeepAwake> {
+        anyhow::bail!("keeping the machine awake is only supported on macOS")
+    }
+
+    /// Nothing to release here; never reached, `acquire` always fails.
+    pub fn release(self) {}
+}
+
 /// The exit code of `rigsem run` (and of the job's processes) when rigsem ended the job at an
 /// opt-in runaway limit (`windows.memory_limit_*`, `windows.active_process_limit`).
 pub const LIMIT_EXIT_CODE: i32 = 125;
@@ -61,6 +76,11 @@ pub struct LaunchOptions {
     /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
     /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
     pub allow_breakaway: bool,
+    /// Windows only: start the job's root process with `STARTF_USESHOWWINDOW` and
+    /// `SW_SHOWMINNOACTIVE`, so its first window opens minimised and does not take focus
+    /// (`windows.background_windows`, on by default; `rigsem run --focus` turns it off for one
+    /// job). Ignored elsewhere.
+    pub background_windows: bool,
     /// Windows only, opt-in (`windows.memory_limit_*`): the most memory, in MiB, that all processes of
     /// the job may commit together. Past it, allocations fail and rigsem stops the job
     /// (`Job::limit_hit`). None = no limit. Ignored elsewhere.
@@ -82,6 +102,7 @@ impl Default for LaunchOptions {
             reserve_threads: 0,
             systemd_scope: None,
             allow_breakaway: false,
+            background_windows: true,
             memory_limit_mb: None,
             active_process_limit: None,
             env: Vec::new(),
@@ -181,6 +202,8 @@ pub(crate) fn parent_chain(start: ProcId, parent_of: impl Fn(&ProcId) -> Option<
 // pub fn ignore_ctrl_c();
 // pub fn list_gpus() -> anyhow::Result<Vec<GpuInfo>>;
 // pub fn doctor() -> Vec<Check>;
+// /// macOS: holds a power assertion that stops idle system sleep until dropped (on by default).
+// pub struct KeepAwake;  impl KeepAwake { pub fn acquire(reason: &str) -> anyhow::Result<KeepAwake>; pub fn release(self); }
 
 #[allow(dead_code)]
 fn _signature_check() {

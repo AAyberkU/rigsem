@@ -30,6 +30,7 @@ pub fn doctor() -> Vec<Check> {
     checks.push(gpu_load_check());
     checks.push(thermal_check());
     checks.push(power_source_check());
+    checks.push(keep_awake_check());
     checks
 }
 
@@ -77,6 +78,16 @@ fn power_source_check() -> Check {
         None => "Low Power Mode not readable",
     };
     Check { name: "power".into(), ok: true, detail: format!("{source}, {charge}, {lpm}") }
+}
+
+/// Informational: can rigsem hold a power assertion (`macos.keep_awake`, on by default)? Creates
+/// one and drops it.
+fn keep_awake_check() -> Check {
+    let detail = match super::awake::KeepAwake::acquire("doctor") {
+        Ok(_) => "power assertions can be created (macos.keep_awake works)".to_string(),
+        Err(e) => format!("power assertions cannot be created ({e:#}); with macos.keep_awake jobs only warn"),
+    };
+    Check { name: "keep-awake".into(), ok: true, detail }
 }
 
 fn check(name: &str, result: Result<String>) -> Check {

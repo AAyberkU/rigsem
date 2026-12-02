@@ -28,6 +28,7 @@ pub struct Config {
     pub output: OutputConfig,
     pub linux: LinuxConfig,
     pub windows: WindowsConfig,
+    pub macos: MacosConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -340,6 +341,11 @@ pub struct WindowsConfig {
     /// runs outside the job, so those jobs measure almost nothing. `rigsem run --allow-breakaway`
     /// turns it on for one job. Ignored on macOS and Linux.
     pub allow_breakaway: bool,
+    /// Start the job's root process with `STARTF_USESHOWWINDOW` and `SW_SHOWMINNOACTIVE`, so the
+    /// first window it shows opens minimised and without taking focus from the person using the
+    /// PC. On by default; `false` turns it off for every job, and `rigsem run --focus` turns it
+    /// off for one job. Ignored on macOS and Linux.
+    pub background_windows: bool,
     /// Opt-in runaway limit: the whole job (every process in it) may commit at most this many
     /// times its RAM reservation. `0` turns the limit off (the default). See `memory_limit_mb`.
     pub memory_limit_factor: f64,
@@ -357,6 +363,7 @@ impl Default for WindowsConfig {
     fn default() -> Self {
         Self {
             allow_breakaway: false,
+            background_windows: true,
             memory_limit_factor: 0.0,
             memory_limit_min_mb: 2048,
             memory_limit_max_mb: 0,
@@ -382,6 +389,29 @@ impl WindowsConfig {
     /// The active process ceiling, or None when it is off.
     pub fn process_limit(&self) -> Option<u32> {
         (self.active_process_limit > 0).then_some(self.active_process_limit)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MacosConfig {
+    /// Hold a power assertion (`PreventUserIdleSystemSleep`) while a job runs, so the Mac does not
+    /// idle-sleep in the middle of it. On by default. The display may still sleep. `rigsem run
+    /// --no-keep-awake` turns it off for one job, `--keep-awake` on. Ignored on Windows and Linux.
+    pub keep_awake: bool,
+}
+
+impl Default for MacosConfig {
+    fn default() -> Self {
+        Self { keep_awake: true }
+    }
+}
+
+impl MacosConfig {
+    /// Whether a job keeps the machine awake: the per-run flag (`--keep-awake` /
+    /// `--no-keep-awake`) when given, else the config key. Always false off macOS.
+    pub fn wants_keep_awake(&self, flag: Option<bool>) -> bool {
+        cfg!(target_os = "macos") && flag.unwrap_or(self.keep_awake)
     }
 }
 
@@ -557,6 +587,37 @@ max_run_s = 1800
         assert!(Config::parse("[power]\ndefer_on_thermal = \"serious\"\n").is_err());
         assert!(Config::parse("[power]\nmin_battery_percent = 300\n").is_err());
         assert!(Config::parse("[power]\ndefer_on_heat = true\n").is_err());
+    }
+
+    #[test]
+    fn keep_awake_is_on_by_default() {
+        let c = Config::default();
+        assert!(c.macos.keep_awake);
+        let text = Config::default_toml();
+        assert!(text.contains("[macos]\nkeep_awake = true\n"), "{text}");
+        assert!(!Config::parse("[macos]\nkeep_awake = false\n").unwrap().macos.keep_awake);
+        assert!(Config::parse("[queue]\n").unwrap().macos.keep_awake);
+        assert!(Config::parse("[macos]\nawake = true\n").is_err());
+        // The decision: the flag wins over the config, and only on macOS.
+        let on = cfg!(target_os = "macos");
+        assert_eq!(c.macos.wants_keep_awake(None), on);
+        assert_eq!(c.macos.wants_keep_awake(Some(true)), on);
+        assert!(!c.macos.wants_keep_awake(Some(false)));
+        let cfg_off = MacosConfig { keep_awake: false };
+        assert!(!cfg_off.wants_keep_awake(None));
+        assert_eq!(cfg_off.wants_keep_awake(Some(true)), on);
+        assert!(!cfg_off.wants_keep_awake(Some(false)));
+    }
+
+    #[test]
+    fn background_windows_is_on_by_default() {
+        let c = Config::default();
+        assert!(c.windows.background_windows);
+        let text = Config::default_toml();
+        assert!(text.contains("[windows]\nallow_breakaway = false\nbackground_windows = true\n"), "{text}");
+        assert!(Config::parse("[windows]\n").unwrap().windows.background_windows);
+        assert!(!Config::parse("[windows]\nbackground_windows = false\n").unwrap().windows.background_windows);
+        assert!(Config::parse("[windows]\nno_focus = true\n").is_err());
     }
 
     #[test]

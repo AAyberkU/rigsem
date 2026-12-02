@@ -215,11 +215,22 @@ mod tests {
         cfg.gpu.game_gpu_threshold_percent = 0.0;
         let mut probe = Probe::new(&cfg).unwrap();
         assert_eq!(probe.detect_game(&[]).unwrap().map(|s| s.to_lowercase()), Some(image.to_lowercase()));
-        // Other copies of this test binary may run in parallel; exclude them all.
-        let same: Vec<u32> =
-            process_entries().unwrap().into_iter().filter(|p| p.image.eq_ignore_ascii_case(&image)).map(|p| p.pid).collect();
-        assert!(same.contains(&std::process::id()));
-        assert_eq!(probe.detect_game(&same).unwrap(), None);
+        // Other copies of this test binary may run in parallel; exclude them all. Job tests start
+        // new copies (`hog_helper`) at any time, and one that starts between the two snapshots
+        // is found, so take a few tries.
+        let found = (0..5)
+            .map(|_| {
+                let same: Vec<u32> = process_entries()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|p| p.image.eq_ignore_ascii_case(&image))
+                    .map(|p| p.pid)
+                    .collect();
+                assert!(same.contains(&std::process::id()));
+                probe.detect_game(&same).unwrap()
+            })
+            .find(Option::is_none);
+        assert_eq!(found, Some(None));
     }
 
     #[test]
