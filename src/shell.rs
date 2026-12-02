@@ -271,8 +271,9 @@ fn non_empty(s: String) -> Option<String> {
 
 /// The script of `sh [options] -c <script>`. Options end at the first word that is not one
 /// (`bash build.sh -c release` runs `build.sh` with the arguments `-c release`), `-c` may come in
-/// a cluster (`-lc`, `-ec`), `-o`/`+o`/`-O`/`+O` and `--rcfile`/`--init-file` take the next
-/// word, and the script is the first word after the options (`bash -c -e 'make'`).
+/// a cluster (`-lc`, `-ec`), `-o`/`+o`/`-O`/`+O`, `--rcfile`/`--init-file` and zsh's
+/// `--emulate` take the next word, and the script is the first word after the options
+/// (`bash -c -e 'make'`).
 fn posix_c_script(args: &[String]) -> Option<String> {
     let mut has_c = false;
     let mut i = 0;
@@ -282,7 +283,7 @@ fn posix_c_script(args: &[String]) -> Option<String> {
             break;
         }
         if let Some(long) = a.strip_prefix("--") {
-            i += if matches!(long, "rcfile" | "init-file") { 2 } else { 1 };
+            i += if matches!(long, "rcfile" | "init-file" | "emulate") { 2 } else { 1 };
             continue;
         }
         let Some(cluster) = a.strip_prefix('-').or_else(|| a.strip_prefix('+')) else { break };
@@ -394,6 +395,7 @@ mod tests {
         assert_eq!(s(&["bash", "+o", "histexpand", "-O", "extglob", "-c", "make"]).as_deref(), Some("make"));
         assert_eq!(s(&["bash", "--norc", "--rcfile", "x.rc", "-lc", "make"]).as_deref(), Some("make"));
         assert_eq!(s(&["sh", "-c", "--", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["zsh", "--emulate", "sh", "-c", "cargo build"]).as_deref(), Some("cargo build"));
         assert_eq!(s(&["sh", "-c"]), None);
         assert_eq!(s(&["sh", "-e", "script.sh"]), None);
         assert_eq!(s(&["cmd.exe", "/d", "/C", "npm", "run", "build"]).as_deref(), Some("npm run build"));
