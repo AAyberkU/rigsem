@@ -219,7 +219,9 @@ fn sysfs_slot(bus_id: &str) -> Option<String> {
 }
 
 fn text(buf: &[c_char]) -> String {
-    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    // `c_char` is `i8` on x86_64 and `u8` on aarch64; `to_ne_bytes` gives the byte on both
+    // (`c as u8` is an unnecessary cast there, which clippy rejects).
+    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c.to_ne_bytes()[0]).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -398,6 +400,14 @@ mod tests {
     }
 
     #[test]
+    fn c_strings_stop_at_nul_and_keep_high_bytes() {
+        // "Gö" in UTF-8 is 47 C3 B6: bytes above 0x7f are negative where c_char is i8.
+        let buf: Vec<c_char> = [0x47u8, 0xC3, 0xB6, 0, 0x41].iter().map(|&b| c_char::from_ne_bytes([b])).collect();
+        assert_eq!(text(&buf), "Gö");
+        assert_eq!(text(&[]), "");
+    }
+
+    #[test]
     fn struct_layouts_match_nvml_h() {
         assert_eq!(size_of::<ProcessInfo>(), 24);
         assert_eq!(size_of::<UtilSample>(), 32);
@@ -406,8 +416,14 @@ mod tests {
     }
 
     /// Only meaningful on a machine with the NVIDIA driver; elsewhere NVML is simply absent.
+    /// Skipped while any NVIDIA GPU sleeps: `nvmlInit` would wake it, which rigsem itself never
+    /// does, and a test run should not either.
     #[test]
     fn devices_are_listed_when_nvml_works() {
+        use super::super::gpu;
+        if gpu::nvidia_pci_slots().iter().any(|s| gpu::asleep(s)) {
+            return;
+        }
         let Some(s) = session() else { return };
         for d in s.devices() {
             assert!(!d.name.is_empty() && d.total_bytes > 0, "{d:?}");

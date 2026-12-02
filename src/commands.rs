@@ -8,7 +8,7 @@ use crate::ledger::{Event, Ledger, Ticket, TicketState, reserved_total};
 use crate::planner;
 use crate::platform::{self, Check, Probe};
 use crate::runner::RunArgs;
-use crate::types::{Declared, GpuClass, LiveUsage, Resources, RunRecord, SystemSnapshot};
+use crate::types::{Declared, GpuClass, LiveUsage, PowerState, Resources, RunRecord, SystemSnapshot};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
@@ -51,6 +51,8 @@ struct StatusView {
     /// Waiting tickets with the reasons they cannot start now.
     waiting: Vec<(Ticket, Vec<String>)>,
     events: Vec<Event>,
+    /// What the machine reports about heat and power, while a `[power]` rule is on.
+    power: Option<PowerState>,
     now_ms: i64,
 }
 
@@ -67,6 +69,7 @@ impl StatusView {
         let cap = admission::capacity(&snap, &running, cfg);
         let reserved = reserved_total(&running);
         let heavy_running = running.iter().filter(|t| t.request.gpu == GpuClass::Heavy).count();
+        let power = cfg.power.active().then_some(snap.power);
         let waiting = queue
             .iter()
             .map(|t| {
@@ -77,7 +80,7 @@ impl StatusView {
                 (t.clone(), reasons)
             })
             .collect();
-        StatusView { snap, cap, reserved, heavy_running, running, waiting, events, now_ms }
+        StatusView { snap, cap, reserved, heavy_running, running, waiting, events, power, now_ms }
     }
 
     fn discrete_gpu_total(&self) -> Option<u64> {
@@ -200,6 +203,7 @@ impl StatusView {
                 "reserved": self.reserved.cpu_threads,
             },
             "heavy_gpu": { "running": self.heavy_running, "slots": c.heavy_slots },
+            "power": self.power,
             "running": running,
             "waiting": waiting,
             "warnings": self.events,
@@ -344,13 +348,16 @@ pub fn history(kind: Option<&str>, json: bool) -> Result<i32> {
     let runs = ledger.runs_for_kind(&kind, cfg.history.window)?;
     let plan = planner::plan(&kind, &Declared::default(), &runs, &cfg);
     if json {
-        // `unmeasured`: the planner ignores the run (it measured almost nothing).
+        // `unmeasured`: the planner ignores the run (it measured almost nothing). `timed_out`:
+        // rigsem stopped it at its maximum run time; `limit_hit` (only when set): rigsem stopped
+        // it at a Windows runaway limit. The planner ignores both as well.
         let runs: Vec<Value> = runs
             .iter()
             .map(|r| {
                 let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("unmeasured".into(), Value::Bool(planner::measured_almost_nothing(r)));
+                    obj.insert("timed_out".into(), Value::Bool(r.timed_out));
                 }
                 v
             })
@@ -388,7 +395,12 @@ fn run_line(r: &RunRecord, now: i64) -> String {
     if r.overuse {
         l.push_str("  overuse");
     }
-    if planner::measured_almost_nothing(r) {
+    // One reason the planner ignores the run; a run has at most one stop reason (see `runner`).
+    if let Some(hit) = r.limit_hit {
+        l.push_str(&format!("  stopped ({} limit)", hit.as_str()));
+    } else if r.timed_out {
+        l.push_str("  timed out");
+    } else if planner::measured_almost_nothing(r) {
         l.push_str("  unmeasured");
     }
     l
@@ -412,11 +424,13 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
     Check { name: name.to_string(), ok, detail: detail.into() }
 }
 
-fn rigsem_checks() -> Vec<Check> {
+/// The checks of rigsem itself, and the config they loaded (defaults when it is missing or
+/// broken), which the platform checks need to see the same GPU choice as a real run.
+fn rigsem_checks() -> (Vec<Check>, Config) {
     let mut checks = Vec::new();
     let paths = match Paths::resolve() {
         Ok(p) => p,
-        Err(e) => return vec![check("paths", false, format!("{e:#}"))],
+        Err(e) => return (vec![check("paths", false, format!("{e:#}"))], Config::default()),
     };
     let cfg = match Config::load(&paths.config_file) {
         Ok(cfg) => {
@@ -430,6 +444,9 @@ fn rigsem_checks() -> Vec<Check> {
         }
     };
     checks.push(pattern_check(&cfg));
+    if cfg.power.active() && !cfg!(target_os = "macos") {
+        checks.push(check("power config", true, "[power] rules are set, but only macOS reads them; ignored here"));
+    }
     let db = Ledger::open(&paths.db_file).and_then(|mut l| l.cleanup_stale(&platform::is_alive));
     checks.push(match db {
         Ok(_) => check("database", true, format!("{} (writable)", paths.db_file.display())),
@@ -439,7 +456,7 @@ fn rigsem_checks() -> Vec<Check> {
         Some(p) => check("PATH", true, format!("rigsem found at {}", p.display())),
         None => check("PATH", false, "rigsem is not on PATH (the Claude Code hook calls it by name)"),
     });
-    checks
+    (checks, cfg)
 }
 
 /// Hook patterns are compiled the way the hook uses them (anchored; ignore patterns unanchored).
@@ -464,8 +481,9 @@ fn pattern_check(cfg: &Config) -> Check {
 }
 
 pub fn doctor(json: bool) -> Result<i32> {
-    let mut checks = platform::doctor();
-    checks.extend(rigsem_checks());
+    let (rigsem, cfg) = rigsem_checks();
+    let mut checks = platform::doctor(&cfg);
+    checks.extend(rigsem);
     let failed = checks.iter().filter(|c| !c.ok).count();
     if json {
         print_json(&json!({ "ok": failed == 0, "checks": checks }))?;
@@ -527,6 +545,7 @@ mod tests {
                 },
                 dedicated_used_mb: 1000,
             }),
+            power: Default::default(),
         }
     }
 
@@ -567,7 +586,17 @@ mod tests {
             gpu: GpuClass::None,
         };
         let heavy_running = running.iter().filter(|t| t.request.gpu == GpuClass::Heavy).count();
-        StatusView { snap: snap(gpu), cap: cap(!gpu), reserved, heavy_running, running, waiting, events, now_ms: 161_000 }
+        StatusView {
+            snap: snap(gpu),
+            cap: cap(!gpu),
+            reserved,
+            heavy_running,
+            running,
+            waiting,
+            events,
+            power: None,
+            now_ms: 161_000,
+        }
     }
 
     #[test]
@@ -659,6 +688,8 @@ mod tests {
             gpu_heavy: true,
             gpu_measured: true,
             overuse: true,
+            limit_hit: None,
+            timed_out: false,
         };
         assert_eq!(
             run_line(&r, 7_200_000),
@@ -666,6 +697,8 @@ mod tests {
         );
         let quiet = RunRecord { peak_vram_mb: 0, avg_gpu_util: 0.0, waited_ms: 0, overuse: false, ..r };
         assert_eq!(run_line(&quiet, 30_000), " 30s ago     42s  exit 0  RAM 2.3 GB  CPU 5.1");
+        let stopped = RunRecord { exit_code: Some(125), limit_hit: Some(crate::types::LimitKind::Memory), ..quiet.clone() };
+        assert_eq!(run_line(&stopped, 30_000), " 30s ago     42s  exit 125  RAM 2.3 GB  CPU 5.1  stopped (memory limit)");
         let unmeasured = RunRecord { wall_ms: 473_000, peak_ram_mb: 10, avg_cores: 0.0, ..quiet };
         assert_eq!(run_line(&unmeasured, 30_000), " 30s ago   7m53s  exit 0  RAM 0.0 GB  CPU 0.0  unmeasured");
     }
