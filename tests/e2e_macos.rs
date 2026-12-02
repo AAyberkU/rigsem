@@ -138,6 +138,57 @@ fn status_json_reports_the_apple_gpu_as_integrated() {
 }
 
 #[test]
+fn doctor_reports_the_thermal_level_and_the_power_source() {
+    let home = Home::new("doctor-power", "");
+    // The exit code is 1 when any check fails (rigsem may not be on PATH in a test run); the JSON is complete.
+    let v: Value = serde_json::from_slice(&home.output(&["doctor", "--json"]).stdout).unwrap();
+    let detail = |name: &str| {
+        let c = v["checks"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("{name}: {v}"));
+        assert_eq!(c["ok"], true, "{c}");
+        c["detail"].as_str().unwrap().to_string()
+    };
+    assert!(detail("thermal").starts_with("thermal pressure "), "{v}");
+    let power = detail("power");
+    assert!(power.contains("Low Power Mode"), "{power}");
+}
+
+#[test]
+fn status_json_has_power_readings_only_while_a_rule_is_on() {
+    let off = Home::new("power-off", "");
+    assert!(off.json(&["status", "--json"])["power"].is_null());
+    let on = Home::new(
+        "power-on",
+        "[power]\ndefer_on_thermal = \"trapping\"\nmin_battery_percent = 1\ndefer_in_low_power_mode = true\n",
+    );
+    let p = &on.json(&["status", "--json"])["power"];
+    assert!(p["thermal_level"].as_u64().unwrap() <= 4, "{p}");
+    assert!(p["on_battery"].is_boolean(), "{p}");
+    assert!(p["low_power_mode"].is_boolean(), "{p}");
+}
+
+#[test]
+fn power_rule_holds_a_job_only_while_the_mac_is_in_that_state() {
+    // Low Power Mode is usually off: then the job runs as without the rule. When it is on, the job
+    // waits and says why. Either way the answer matches what `status` reads.
+    let home = Home::new("power-lpm", "[power]\ndefer_in_low_power_mode = true\n");
+    let lpm = home.json(&["status", "--json"])["power"]["low_power_mode"].as_bool().unwrap();
+    let mut job = home.spawn_in_group(&["run", "--kind", "power", "--", "true"]);
+    if lpm {
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(job.try_wait().unwrap().is_none(), "the job must wait in Low Power Mode");
+        let status = text(&home.output(&["status"]).stdout);
+        assert!(status.contains("power: Low Power Mode is on"), "{status}");
+        // SAFETY: the job's process group leader is this child.
+        unsafe { libc::killpg(job.id() as i32, libc::SIGTERM) };
+        let _ = job.wait();
+    } else {
+        let (code, err) = finish(job);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(!err.contains("power:"), "{err}");
+    }
+}
+
+#[test]
 fn second_job_queues_until_the_first_finishes() {
     // A 2 GiB machine and 1 GiB per job: the second job has to wait.
     let home = Home::new("queue", "[ram]\ntotal_override_mb = 2048\n");

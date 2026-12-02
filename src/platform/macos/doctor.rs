@@ -4,7 +4,7 @@ use super::probe::physical_memory_mb;
 use super::process::{current_process, usage};
 use super::{logical_cpus, sysctl_string};
 use crate::platform::Check;
-use crate::types::GpuInfo;
+use crate::types::{GpuInfo, PowerState};
 use anyhow::{Context, Result};
 
 /// Adapter id of the one GPU macOS reports.
@@ -28,6 +28,8 @@ pub fn list_gpus() -> Result<Vec<GpuInfo>> {
 pub fn doctor() -> Vec<Check> {
     let mut checks = vec![os_check(), cpu_check(), ram_check(), gpu_check(), process_check(), priority_check()];
     checks.push(gpu_load_check());
+    checks.push(thermal_check());
+    checks.push(power_source_check());
     checks.push(keep_awake_check());
     checks
 }
@@ -47,6 +49,35 @@ fn gpu_load_check() -> Check {
         None => "; per-process GPU time not available, a job's GPU load is unmeasured (set --gpu or rely on history)".into(),
     });
     Check { name: "gpu-load".into(), ok: true, detail }
+}
+
+/// Informational: the readings that `[power]` rules use. Unreadable is not a failure; the rules
+/// then never hold a job.
+fn thermal_check() -> Check {
+    let detail = match super::power::thermal_level() {
+        Some(level) => format!(
+            "thermal pressure {} ({level}); [power] defer_on_thermal holds new jobs from moderate (1), heavy (2) or trapping (3)",
+            PowerState::thermal_name(level)
+        ),
+        None => "thermal pressure not readable; defer_on_thermal would never hold a job".to_string(),
+    };
+    Check { name: "thermal".into(), ok: true, detail }
+}
+
+fn power_source_check() -> Check {
+    let (on_battery, percent) = super::power::battery();
+    let source = match on_battery {
+        Some(true) => "battery power",
+        Some(false) => "AC power",
+        None => "power source not readable",
+    };
+    let charge = percent.map_or("no internal battery".to_string(), |p| format!("battery {p} %"));
+    let lpm = match super::power::low_power_mode() {
+        Some(true) => "Low Power Mode on",
+        Some(false) => "Low Power Mode off",
+        None => "Low Power Mode not readable",
+    };
+    Check { name: "power".into(), ok: true, detail: format!("{source}, {charge}, {lpm}") }
 }
 
 /// Informational: can rigsem hold a power assertion (`macos.keep_awake`, on by default)? Creates

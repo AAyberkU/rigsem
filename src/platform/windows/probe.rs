@@ -62,7 +62,13 @@ impl Probe {
             Some(cap) => (cap, available.min(cap)),
             None => (total, available),
         };
-        Ok(SystemSnapshot { ram_total_mb, ram_available_mb, logical_cpus: logical_cpus(), gpu: self.gpu_snapshot() })
+        Ok(SystemSnapshot {
+            ram_total_mb,
+            ram_available_mb,
+            logical_cpus: logical_cpus(),
+            gpu: self.gpu_snapshot(),
+            power: Default::default(),
+        })
     }
 
     fn gpu_snapshot(&self) -> Option<GpuSnapshot> {

@@ -209,6 +209,10 @@ waits for the heavy GPU slot or for a game). When no rigsem job runs and the old
 10 minutes, it starts even if programs outside rigsem hold the RAM or VRAM it reserved, so the
 queue never waits forever for memory rigsem does not manage.
 
+On a Mac you can also let the queue wait while the machine is not in shape for heavy work: under
+thermal pressure, on a low battery or in Low Power Mode (`[power]`, off by default). Only new jobs
+wait, with the reason in the queue line; running jobs are never touched.
+
 ## Configuration
 
 rigsem works with no config. To change anything, run `rigsem config init` and edit the file
@@ -222,6 +226,10 @@ margin_percent = 5.0        # RAM that jobs never take
 heavy_slots = 1             # heavy GPU jobs at once
 defer_for_games = true      # hold heavy GPU jobs while a game runs
 game_processes = ["GTA5.exe"]
+
+[power]                     # macOS only, all off by default
+defer_on_thermal = "heavy"  # new jobs wait while the Mac is thermally throttled
+min_battery_percent = 20    # ... and while on battery below this charge
 
 [hook]
 extra_patterns = ['mytool\s+bake\b']   # more commands for the hook to wrap

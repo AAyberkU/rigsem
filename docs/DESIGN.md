@@ -299,8 +299,22 @@ untested.
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
   measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
   GPU counters and the per-process GPU time are readable (informational: unavailable only means a
-  job's GPU load is unmeasured), and whether a power assertion can be created (informational,
-  `keep-awake`).
+  job's GPU load is unmeasured), whether a power assertion can be created (informational,
+  `keep-awake`), and the power state: `thermal` (the pressure level now) and `power`
+  (power source, battery charge, Low Power Mode), also informational.
+- **Power state** (`src/platform/macos/power.rs`, only read while a `[power]` rule is on, filling
+  `SystemSnapshot.power`; no Objective-C, no subprocess). Thermal pressure: libSystem
+  `notify_register_check("com.apple.system.thermalpressurelevel")` and `notify_get_state`, values of
+  `OSThermalPressureLevel` on macOS (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping; they
+  map to `ProcessInfo.thermalState` nominal, fair, serious, critical). Power source: IOKit
+  `IOPSCopyPowerSourcesInfo` and `IOPSGetProvidingPowerSourceType` ("Battery Power" or "AC Power");
+  charge: `Current Capacity` over `Max Capacity` of the `InternalBattery` entry of
+  `IOPSCopyPowerSourcesList`, in percent. Low Power Mode: the notify key
+  `com.apple.system.lowpowermode` (0 or 1) that powerd keeps current and that backs
+  `ProcessInfo.isLowPowerModeEnabled`; the key is not documented by Apple (it is also what the
+  `NSProcessInfoPowerStateDidChangeNotification` machinery uses), so a value other than 0 or 1 counts
+  as unknown. `pmset -g` is not used: it would be a subprocess per poll, and it only shows the
+  stored setting. Each field that cannot be read is None and never holds a job.
 
 ## Platform layer (Linux)
 
@@ -525,11 +539,20 @@ owner is dead and every `job_procs` entry is dead (an orphaned job keeps its lea
    rule. The decision is `AdmitIdle`, and the runner prints
    `rigsem: started <kind> after 10m0s although only 3.1 GB RAM is free (memory held by programs
    outside rigsem)`.
-6. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
+6. **Power rules** (`power_hold`, opt-in `[power]`, read from `snap.power`; macOS only, see the
+   macOS platform layer). Checked after the order rules and before anything can admit: while a rule
+   holds, the candidate waits, whatever it needs and even if the idle rule would start it. The
+   reasons are then only the power ones, `power: thermal pressure heavy` (level at or above
+   `defer_on_thermal`), `power: on battery 18 % (below 20 %)` (on battery and charge below
+   `min_battery_percent`; AC power never holds), `power: Low Power Mode is on`, and the position
+   stays the candidate's. Running jobs are never touched, only new admissions wait. An unknown reading
+   (not macOS, unreadable key, no battery) never holds. Unlike a game, the hold applies to every job.
+   There is no maximum wait, as for games; the reason is in the queue line and in `rigsem status`.
+7. **Wait info.** Position (1-based among waiting tickets), total waiting, and one reason per
    blocking check, e.g. `RAM: needs 8.0 GB, 3.2 GB free`, `VRAM: needs 6.0 GB, 2.9 GB free`,
    `CPU: needs 8 threads, 4 free`, `GPU: heavy slot busy (python:train.py)`,
    `GPU: waiting while a game runs (GTA5.exe)`, `queue: 2 older jobs first`,
-   `queue: 2 older jobs fit first`.
+   `queue: 2 older jobs fit first`, `power: thermal pressure heavy`.
 
 ## Dedupe
 
@@ -675,7 +698,8 @@ section talks about the remaining runs.
    and skip steps 2 to 8 (and dedupe: an inline run never enqueues or waits for a duplicate).
    Derive kind; plan. With `--dedupe` (or `queue.dedupe`): look for an identical queued or
    running job first (see "Dedupe"); a duplicate waits for it and exits with its code.
-2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
+2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot` (on macOS it also reads the
+   power state when a `[power]` rule is on), game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
    then every `queue.notify_every_s` print `rigsem: still waiting (2m10s): <reasons>`. Sleep

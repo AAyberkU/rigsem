@@ -58,7 +58,24 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 | `game_processes` | `[]` | Process names that count as a running game, for example `["GTA5.exe", "eldenring.exe"]`. On macOS use the process name (`.exe` is ignored), for example `["Cyberpunk2077"]`. On Linux the process name or, for Wine and Proton games, the `.exe` name (both case-insensitive). |
 | `game_gpu_threshold_percent` | `40.0` | Also treat any non-rigsem process whose 3D-engine use reaches this as a game. `0` turns this detection off. Only used when `defer_for_games` is on. On macOS the process's GPU time (IOKit, per process) over a window of at least 5 s is used (the driver counts GPU time in chunks of a few seconds); the first check only takes a baseline, so a game is found by GPU time at the earliest after 5 s, and the window server never counts. On Linux the per-process GPU busy share from NVML (NVIDIA) or DRM fdinfo engine time (AMD, Intel; first check is a baseline); the X server and compositors never count. |
 
-## `[defaults]`
+## `[power]`
+
+Opt-in rules that hold new jobs in the queue while the machine is not in shape for heavy work. Only
+macOS reads them (the Mac's own thermal and power state); Windows and Linux ignore the keys, and
+`rigsem doctor` there does not report a power state. Everything is off by default, and nothing is
+read from the system while every rule is off. A held job waits like any queued job: `rigsem run`
+prints the reason (`power: thermal pressure heavy`, `power: on battery 18 % (below 20 %)`,
+`power: Low Power Mode is on`), and `rigsem status` shows it (also in `--json`, where `power` holds the
+readings). Jobs that already run are never touched. A reading that cannot be taken never holds a
+job. The rules apply to every new job, with or without a GPU, and they also hold a job the idle rule
+would start. There is no time limit: a job waits until the condition clears, or until you stop it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `defer_on_thermal` | `"off"` | Hold new jobs while the thermal pressure macOS reports is at this level or higher: `"off"`, `"moderate"`, `"heavy"` or `"trapping"`. `"heavy"` is the usual choice: the chip is already throttled and more work slows everything down. The levels are the ones of the system's `com.apple.system.thermalpressurelevel` notification (nominal, moderate, heavy, trapping; `ProcessInfo.thermalState` calls them nominal, fair, serious, critical). |
+| `min_battery_percent` | `0` | Hold new jobs while the Mac runs on battery and the charge is below this percent. On AC power nothing is held. `0` turns the rule off. A Mac without a battery never holds. |
+| `defer_in_low_power_mode` | `false` | Hold new jobs while Low Power Mode is on. |
+
 
 The reservation for a job with no history and no estimate, and the optional run time limit.
 
@@ -204,6 +221,10 @@ reserve_threads = 2
 heavy_slots = 1
 defer_for_games = true
 game_processes = ["GTA5.exe", "eldenring.exe"]
+
+[power]
+defer_on_thermal = "heavy"
+min_battery_percent = 20
 
 [defaults]
 ram_mb = 2048
