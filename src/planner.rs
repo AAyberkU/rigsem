@@ -136,11 +136,63 @@ fn simple_commands_at(command: &str, depth: u8) -> Vec<Vec<String>> {
 }
 
 /// Does one simple command (as words) match a heavy pattern? The program is reduced to its
-/// file stem first, so `C:\x\cargo.exe build` matches `cargo\s+build`.
+/// file stem first, so `C:\x\cargo.exe build` matches `cargo\s+build`. For tools whose
+/// global options come before the subcommand, the line is also tried without them, so
+/// `pnpm --filter web build` and `cargo +nightly -q test` match like `pnpm build` and
+/// `cargo test`.
 pub fn matches_heavy(words: &[String], heavy: &[Regex]) -> bool {
     let Some((first, rest)) = words.split_first() else { return false };
-    let text = std::iter::once(program_stem(first)).chain(rest.iter().cloned()).collect::<Vec<_>>().join(" ");
-    heavy.iter().any(|r| r.is_match(&text))
+    let stem = program_stem(first);
+    let text = std::iter::once(stem.clone()).chain(rest.iter().cloned()).collect::<Vec<_>>().join(" ");
+    if heavy.iter().any(|r| r.is_match(&text)) {
+        return true;
+    }
+    let Some(bare) = without_leading_options(&stem, rest) else { return false };
+    let bare = std::iter::once(stem).chain(bare).collect::<Vec<_>>().join(" ");
+    heavy.iter().any(|r| r.is_match(&bare))
+}
+
+/// Global options of these tools that take the next word as their value; written before the
+/// subcommand they would hide it from a pattern such as `pnpm\s+build`.
+const LEADING_VALUE_OPTIONS: &[(&str, &[&str])] = &[
+    ("cargo", &["--manifest-path", "--config", "-Z", "--color", "-C", "--lockfile-path"]),
+    ("npm", &["--prefix", "-w", "--workspace", "--loglevel"]),
+    ("pnpm", &["-C", "--dir", "-F", "--filter", "--loglevel", "--reporter"]),
+    ("yarn", &["--cwd"]),
+    ("bun", &["--cwd", "-F", "--filter"]),
+    ("go", &["-C"]),
+    ("docker", &["--context", "-c", "-H", "--host", "--config", "-l", "--log-level"]),
+];
+
+/// Options of `docker compose` (before its subcommand) that take a value.
+const COMPOSE_VALUE_OPTIONS: &[&str] =
+    &["-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "--ansi", "--progress"];
+
+/// The arguments of one of the tools above without the options before its subcommand (and
+/// before `docker compose`'s subcommand), a `+toolchain` of cargo, and yarn's `workspace <name>`.
+/// None for other programs or when nothing was removed.
+fn without_leading_options<'a>(prog: &str, args: &'a [String]) -> Option<impl Iterator<Item = String> + 'a> {
+    let (_, values) = LEADING_VALUE_OPTIONS.iter().find(|(p, _)| *p == prog)?;
+    let skip = |args: &[String], mut i: usize, values: &[&str]| {
+        while let Some(a) = args.get(i) {
+            if a == "--" || !a.starts_with(['-', '+']) {
+                break;
+            }
+            i += if values.contains(&a.as_str()) { 2 } else { 1 };
+        }
+        i
+    };
+    let mut kept: Vec<usize> = Vec::new();
+    let mut i = skip(args, 0, values);
+    if prog == "yarn" && args.get(i).is_some_and(|a| a == "workspace") {
+        i += 2;
+    }
+    if prog == "docker" && args.get(i).is_some_and(|a| a == "compose") {
+        kept.push(i);
+        i = skip(args, i + 1, COMPOSE_VALUE_OPTIONS);
+    }
+    kept.extend(i..args.len());
+    (kept.len() < args.len()).then(|| kept.into_iter().map(move |k| args[k].clone()))
 }
 
 fn kind_from_shell_at(command: &str, heavy: &[Regex], depth: u8) -> String {
@@ -186,7 +238,10 @@ fn raw_kind(words: &[String], depth: u8) -> String {
         "cmake" => cmake_kind(args),
         "ollama" => ollama_kind(args),
         p if p.starts_with("llama-") || p.starts_with("whisper") => model_kind(p, args),
-        p if SUBCOMMAND_TOOLS.contains(&p) => subcommand_kind(p, args),
+        p if SUBCOMMAND_TOOLS.contains(&p) => match without_leading_options(p, args) {
+            Some(bare) => subcommand_kind(p, &bare.collect::<Vec<_>>()),
+            None => subcommand_kind(p, args),
+        },
         _ => prog,
     }
 }
@@ -626,6 +681,53 @@ mod tests {
         assert_eq!(normalize_kind(&"a".repeat(200)).chars().count(), 80);
         assert_eq!(normalize_kind(""), "unknown");
         assert_eq!(k(&["ollama", "run", &"M".repeat(100)]).len(), 80);
+    }
+
+    #[test]
+    fn heavy_matching_skips_options_before_the_subcommand() {
+        let re = anchored(&default_hook_patterns());
+        let heavy = |s: &str| matches_heavy(&shell::words(s), &re);
+        for c in [
+            "pnpm --filter web build",
+            "pnpm -C web build",
+            "pnpm --filter=web -r test",
+            "npm --prefix web run build",
+            "npm -w web test",
+            "yarn --cwd web build",
+            "yarn workspace web build",
+            "bun --cwd web run build",
+            "cargo +nightly build",
+            "cargo -q test",
+            "cargo --manifest-path a/Cargo.toml test --release",
+            "cargo +nightly -Z build-std build",
+            "go -C svc build ./...",
+            "docker --context remote build .",
+            "docker compose -f dev.yml build web",
+            "docker compose --project-directory x -p demo build",
+        ] {
+            assert!(heavy(c), "{c}");
+        }
+        for c in [
+            "npm --prefix build install",
+            "pnpm -C test install",
+            "cargo --version",
+            "cargo +nightly fmt",
+            "yarn workspace build add react",
+            "docker compose -f build.yml up",
+            "docker --context build ps",
+            "go -C test vet",
+            "git -C build status",
+        ] {
+            assert!(!heavy(c), "{c}");
+        }
+        // The kind leaves them out as well, like `cd web && pnpm build` does.
+        assert_eq!(derive_kind_from_shell("pnpm --filter web build"), "pnpm:build");
+        assert_eq!(derive_kind_from_shell("npm --prefix web run build"), "npm:run:build");
+        assert_eq!(derive_kind_from_shell("yarn workspace web build"), "yarn:build");
+        assert_eq!(derive_kind_from_shell("docker compose -f dev.yml build web"), "docker:compose:build");
+        assert_eq!(derive_kind_from_shell("git pull && go -C svc build ./..."), "go:build");
+        assert!(without_leading_options("cargo", &shell::words("build --release")).is_none());
+        assert!(without_leading_options("ffmpeg", &shell::words("-i a b")).is_none());
     }
 
     #[test]
