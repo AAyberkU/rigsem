@@ -436,13 +436,62 @@ impl Paths {
                 db_file: PathBuf::from(local).join("rigsem").join("rigsem.db"),
             })
         } else {
-            let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-            let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-            let data =
-                std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local").join("share"));
-            Ok(Paths { config_file: cfg.join("rigsem").join("config.toml"), db_file: data.join("rigsem").join("rigsem.db") })
+            let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+            xdg_paths(var("XDG_CONFIG_HOME"), var("XDG_DATA_HOME"), || {
+                // An absolute HOME, else the user database; a relative HOME as the last resort
+                // (rigsem used it before), so the job still runs.
+                var("HOME")
+                    .filter(|h| h.is_absolute())
+                    .or_else(passwd_home)
+                    .or_else(|| var("HOME").filter(|h| !h.as_os_str().is_empty()))
+            })
         }
     }
+}
+
+/// The home directory in the user database (`getpwuid_r`), whatever HOME says.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn passwd_home() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: zeroed passwd is a valid out-value; `buf` outlives the call and the use of `pw_dir`.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call and `buf.len()` is its size.
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: on success `pw_dir` points to a NUL-terminated string inside `buf`.
+    let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+    Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes()))).filter(|p| p.is_absolute())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn passwd_home() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
+/// macOS and Linux: `$XDG_CONFIG_HOME/rigsem/config.toml` and `$XDG_DATA_HOME/rigsem/rigsem.db`,
+/// else under `~/.config` and `~/.local/share`. The XDG spec says to ignore an empty or relative
+/// value; taking it would put the database in whatever directory rigsem runs in, a different
+/// one per project. The home directory is only needed when an XDG variable is not usable.
+fn xdg_paths(config: Option<PathBuf>, data: Option<PathBuf>, home: impl Fn() -> Option<PathBuf>) -> Result<Paths> {
+    let usable = |p: Option<PathBuf>| p.filter(|p| p.is_absolute());
+    let under_home = |rel: &[&str]| -> Result<PathBuf> {
+        let home = home().context("HOME is not set and no home directory was found")?;
+        Ok(rel.iter().fold(home, |p, part| p.join(part)))
+    };
+    let config = match usable(config) {
+        Some(p) => p,
+        None => under_home(&[".config"])?,
+    };
+    let data = match usable(data) {
+        Some(p) => p,
+        None => under_home(&[".local", "share"])?,
+    };
+    Ok(Paths { config_file: config.join("rigsem").join("config.toml"), db_file: data.join("rigsem").join("rigsem.db") })
 }
 
 impl Config {
@@ -477,6 +526,30 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_paths_ignore_empty_and_relative_values() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let home = || p("/home/u");
+        let both = xdg_paths(p("/x/cfg"), p("/x/data"), home).unwrap();
+        assert_eq!(both.config_file, PathBuf::from("/x/cfg/rigsem/config.toml"));
+        assert_eq!(both.db_file, PathBuf::from("/x/data/rigsem/rigsem.db"));
+        // XDG_CONFIG_HOME= and XDG_DATA_HOME=rel: the defaults under the home directory.
+        let bad = xdg_paths(p(""), p("rel"), home).unwrap();
+        assert_eq!(bad.config_file, PathBuf::from("/home/u/.config/rigsem/config.toml"));
+        assert_eq!(bad.db_file, PathBuf::from("/home/u/.local/share/rigsem/rigsem.db"));
+        // Without a home directory, usable XDG variables are enough...
+        assert_eq!(xdg_paths(p("/x/cfg"), p("/x/data"), || None).unwrap(), both);
+        // ...and without them it is an error.
+        assert!(xdg_paths(None, p("/x/data"), || None).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_user_database_has_an_absolute_home() {
+        assert!(passwd_home().is_some_and(|h| h.is_absolute()));
+    }
 
     #[test]
     fn empty_file_is_defaults() {
