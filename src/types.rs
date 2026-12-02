@@ -160,6 +160,11 @@ pub struct RunRecord {
     /// planner does not learn from it. Records written before this field existed read as None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_hit: Option<LimitKind>,
+    /// rigsem stopped the job because it reached its maximum run time (`--max-time`,
+    /// `defaults.max_run_s`). Its usage says nothing about what the job needs, so the planner
+    /// does not learn from it. Records written before this field existed read as false.
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 /// Which opt-in runaway limit stopped a job (Windows).

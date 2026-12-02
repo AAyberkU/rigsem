@@ -418,25 +418,186 @@ fn ctrl_c_reaches_the_job() {
          sys.exit(code)\n",
     )
     .unwrap();
-    let results: Vec<(String, Option<i32>)> = [false, true]
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    // Direct, under rigsem, and inline in a nested run (rigsem inside a rigsem job).
+    let results: Vec<(String, Option<i32>)> = [&[][..], &["run", "-q", "--"], &["run", "-q", "--", rigsem, "run", "--"]]
         .into_iter()
-        .map(|wrapped| {
-            let result = home.dir.join(format!("result-{wrapped}.txt"));
-            let mut cmd = if wrapped {
-                let mut c = home.cmd(&["run", "-q", "--", python]);
-                c.arg(&child);
-                c
+        .enumerate()
+        .map(|(i, prefix)| {
+            let result = home.dir.join(format!("result-{i}.txt"));
+            let mut cmd = if prefix.is_empty() {
+                Command::new(python)
             } else {
-                let mut c = Command::new(python);
-                c.arg(&child);
+                let mut c = home.cmd(prefix);
+                c.arg(python);
                 c
             };
-            let status = cmd.arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
+            let status = cmd.arg(&child).arg(&result).creation_flags(CREATE_NEW_CONSOLE).status().unwrap();
             (std::fs::read_to_string(&result).unwrap_or_default(), status.code())
         })
         .collect();
     assert_eq!(results[0], ("interrupted".to_string(), Some(5)), "direct run");
     assert_eq!(results[1], results[0], "under rigsem");
+    assert_eq!(results[2], results[0], "nested run, inline");
+}
+
+/// A run inside a job on a full machine: the inner run must not queue behind its own parent.
+#[test]
+fn nested_run_runs_inline_on_a_full_machine() {
+    // 2 GiB usable RAM: the outer job holds 1.5 GiB, so a second reservation could never start.
+    let home = Home::new(
+        "nested",
+        "[ram]
+margin_percent = 0.0
+total_override_mb = 2048
+",
+    );
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child = home
+        .cmd(&[
+            "run",
+            "--kind",
+            "e2e:outer",
+            "--ram",
+            "1536M",
+            "--",
+            rigsem,
+            "run",
+            "--kind",
+            "e2e:inner",
+            "--ram",
+            "1536M",
+            "--",
+            "cmd",
+            "/c",
+            "exit",
+            "7",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > WAIT_LIMIT {
+            let _ = child.kill();
+            panic!("nested run did not finish: the inner job queued behind its parent");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert!(err.contains("rigsem: inside job e2e:outer, running inline under its reservation"), "{err}");
+    assert!(!err.contains("queued"), "{err}");
+    assert!(err.contains("rigsem: done e2e:outer in "), "{err}");
+
+    let all = home.json(&["history", "--json"]);
+    let kinds = all["kinds"].as_array().unwrap();
+    assert!(kinds.iter().any(|k| k["kind"] == "e2e:outer" && k["runs"] == 1), "{all}");
+    assert!(!kinds.iter().any(|k| k["kind"] == "e2e:inner"), "{all}");
+}
+
+/// A copied or made-up variable is not a parent job: the run reserves like any other.
+#[test]
+fn forged_job_variable_is_ignored() {
+    let home = Home::new("forged", "");
+    let out = home
+        .cmd(&["run", "--kind", "e2e:forged", "--", "cmd", "/c", "exit", "0"])
+        .env("RIGSEM_JOB", format!("{}:1:1:e2e:fake", std::process::id()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("running inline"), "{err}");
+    assert!(err.contains("rigsem: done e2e:forged in "), "{err}");
+    let all = home.json(&["history", "--json"]);
+    assert!(all["kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "e2e:forged"), "{all}");
+}
+
+/// How many processes run `ping -n <marker> 127...` (the marker is unique to one test).
+fn count_pings(marker: &str) -> usize {
+    // `[x]` in the LIKE pattern keeps this query's own command line from matching itself.
+    let (head, last) = marker.split_at(marker.len() - 1);
+    let query = format!(
+        "(Get-CimInstance Win32_Process -Filter \"CommandLine like '%ping -n {head}[{last}] 127%'\" | Measure-Object).Count"
+    );
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &query]).output().unwrap();
+    text(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("count query failed: {}", text(&out.stderr)))
+}
+
+#[test]
+fn max_run_time_stops_the_whole_tree_with_exit_124() {
+    let home = Home::new("maxtime", "");
+    let started = Instant::now();
+    // cmd starts ping as a child: stopping the job must end both.
+    let out = home.output(&[
+        "run",
+        "--kind",
+        "e2e:hang",
+        "--max-time",
+        "2s",
+        "--",
+        "cmd",
+        "/c",
+        "ping",
+        "-n",
+        "4321",
+        "127.0.0.1",
+    ]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "took {:?}", started.elapsed());
+    assert!(err.contains("rigsem: e2e:hang hit the max run time 2s, stopped"), "{err}");
+    assert!(err.contains("rigsem: stopped e2e:hang in "), "{err}");
+    assert_eq!(count_pings("4321"), 0, "a ping outlived the stop");
+
+    let one = home.json(&["history", "e2e:hang", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert_eq!(one["runs"][0]["exit_code"], 124, "{one}");
+    // The planner did not learn from the stopped run.
+    assert_ne!(one["plan"]["source"], "history", "{one}");
+    let line = text(&home.output(&["history", "e2e:hang"]).stdout);
+    assert!(line.contains("exit 124") && line.contains("timed out"), "{line}");
+}
+
+#[test]
+fn a_job_under_the_max_run_time_is_unaffected() {
+    let home = Home::new("maxtime-ok", "");
+    let out = home.output(&["run", "--kind", "e2e:quick", "--max-time", "30s", "--", "cmd", "/c", "echo fine& exit 3"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(text(&out.stdout).trim(), "fine");
+    assert!(!err.contains("max run time") && err.contains("rigsem: done e2e:quick"), "{err}");
+    let one = home.json(&["history", "e2e:quick", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], false, "{one}");
+}
+
+#[test]
+fn config_default_max_run_time_and_the_flag_override() {
+    let home = Home::new("maxtime-cfg", "[defaults]\nmax_run_s = 1\n");
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--", "ping", "-n", "31", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("hit the max run time 1s, stopped"), "{}", text(&out.stderr));
+    // `--max-time 0` lifts the configured limit for one job.
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--max-time", "0", "--", "ping", "-n", "3", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_max_run_time_starts_when_the_job_is_admitted() {
+    // 2 GiB usable RAM: one 1.5 GiB job fits, two do not.
+    let home = Home::new("maxtime-queue", "[ram]\nmargin_percent = 0.0\ntotal_override_mb = 2048\n");
+    let mut a = home.spawn_sleep(&["--kind", "e2e:a", "--ram", "1536M"], 4);
+    home.wait_status("e2e:a running", |s| kinds_in(s, "running").contains(&"e2e:a".to_string()));
+    // B waits about 4 s in the queue, longer than its 2 s limit, then runs for 1 s.
+    let b = home.spawn_sleep(&["--kind", "e2e:b", "--ram", "1536M", "--max-time", "2s"], 1);
+    let b = b.wait_with_output().unwrap();
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b.stderr));
+    assert!(!text(&b.stderr).contains("max run time"), "{}", text(&b.stderr));
+    assert!(a.wait().unwrap().success());
 }
 
 /// A program for the runaway-limit tests: this test binary run with the filter `hog_helper`
@@ -510,6 +671,38 @@ fn memory_limit_is_quiet_for_jobs_under_it_and_off_by_default() {
     let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn max_run_time_and_memory_limit_report_whichever_fired_first() {
+    let cfg = "[windows]
+memory_limit_factor = 1.0
+memory_limit_min_mb = 100
+";
+    // The memory limit fires long before the 20 s maximum run time: exit 125, not timed out.
+    let home = Home::new("both-mem", cfg);
+    let args = hog_args(&["--kind", "e2e:hog", "--ram", "50M", "--max-time", "20s"], 500, 60);
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.contains("reached the job memory limit") && !err.contains("max run time"), "{err}");
+    let one = home.json(&["history", "e2e:hog", "--json"]);
+    assert_eq!((&one["runs"][0]["limit_hit"], &one["runs"][0]["timed_out"]), (&"memory".into(), &false.into()), "{one}");
+
+    // A job under its memory ceiling that hangs: the maximum run time fires, exit 124.
+    let home = Home::new("both-time", cfg);
+    let args = hog_args(&["--kind", "e2e:idle", "--ram", "50M", "--max-time", "2s"], 20, 60);
+    let started = Instant::now();
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert!(started.elapsed() < Duration::from_secs(25), "{err}");
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(err.contains("hit the max run time 2s, stopped") && !err.contains("memory limit"), "{err}");
+    let one = home.json(&["history", "e2e:idle", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert!(one["runs"][0].get("limit_hit").is_none(), "{one}");
+    let line = text(&home.output(&["history", "e2e:idle"]).stdout);
+    assert!(line.contains("exit 124") && line.contains("timed out") && !line.contains("limit"), "{line}");
 }
 
 #[test]

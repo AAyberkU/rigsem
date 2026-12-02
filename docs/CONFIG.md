@@ -60,12 +60,13 @@ With no GPU, or an integrated one, VRAM requests are added to the RAM request.
 
 ## `[defaults]`
 
-The reservation for a job with no history and no estimate.
+The reservation for a job with no history and no estimate, and the optional run time limit.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `ram_mb` | `1024` | RAM to reserve. |
 | `cpu_threads` | `1` | CPU threads to reserve. |
+| `max_run_s` | `0` | Stop a job that runs longer than this many seconds, counted from when it starts (time in the queue does not count). rigsem stops the whole process tree (Linux and macOS: SIGTERM, up to 5 s to exit, then SIGKILL; Windows: `TerminateJobObject` at once), prints `rigsem: <kind> hit the max run time ..., stopped` and exits 124. `0` = no limit, which is the only behavior without this key. `rigsem run --max-time 30m` overrides it for one job (`--max-time 0` lifts it). A stopped run is not learned by the planner. Known gaps: on Linux and macOS a process that fully detached from the job (double fork plus `setsid`) is not found and keeps running, also with `linux.systemd_scope`; if rigsem itself is killed, the limit is gone. See DESIGN.md, "Maximum run time". |
 
 ## `[history]`
 
@@ -135,7 +136,8 @@ Ignored on macOS and Linux.
 | --- | --- | --- |
 | `allow_breakaway` | `false` | Let programs in a job start children outside its job object (`CREATE_BREAKAWAY_FROM_JOB`). Off, every descendant stays in the job and is measured; a program that always asks for breakaway fails to start its child with "access denied". On, such programs work, but their children may go unmeasured, and Git Bash then starts every program it runs outside the job: `"$BASH" -c "pnpm ... > log 2>&1"` measures almost nothing (a run of a minute or more is then not learned). Prefer `rigsem run --allow-breakaway` for the one job that needs it. |
 
-Runaway limits, both **off by default**. rigsem never kills a job unless you ask for a limit. These
+Runaway limits, both **off by default**. Like `defaults.max_run_s` they are limits you ask for;
+without them rigsem stops no job for its memory or process count. These
 keys are machine-wide settings with no command-line flag. With one on, the job object caps the whole process tree (every descendant is in it, see `allow_breakaway`),
 which protects the PC from a leak or a fork bomb in a build, install or test run that grows until
 the machine freezes. When a limit is hit, the system refuses the allocation or the new process,
@@ -150,7 +152,9 @@ rigsem: stopped k: more than 50 processes were active in the job; raise windows.
 `rigsem history` marks such a run `stopped (memory limit)` (JSON: `"limit_hit": "memory"` or
 `"processes"`), and the planner does not learn from it, because its peaks end where the limit cut
 the job off. The next run of the kind keeps the same reservation, so raise the limit or declare a
-larger `--ram`.
+larger `--ram`. With a maximum run time (`defaults.max_run_s`, `--max-time`) also set, the limit
+that fires first is the one reported: exit 124 and `timed out`, or exit 125 and `stopped (...
+limit)`, never both.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

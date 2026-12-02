@@ -344,13 +344,16 @@ pub fn history(kind: Option<&str>, json: bool) -> Result<i32> {
     let runs = ledger.runs_for_kind(&kind, cfg.history.window)?;
     let plan = planner::plan(&kind, &Declared::default(), &runs, &cfg);
     if json {
-        // `unmeasured`: the planner ignores the run (it measured almost nothing).
+        // `unmeasured`: the planner ignores the run (it measured almost nothing). `timed_out`:
+        // rigsem stopped it at its maximum run time; `limit_hit` (only when set): rigsem stopped
+        // it at a Windows runaway limit. The planner ignores both as well.
         let runs: Vec<Value> = runs
             .iter()
             .map(|r| {
                 let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("unmeasured".into(), Value::Bool(planner::measured_almost_nothing(r)));
+                    obj.insert("timed_out".into(), Value::Bool(r.timed_out));
                 }
                 v
             })
@@ -388,11 +391,13 @@ fn run_line(r: &RunRecord, now: i64) -> String {
     if r.overuse {
         l.push_str("  overuse");
     }
-    if planner::measured_almost_nothing(r) {
-        l.push_str("  unmeasured");
-    }
+    // One reason the planner ignores the run; a run has at most one stop reason (see `runner`).
     if let Some(hit) = r.limit_hit {
         l.push_str(&format!("  stopped ({} limit)", hit.as_str()));
+    } else if r.timed_out {
+        l.push_str("  timed out");
+    } else if planner::measured_almost_nothing(r) {
+        l.push_str("  unmeasured");
     }
     l
 }
@@ -663,6 +668,7 @@ mod tests {
             gpu_measured: true,
             overuse: true,
             limit_hit: None,
+            timed_out: false,
         };
         assert_eq!(
             run_line(&r, 7_200_000),

@@ -4,6 +4,7 @@ mod config;
 mod format;
 mod hook;
 mod ledger;
+mod nested;
 mod planner;
 mod platform;
 mod runner;
