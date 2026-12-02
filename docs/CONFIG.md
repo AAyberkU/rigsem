@@ -106,7 +106,7 @@ The reservation for a job with no history and no estimate, and the optional run 
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `interval_ms` | `1000` | How often a running job is measured. |
+| `interval_ms` | `1000` | How often a running job is measured. Its memory is also read a few times in its first 750 ms (those before `interval_ms`), so a shorter job is measured too. |
 | `gpu_interval_ms` | `2000` | GPU counters cost more, so they are read less often. |
 | `warn_tolerance_percent` | `10.0` | Usage above the reservation by more than this share triggers a warning. |
 | `spill_warn_mb` | `256` | Shared GPU memory (spill into system RAM) above this triggers a warning. |
@@ -117,7 +117,7 @@ Controls the Claude Code hook (`rigsem hook pretooluse`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `patterns` | built-in list | Regexes for heavy commands. Each is matched case-insensitively at the start of one simple command (text between `&&`, `\|\|`, `;`, `\|` and newlines), after optional `VAR=value`, `sudo`, `time` and `env`. Setting this replaces the built-in list. |
+| `patterns` | built-in list | Regexes for heavy commands. Each is matched case-insensitively at the start of one simple command (text between `&&`, `\|\|`, `;`, `\|` and newlines), after optional `VAR=value` and wrapper commands with their options (`sudo`, `time`, `env`, `nice`, `timeout`, `ionice`, `taskset`, `stdbuf`, `caffeinate`, `xargs`). For `cargo`, `npm`, `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and `gradle` it is also tried with the global options before the subcommand left out (`pnpm --filter web build` as `pnpm build`, `cargo +nightly test` as `cargo test`). Setting this replaces the built-in list. |
 | `extra_patterns` | `[]` | Added to `patterns` without replacing the defaults. Use this one. |
 | `ignore_patterns` | `[]` | Commands matching any of these are never wrapped. |
 | `wrap_bash` | `true` | Wrap commands of the Bash tool. |

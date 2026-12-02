@@ -130,6 +130,74 @@ may change between minor versions; every such change is listed here.
   `rigsem: error: cannot start ./x: cannot start ./x: Permission denied`. Now once.
 ### Fixed
 
+- A job shorter than `sampling.interval_ms` (1 s by default) was only sampled after it exited,
+  when none of its processes were left, so it was learned as 0 MB of RAM and the next run of its
+  kind reserved 64 MiB, however much it really used. Its memory is now also read at 50, 150, 350
+  and 750 ms. Example: a 0.4 s job holding a 200 MB buffer was learned as 0 MB, now 200 MB.
+### Fixed
+
+- `bash build.sh -c release` was read as `bash -c release`: a `-c` anywhere in the arguments
+  made the next word the script, so the kind was `release` (`bash ./train.sh -c cfg/big.yaml`
+  gave `big.yaml`). Like the shell, rigsem now reads options only up to the first other word,
+  so these are `bash:build.sh` and `bash:train.sh`. Options after `-c` are skipped as well:
+  `bash -c -e 'cargo build'` is `cargo:build` and seen by the hook (was kind `-e`).
+### Fixed
+
+- The hook missed heavy commands behind a wrapper other than `sudo`, `env`, `time` and `nice`:
+  `timeout 600 cargo build`, `ionice -c3 make`, `taskset -c 0-3 make`, `stdbuf -oL cargo test`,
+  `caffeinate -i make` and `ls *.mp4 | xargs -P4 -I{} ffmpeg -i {} {}.webm` were not seen as heavy and their kind was the wrapper's name
+  (`timeout`). These wrappers are now passed over with their options, as `sudo` was.
+- Wrapper options that take a value were read as the program: `sudo -u bob cargo build` gave
+  kind `bob` and was not seen as heavy, `env -u VAR make` gave `var`, `time -o t.txt make` gave
+  `t.txt`. The value is now skipped with its option.
+### Fixed
+
+- PowerShell assignments were taken as the program. `$env:RUST_LOG="debug"; python tools/gen.py`
+  had kind `$env:rust_log=debug` and `$x = 5; ./tool.exe --n $x` had kind `$x`, so every such
+  line shared one history. An assignment at the start of a command (`$x = 5`, `$env:X="1"`,
+  `$env:PATH += ...`) is now passed over like `X=1` in POSIX shells; these give `python:gen.py`
+  and `tool`. With a command on the right (`$out = cargo build 2>&1`, `$log = make`) the command
+  counts, so the hook sees it as heavy; a quoted string, number or variable is a value.
+### Fixed
+
+- Here-document bodies were read as commands. An agent writing a file with
+  `cat > NOTES.md <<'EOF'` whose text had a line `cargo build --release` got the heavy advice,
+  and with `bypassPermissions` the file write ran through `rigsem run --kind cargo:build`, could
+  wait in the queue, and taught `cargo:build` a run of almost nothing. The lines after a `<<`,
+  `<<'EOF'` or `<<-EOF` operator, up to the delimiter, are now skipped when no shell appears on
+  that line (`cat > file`, `tee`, `python3 -`). With any shell on it (`bash <<'EOF'`,
+  `cat <<EOF | sh`, `timeout 600 bash`, `ssh host sh -s`, `sudo -i`) the body is still read as
+  commands, as before. A here-string `<<<` and a shift inside `((...))` (`$((1<<n))`) are not
+  here-documents.
+### Fixed
+
+- Kinds of shell lines: a test or a loop header was taken as the job.
+  `if [ -d out ]; then ./render.sh; fi` was learned as kind `[` and
+  `for f in *.png; do magick "$f" "$f.webp"; done` as `for`, so unrelated scripts shared one
+  history. Tests (`[`, `[[`, `test`, `read`, and the rest of a `[[ a && b ]]` after the split),
+  the shell words that open a split command (`for`, `select`, `case`, `done`, `fi`, `esac`), the
+  parts of a C-style `for ((...))` header, and script flow (`exit`, `return`, `continue`,
+  `break`, `sleep`, `wait`, `local`, ...) are now passed over like `cd` and `echo`; these give
+  `render.sh` and `magick`, and `[ -f a ] || exit 1; ./gen.sh` gives `gen.sh`. Runs already learned under `[` or `for` stay there
+  (`rigsem forget <kind>` removes them).
+### Fixed
+
+- The hook missed heavy commands run by `find -exec`:
+  `find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \;` was not seen as heavy and its kind was
+  `find`. The command after `-exec`, `-execdir`, `-ok` or `-okdir` (up to `;` or `+`) now counts
+  as a simple command of the line, so this gives kind `ffmpeg`, also for
+  `rigsem run -- find ... -exec ffmpeg ... ;` without a shell.
+### Fixed
+
+- The hook missed heavy commands with options before the subcommand: `pnpm --filter web build`,
+  `npm --prefix web run build`, `yarn workspace web build`, `cargo +nightly build`,
+  `cargo --manifest-path a/Cargo.toml test`, `go -C svc build` and
+  `docker compose -f dev.yml build` did not match the built-in patterns. For `cargo`, `npm`,
+  `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and
+  `gradle` the patterns are now also tried without those
+  options (configured `hook.patterns` too), and the kind leaves them out the same way:
+  `npm --prefix web run build` is `npm:run:build` (was `npm:web:run`), as after `cd web`;
+  `make -C build` is `make` (was `make:build`), `git -C repo status` is `git:status`.
 - Linux: a GPU job started while the laptop's NVIDIA dGPU was runtime-suspended woke the GPU, but
   rigsem never measured its VRAM or GPU use. The queue snapshot leaves a sleeping NVIDIA GPU out
   (its memory size is unknown), so the runner did not sample the GPU at all; and while the GPU

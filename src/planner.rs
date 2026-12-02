@@ -70,6 +70,41 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
 const TRIVIAL: &[&str] =
     &["cd", "pushd", "popd", "export", "set", "source", ".", "echo", "true", "false", ":", "set-location", "sl"];
 
+/// Not the work either, when written bare (`./test` is a program): tests (`[ -f x ]`, `[[ ]]`,
+/// `test`, `read` in `while read`), the shell words that open a simple command once the line
+/// is split (`for f in ...`, `case x in`, `done`, `fi`, `esac`), and the flow and setup of a
+/// script (`|| exit 1`, `|| continue`, `sleep 1` in a wait loop, `local x`).
+const SHELL_WORDS: &[&str] = &[
+    "[", "[[", "]]", "test", "read", "for", "select", "case", "done", "fi", "esac", "exit", "return", "continue", "break",
+    "shift", "wait", "trap", "sleep", "local", "declare", "typeset", "readonly", "unset",
+];
+
+/// `i+=2`, `n*=3`, `x-=1` (arithmetic in a `for ((...))` header).
+fn compound_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(lhs, _)| {
+        let name = lhs.trim_end_matches(['+', '-', '*', '/', '%']);
+        name.len() + 1 == lhs.len()
+            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A piece of a line that is not a command: the rest of a `[[ a && b ]]` test after the split
+/// (`-f b ]]`, `$x == b ]]`), or a part of a C-style `for ((i=0; i<3; i++))` header.
+fn is_test_or_arithmetic_piece(w: &[String]) -> bool {
+    let first = w[0].as_str();
+    let step = first
+        .strip_suffix("++")
+        .or_else(|| first.strip_suffix("--"))
+        .or_else(|| first.strip_prefix("++"))
+        .or_else(|| first.strip_prefix("--"));
+    first.starts_with('-')
+        || first.contains(['<', '>'])
+        || w.last().is_some_and(|l| l == "]]")
+        || (w.len() == 1 && step.is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_')))
+        || (w.len() == 1 && compound_assignment(first))
+}
+
 /// Derive a stable kind from a command line, e.g.
 /// `cargo build --release` -> "cargo:build", `python tools/gen_level.py --n 3` -> "python:gen_level.py",
 /// `C:\x\ffmpeg.exe -i a.mp4 b.webm` -> "ffmpeg", `bash -c "npm run build && x"` -> "npm:run:build".
@@ -122,25 +157,165 @@ pub fn simple_commands(command: &str) -> Vec<Vec<String>> {
 fn simple_commands_at(command: &str, depth: u8) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for seg in shell::split_commands(command) {
-        let all = shell::words(&seg);
-        let ws = shell::strip_prefixes(&all);
-        if ws.is_empty() {
-            continue;
+        push_simple(&mut out, &shell::words(&seg), depth);
+    }
+    out
+}
+
+/// Add one simple command. A shell wrapper adds the commands of its script instead; the
+/// commands `find -exec` runs come before the `find` (they are the work, `find` only lists).
+fn push_simple(out: &mut Vec<Vec<String>>, words: &[String], depth: u8) {
+    let ws = shell::strip_prefixes(words);
+    if ws.is_empty() {
+        return;
+    }
+    if depth < MAX_DEPTH {
+        if let Some(script) = shell::shell_script(ws) {
+            out.extend(simple_commands_at(&script, depth + 1));
+            return;
         }
-        match shell::shell_script(ws).filter(|_| depth < MAX_DEPTH) {
-            Some(script) => out.extend(simple_commands_at(&script, depth + 1)),
-            None => out.push(ws.to_vec()),
+        for exec in find_exec_commands(ws) {
+            push_simple(out, exec, depth + 1);
+        }
+    }
+    out.push(ws.to_vec());
+}
+
+/// The commands of `find ... -exec cmd {} ;` (also `-execdir`, `-ok`, `-okdir`; ended by `;`
+/// or `+`, which reach here unquoted from `\;` and `';'`).
+fn find_exec_commands(ws: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    if program_stem(&ws[0]) != "find" {
+        return out;
+    }
+    let mut i = 1;
+    while i < ws.len() {
+        if matches!(ws[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = i + 1;
+            let end = ws[start..].iter().position(|w| w == ";" || w == "+").map_or(ws.len(), |p| start + p);
+            if end > start {
+                out.push(&ws[start..end]);
+            }
+            i = end + 1;
+        } else {
+            i += 1;
         }
     }
     out
 }
 
 /// Does one simple command (as words) match a heavy pattern? The program is reduced to its
-/// file stem first, so `C:\x\cargo.exe build` matches `cargo\s+build`.
+/// file stem first, so `C:\x\cargo.exe build` matches `cargo\s+build`. For tools whose
+/// global options come before the subcommand, the line is also tried without them, so
+/// `pnpm --filter web build` and `cargo +nightly -q test` match like `pnpm build` and
+/// `cargo test`.
 pub fn matches_heavy(words: &[String], heavy: &[Regex]) -> bool {
     let Some((first, rest)) = words.split_first() else { return false };
-    let text = std::iter::once(program_stem(first)).chain(rest.iter().cloned()).collect::<Vec<_>>().join(" ");
-    heavy.iter().any(|r| r.is_match(&text))
+    let stem = program_stem(first);
+    let text = std::iter::once(stem.clone()).chain(rest.iter().cloned()).collect::<Vec<_>>().join(" ");
+    if heavy.iter().any(|r| r.is_match(&text)) {
+        return true;
+    }
+    let Some(bare) = without_leading_options(&stem, rest) else { return false };
+    let bare = std::iter::once(stem).chain(bare).collect::<Vec<_>>().join(" ");
+    heavy.iter().any(|r| r.is_match(&bare))
+}
+
+/// Global options of these tools that take the next word as their value; written before the
+/// subcommand they would hide it from a pattern such as `pnpm\s+build`.
+const LEADING_VALUE_OPTIONS: &[(&str, &[&str])] = &[
+    ("cargo", &["--manifest-path", "--config", "-Z", "--color", "-C", "--lockfile-path", "--target-dir"]),
+    (
+        "npm",
+        &["--prefix", "-C", "-w", "--workspace", "--loglevel", "--cache", "--registry", "--userconfig", "--globalconfig"],
+    ),
+    ("pnpm", &["-C", "--dir", "-F", "--filter", "--loglevel", "--reporter", "--store-dir", "--registry", "--config"]),
+    (
+        "yarn",
+        &[
+            "--cwd",
+            "--modules-folder",
+            "--cache-folder",
+            "--global-folder",
+            "--link-folder",
+            "--mutex",
+            "--network-timeout",
+            "--registry",
+            "--use-yarnrc",
+        ],
+    ),
+    ("bun", &["--cwd", "-F", "--filter", "--config", "-c"]),
+    ("go", &["-C"]),
+    (
+        "docker",
+        &["--context", "-c", "-H", "--host", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"],
+    ),
+    ("podman", &["--connection", "-c", "--url", "--root", "--runroot", "--log-level"]),
+    // Not `-j`/`-l`: their value is optional (`make -j all`), and a bare count is no target anyway.
+    ("make", &["-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir", "-o", "--old-file", "-W"]),
+    ("mingw32-make", &["-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir", "-o", "--old-file", "-W"]),
+    ("git", &["-C", "-c", "--git-dir", "--work-tree", "--namespace"]),
+    (
+        "gradle",
+        &[
+            "-p",
+            "--project-dir",
+            "-b",
+            "--build-file",
+            "-c",
+            "--settings-file",
+            "-g",
+            "--gradle-user-home",
+            "-I",
+            "--init-script",
+        ],
+    ),
+    (
+        "gradlew",
+        &[
+            "-p",
+            "--project-dir",
+            "-b",
+            "--build-file",
+            "-c",
+            "--settings-file",
+            "-g",
+            "--gradle-user-home",
+            "-I",
+            "--init-script",
+        ],
+    ),
+];
+
+/// Options of `docker compose` (before its subcommand) that take a value.
+const COMPOSE_VALUE_OPTIONS: &[&str] =
+    &["-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "--ansi", "--progress"];
+
+/// The arguments of one of the tools above without the options before its subcommand (and
+/// before `docker compose`'s subcommand), a `+toolchain` of cargo, and yarn's `workspace <name>`.
+/// None for other programs or when nothing was removed.
+fn without_leading_options<'a>(prog: &str, args: &'a [String]) -> Option<impl Iterator<Item = String> + 'a> {
+    let (_, values) = LEADING_VALUE_OPTIONS.iter().find(|(p, _)| *p == prog)?;
+    let skip = |args: &[String], mut i: usize, values: &[&str]| {
+        while let Some(a) = args.get(i) {
+            if a == "--" || !a.starts_with(['-', '+']) {
+                break;
+            }
+            i += if values.contains(&a.as_str()) { 2 } else { 1 };
+        }
+        i
+    };
+    let mut kept: Vec<usize> = Vec::new();
+    let mut i = skip(args, 0, values);
+    if prog == "yarn" && args.get(i).is_some_and(|a| a == "workspace") {
+        i += 2;
+    }
+    if prog == "docker" && args.get(i).is_some_and(|a| a == "compose") {
+        kept.push(i);
+        i = skip(args, i + 1, COMPOSE_VALUE_OPTIONS);
+    }
+    kept.extend(i..args.len());
+    (kept.len() < args.len()).then(|| kept.into_iter().map(move |k| args[k].clone()))
 }
 
 fn kind_from_shell_at(command: &str, heavy: &[Regex], depth: u8) -> String {
@@ -148,7 +323,13 @@ fn kind_from_shell_at(command: &str, heavy: &[Regex], depth: u8) -> String {
     let chosen = cmds
         .iter()
         .find(|w| matches_heavy(w, heavy))
-        .or_else(|| cmds.iter().find(|w| !TRIVIAL.contains(&program_stem(&w[0]).as_str())))
+        .or_else(|| {
+            cmds.iter().find(|w| {
+                !TRIVIAL.contains(&program_stem(&w[0]).as_str())
+                    && !SHELL_WORDS.contains(&w[0].as_str())
+                    && !is_test_or_arithmetic_piece(w)
+            })
+        })
         .or_else(|| cmds.first());
     match chosen {
         Some(words) => kind_of(words, MAX_DEPTH),
@@ -166,6 +347,12 @@ fn kind_of(words: &[String], depth: u8) -> String {
     {
         return kind_from_shell_at(&script, default_regexes(), depth + 1);
     }
+    // `rigsem run -- find . -exec ffmpeg ... ;` (no shell): the command `find` runs is the work,
+    // the heavy-looking one when there are several, as in a shell line.
+    let execs = if depth < MAX_DEPTH { find_exec_commands(words) } else { Vec::new() };
+    if let Some(exec) = execs.iter().find(|e| matches_heavy(e, default_regexes())).or(execs.first()) {
+        return kind_of(exec, depth + 1);
+    }
     normalize_kind(&raw_kind(words, depth))
 }
 
@@ -181,12 +368,18 @@ fn raw_kind(words: &[String], depth: u8) -> String {
     }
     match prog.as_str() {
         p if is_interpreter(p) => interpreter_kind(p, args),
-        "deno" | "bun" => deno_bun_kind(&prog, args),
+        "deno" | "bun" => match without_leading_options(&prog, args) {
+            Some(bare) => deno_bun_kind(&prog, &bare.collect::<Vec<_>>()),
+            None => deno_bun_kind(&prog, args),
+        },
         "powershell" | "pwsh" => ps_file_kind(&prog, args),
         "cmake" => cmake_kind(args),
         "ollama" => ollama_kind(args),
         p if p.starts_with("llama-") || p.starts_with("whisper") => model_kind(p, args),
-        p if SUBCOMMAND_TOOLS.contains(&p) => subcommand_kind(p, args),
+        p if SUBCOMMAND_TOOLS.contains(&p) => match without_leading_options(p, args) {
+            Some(bare) => subcommand_kind(p, &bare.collect::<Vec<_>>()),
+            None => subcommand_kind(p, args),
+        },
         _ => prog,
     }
 }
@@ -717,11 +910,125 @@ mod tests {
     }
 
     #[test]
+    fn find_exec_runs_are_seen() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s("find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \\;"), "ffmpeg");
+        assert_eq!(s("find src -name '*.png' -execdir magick {} {}.webp ';'"), "magick");
+        assert_eq!(s("find . -name '*.blend' -exec blender -b {} -a +"), "blender");
+        assert_eq!(s("find . -type f -exec sh -c 'cd \"$(dirname \"$1\")\" && make' _ {} \\;"), "make");
+        assert_eq!(s("find . -name '*.o' -delete"), "find");
+        assert_eq!(s("find . -exec"), "find");
+        let re = anchored(&default_hook_patterns());
+        let heavy = |c: &str| simple_commands(c).iter().any(|w| matches_heavy(w, &re));
+        assert!(heavy("find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \\;"));
+        assert!(heavy("find . -name Cargo.toml -execdir cargo build \\; -print"));
+        assert!(!heavy("find . -name '*.mp4' -exec ls -l {} +"));
+        // Without a shell (`rigsem run -- find ...`) too.
+        assert_eq!(k(&["find", ".", "-name", "*.mp4", "-exec", "ffmpeg", "-i", "{}", "{}.webm", ";"]), "ffmpeg");
+        assert_eq!(k(&["find", ".", "-name", "*.o", "-delete"]), "find");
+        let two = ["find", ".", "-exec", "echo", "{}", ";", "-exec", "ffmpeg", "-i", "{}", "{}.webm", ";"];
+        assert_eq!(k(&two), "ffmpeg");
+        assert_eq!(s("find . -exec echo {} \\; -exec ffmpeg -i {} {}.webm \\;"), "ffmpeg");
+        // Windows find.exe searches text; it has no -exec.
+        assert_eq!(s("find \"error\" log.txt"), "find");
+    }
+
+    #[test]
+    fn kinds_skip_tests_and_shell_control_words() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s("if [ -d out ]; then ./render.sh; fi"), "render.sh");
+        assert_eq!(s("[ -f scene.blend ] && ./bake.sh"), "bake.sh");
+        assert_eq!(s("[[ -n $X ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("test -d out && ./gen.sh"), "gen.sh");
+        assert_eq!(s("for f in *.png; do magick \"$f\" \"$f.webp\"; done"), "magick");
+        assert_eq!(s("while read -r f; do magick \"$f\" x.webp; done < list.txt"), "magick");
+        assert_eq!(s("case $1 in build) ./b.sh;; esac"), "b.sh");
+        assert_eq!(k(&["sh", "-c", "if [ -d out ]; then ./render.sh; fi"]), "render.sh");
+        // With nothing else on the line the first command still names it.
+        assert_eq!(s("[ -f x ]"), "[");
+        assert_eq!(s("for i in 1 2; do echo $i; done"), "for");
+        // A program that is only named like one still counts.
+        assert_eq!(s("cd build && ./test --all"), "test");
+        // `[[ ]]` with `&&`/`||` inside, guards, wait loops and C-style for headers.
+        assert_eq!(s("[[ -f a && -f b ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("[[ $x == a || $x == b ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("if [[ -n $A && -n $B ]]; then ./gen.sh; fi"), "gen.sh");
+        assert_eq!(s("[ -f out/a ] || exit 1; ./gen.sh"), "gen.sh");
+        assert_eq!(s("for f in a b; do test -f $f || continue; ./gen.sh $f; done"), "gen.sh");
+        assert_eq!(s("while [ -f lock ]; do sleep 1; done; ./gen.sh"), "gen.sh");
+        assert_eq!(s("for ((i=0;i<3;i++)); do ./r.sh $i; done"), "r.sh");
+        assert_eq!(s("for ((i=0;i<n;i+=2)); do ./r.sh $i; done"), "r.sh");
+        // Real programs with such characters still count.
+        assert_eq!(s("g++ -O2 x.cpp"), "g++");
+        assert_eq!(s("cd x && g++ main.cpp"), "g++");
+    }
+
+    #[test]
     fn kinds_are_normalized() {
         assert_eq!(normalize_kind("  My Kind\tX "), "my_kind_x");
         assert_eq!(normalize_kind(&"a".repeat(200)).chars().count(), 80);
         assert_eq!(normalize_kind(""), "unknown");
         assert_eq!(k(&["ollama", "run", &"M".repeat(100)]).len(), 80);
+    }
+
+    #[test]
+    fn heavy_matching_skips_options_before_the_subcommand() {
+        let re = anchored(&default_hook_patterns());
+        let heavy = |s: &str| matches_heavy(&shell::words(s), &re);
+        for c in [
+            "pnpm --filter web build",
+            "pnpm -C web build",
+            "pnpm --filter=web -r test",
+            "npm --prefix web run build",
+            "npm -w web test",
+            "yarn --cwd web build",
+            "yarn workspace web build",
+            "bun --cwd web run build",
+            "cargo +nightly build",
+            "cargo -q test",
+            "cargo --manifest-path a/Cargo.toml test --release",
+            "cargo +nightly -Z build-std build",
+            "go -C svc build ./...",
+            "docker --context remote build .",
+            "docker compose -f dev.yml build web",
+            "docker compose --project-directory x -p demo build",
+        ] {
+            assert!(heavy(c), "{c}");
+        }
+        for c in [
+            "npm --prefix build install",
+            "pnpm -C test install",
+            "cargo --version",
+            "cargo +nightly fmt",
+            "yarn workspace build add react",
+            "docker compose -f build.yml up",
+            "docker --context build ps",
+            "go -C test vet",
+            "git -C build status",
+            "npm -C build install",
+            "npm --cache test ci",
+            "yarn --modules-folder build install",
+            "docker --tlscacert build ps",
+        ] {
+            assert!(!heavy(c), "{c}");
+        }
+        // The kind leaves them out as well, like `cd web && pnpm build` does.
+        assert_eq!(derive_kind_from_shell("pnpm --filter web build"), "pnpm:build");
+        assert_eq!(derive_kind_from_shell("npm --prefix web run build"), "npm:run:build");
+        assert_eq!(derive_kind_from_shell("yarn workspace web build"), "yarn:build");
+        assert_eq!(derive_kind_from_shell("docker compose -f dev.yml build web"), "docker:compose:build");
+        assert_eq!(derive_kind_from_shell("git pull && go -C svc build ./..."), "go:build");
+        assert_eq!(derive_kind_from_shell("make -C build"), "make");
+        assert_eq!(derive_kind_from_shell("make -C sub -j 8 all"), "make:all");
+        assert_eq!(derive_kind_from_shell("make -j all"), "make:all");
+        assert_eq!(derive_kind_from_shell("git -C repo status"), "git:status");
+        assert_eq!(derive_kind_from_shell("./gradlew -p app assembleDebug"), "gradlew:assembledebug");
+        assert_eq!(derive_kind_from_shell("podman --connection x build ."), "podman:build");
+        assert_eq!(derive_kind_from_shell("bun --cwd web run build"), "bun:run:build");
+        assert_eq!(derive_kind_from_shell("bun --filter web build"), "bun:build");
+        assert_eq!(derive_kind_from_shell("bun --cwd web scripts/gen.ts"), "bun:gen.ts");
+        assert!(without_leading_options("cargo", &shell::words("build --release")).is_none());
+        assert!(without_leading_options("ffmpeg", &shell::words("-i a b")).is_none());
     }
 
     #[test]
@@ -966,5 +1273,20 @@ mod tests {
         assert_eq!(parse_gpu_class("light"), Ok(GpuClass::Light));
         assert_eq!(parse_gpu_class("none"), Ok(GpuClass::None));
         assert!(parse_gpu_class("max").is_err());
+    }
+
+    #[test]
+    fn kinds_skip_powershell_assignments() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s(r#"$env:RUST_LOG="debug"; python tools/gen.py"#), "python:gen.py");
+        assert_eq!(s("$x = 5; ./tool.exe --n $x"), "tool");
+        assert_eq!(s(r#"$env:PATH += ";C:\x"; ./build.ps1"#), "build.ps1");
+        assert_eq!(s("$r = ./gen.exe -n 3"), "gen");
+        assert_eq!(s("$x = 5 + 3; python tools/gen.py"), "python:gen.py");
+        assert_eq!(s("$out=cargo build --release"), "cargo:build");
+        let re = anchored(&default_hook_patterns());
+        assert!(simple_commands("$out = cargo build --release 2>&1").iter().any(|w| matches_heavy(w, &re)));
+        assert!(simple_commands("$log = make 2>&1").iter().any(|w| matches_heavy(w, &re)));
+        assert!(!simple_commands(r#"$exe = "C:\tools\ffmpeg" + ".exe""#).iter().any(|w| matches_heavy(w, &re)));
     }
 }

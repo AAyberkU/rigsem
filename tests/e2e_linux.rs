@@ -317,6 +317,19 @@ fn hook_wraps_heavy_commands_with_a_posix_shell_command() {
 }
 
 #[test]
+fn a_job_shorter_than_the_sampling_interval_has_its_memory_measured() {
+    let home = Home::new("short", "");
+    // dd fills a large buffer and blocks writing it into a pipe nobody reads, so it holds the
+    // memory for about 0.4 s and exits, well before the first full sample at 1 s.
+    let script = "dd if=/dev/zero bs=209715200 count=1 2>/dev/null | sleep 0.4";
+    let out = home.output(&["run", "--kind", "e2e:short", "--", "sh", "-c", script]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let h = home.json(&["history", "e2e:short", "--json"]);
+    let peak = h["runs"][0]["peak_ram_mb"].as_u64().unwrap();
+    assert!(peak >= 32, "a short job was learned as {peak} MB: {h}");
+}
+
+#[test]
 fn max_run_time_stops_the_whole_tree_with_exit_124() {
     let home = Home::new("maxtime", "");
     let started = std::time::Instant::now();

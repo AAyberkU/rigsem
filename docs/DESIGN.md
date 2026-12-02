@@ -657,9 +657,16 @@ variables.
 A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
 
 - Program = file stem of argv[0], lower-cased, without `.exe`/`.cmd`/`.bat`.
-- Shell wrappers are unwrapped: `bash|sh -c <script>`, `cmd /c <script>`,
+- Shell wrappers are unwrapped: `bash|sh [options] -c <script>` (only a `-c` among the
+  options before the first other word; `bash build.sh -c release` passes `-c` to `build.sh`),
+  `cmd /c <script>`,
   `powershell|pwsh [-NoProfile] -Command <script>` → derive from the first heavy-looking simple
-  command of the script (or its first simple command).
+  command of the script, else its first command that does the work (not `cd`, `echo`, `export`
+  and the like, not a test such as `[ -f x ]`, `[[ a && b ]]` or `while read`, not the
+  `for f in ...`, `for ((...))` or `case x in` part of a loop, not `exit`, `continue`, `sleep`
+  and other script flow), else its first simple command.
+- `find ... -exec|-execdir|-ok|-okdir <cmd> ;` (or `+`): the command it runs counts as a simple
+  command of its own, before the `find`, for the kind and for the hook's heavy patterns.
 - Interpreters take the script file name: `python|python3|py|node|deno|bun|ruby|perl [flags]
   <file>` → `python:gen_level.py`; `python -m module` → `python:-m:module`; `uv run <x>`,
   `npx <x>`, `pnpm exec <x>` → `npx:<x>`.
@@ -668,6 +675,9 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
   `dotnet test x.sln` → `dotnet:test`, `ollama run llama3:8b` → `ollama:run:llama3:8b`
   (model names matter for ollama/llama-* tools: keep the first non-flag argument after the
   subcommand).
+  Global options before the subcommand are left out for the tools the hook also reads that way
+  (`npm --prefix web run build` → `npm:run:build`, `docker compose -f dev.yml build` →
+  `docker:compose:build`).
 - Everything else → program name only (`ffmpeg`).
 - Kinds are at most 80 characters, lowercase, whitespace replaced by `_`.
 
@@ -723,10 +733,15 @@ section talks about the remaining runs.
    [RIGSEM_JOB], .. }` (see "Nested runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists: in the last queue
-   snapshot; on Linux also when `list_gpus` lists one the snapshot left out). Track peaks: working set, commit, VRAM dedicated and shared,
-   peak cores = Δcpu_time / Δwall per window, GPU utilisation time-weighted mean (a NaN sample
-   is skipped and the next finite one covers the time since the last; a `gpu_asleep` sample also
-   restarts that clock). Every ~2 s `update_running(procs, usage)`.
+   snapshot; on Linux also when `list_gpus` lists one the snapshot left out). Track peaks: working
+   set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
+   utilisation time-weighted mean (a NaN sample is skipped and the next finite one covers the
+   time since the last; a `gpu_asleep` sample also restarts that clock). Every ~2 s
+   `update_running(procs, usage)`. Before the first full sample, memory-only samples
+   (`sample(false)`, peaks of working set and commit) at 50, 150, 350 and 750 ms after the start,
+   those that come before `interval_ms`: a job shorter than the interval would otherwise be
+   sampled only after its exit, with no live process, and be learned as 0 MB. They leave CPU and
+   GPU alone (windows that short would be noise).
 5. Runaway limit (Windows, only when configured): after the job ended, `Job::limit_hit` says
    whether a limit stopped it. If so, print `rigsem: stopped <kind>: its processes reached the job
    memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
@@ -912,8 +927,12 @@ reaches the model. Hook input carries `session_id`, `tool_name`, `tool_input.com
   also inside `bash -c` and similar wrappers; a path such as `C:\work\rigsem` elsewhere in the
   line does not count), the command matches `hook.ignore_patterns`, or it is not
   heavy. `is_heavy`: split the command into simple commands on `&&`, `||`, `;`, `|`, newlines
-  (respecting quotes), strip leading `VAR=value` assignments and `sudo`/`time`/`env`, and test
-  each pattern anchored at the start (`^(?:pattern)`) case-insensitively.
+  (respecting quotes; the body of a here-document is input and is skipped, unless a shell word
+  appears on its line, as in `bash <<EOF`, `cat <<EOF | sh` or `ssh host sh -s <<EOF`), strip
+  leading `VAR=value` assignments and wrapper commands with their options (`sudo -u bob`,
+  `time -p`, `env -i`, `nice -n 5`, `timeout 600`, `ionice -c3`, `taskset -c 0-3`, `stdbuf -oL`,
+  `caffeinate -i`, `xargs -P4`), and test each pattern anchored at the start (`^(?:pattern)`)
+  case-insensitively. For `cargo`, `npm`, `pnpm`, `yarn`, `bun`, `go`, `docker`, `podman`, `make`, `git` and `gradle` a second text without the global options before the subcommand is tested too (with their values, a cargo `+toolchain`, yarn's `workspace <name>` and the options of `docker compose`), so `pnpm --filter web build` matches `pnpm\s+build` while `npm --prefix build install` does not.
 - Kind = `derive_kind_from_shell(command)`.
 - Permission mode: rewriting with `allow` would skip the user's prompt for the whole command line
   (e.g. `cargo build && rm -rf x`). So the hook rewrites only when `permission_mode` is
