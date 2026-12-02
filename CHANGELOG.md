@@ -12,9 +12,11 @@ may change between minor versions; every such change is listed here.
 - Kinds of shell lines: a test or a loop header was taken as the job.
   `if [ -d out ]; then ./render.sh; fi` was learned as kind `[` and
   `for f in *.png; do magick "$f" "$f.webp"; done` as `for`, so unrelated scripts shared one
-  history. Tests (`[`, `[[`, `test`, `read`) and the shell words that open a split command
-  (`for`, `select`, `case`, `done`, `fi`, `esac`) are now passed over like `cd` and `echo`;
-  these give `render.sh` and `magick`. Runs already learned under `[` or `for` stay there
+  history. Tests (`[`, `[[`, `test`, `read`, and the rest of a `[[ a && b ]]` after the split),
+  the shell words that open a split command (`for`, `select`, `case`, `done`, `fi`, `esac`), the
+  parts of a C-style `for ((...))` header, and script flow (`exit`, `return`, `continue`,
+  `break`, `sleep`, `wait`, `local`, ...) are now passed over like `cd` and `echo`; these give
+  `render.sh` and `magick`, and `[ -f a ] || exit 1; ./gen.sh` gives `gen.sh`. Runs already learned under `[` or `for` stay there
   (`rigsem forget <kind>` removes them).
 
 ## [0.3.1] - 2026-11-30
