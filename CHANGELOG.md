@@ -7,6 +7,13 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+Opt-in limits and nested runs by @Bilaxten (#11-#15, #20-#23), Linux GPU measurement, hook and
+install fixes by @KkelebekK (#16-#19, #24-#37). rigsem now kills a job only when you ask for a
+limit (`--max-time`, Windows runaway limits); on Windows job windows open minimised and on macOS
+the Mac stays awake while a job runs, both on by default with opt-outs.
+
 ### Added
 
 - Linux: GPU use of jobs on Intel's `xe` driver (integrated GPUs). xe reports per-client engine
@@ -124,6 +131,7 @@ may change between minor versions; every such change is listed here.
   throttled hard, so it runs much slower: about 10 to 20 times slower in measurements (5 to 9 % of
   its normal speed on a mostly idle Mac); use it only for work nobody waits for. `rigsem doctor`
   shows the setting.
+
 ### Fixed
 
 - macOS and Linux: an empty or relative `XDG_CONFIG_HOME`/`XDG_DATA_HOME` was used as given, so
@@ -132,8 +140,6 @@ may change between minor versions; every such change is listed here.
 - macOS and Linux: without `HOME`, `rigsem run` did not start the job ("HOME is not set") even
   with both XDG variables set. `HOME` is now only needed when an XDG variable is not usable, and
   when it is missing, empty or relative the home directory comes from the user database.
-### Fixed
-
 - `install.sh` replaced a working rigsem with a binary that cannot run and still exited 0
   ("rigsem: installed  at ..."). This happens on Raspberry Pi OS 32-bit on a Pi 4 or 5, whose
   64-bit kernel reports `aarch64`. The script now runs the downloaded binary before it replaces
@@ -142,28 +148,20 @@ may change between minor versions; every such change is listed here.
 - A very large `history.headroom` (for example `1e30`) made the RAM plan wrap around to 64 MiB
   (and panicked in debug builds) instead of staying very large. Plans now saturate at 1 EiB,
   which the existing "larger than the machine, runs alone" rule handles.
-### Fixed
-
 - Linux: `rigsem run -- ./some-directory` exited 1 with "Permission denied" instead of 127
   "program not found", which DESIGN describes and macOS does. A path that is a directory is now
   not a program.
 - A program that cannot start printed its reason twice:
   `rigsem: error: cannot start ./x: cannot start ./x: Permission denied`. Now once.
-### Fixed
-
 - A job shorter than `sampling.interval_ms` (1 s by default) was only sampled after it exited,
   when none of its processes were left, so it was learned as 0 MB of RAM and the next run of its
   kind reserved 64 MiB, however much it really used. Its memory is now also read at 50, 150, 350
   and 750 ms. Example: a 0.4 s job holding a 200 MB buffer was learned as 0 MB, now 200 MB.
-### Fixed
-
 - `bash build.sh -c release` was read as `bash -c release`: a `-c` anywhere in the arguments
   made the next word the script, so the kind was `release` (`bash ./train.sh -c cfg/big.yaml`
   gave `big.yaml`). Like the shell, rigsem now reads options only up to the first other word,
   so these are `bash:build.sh` and `bash:train.sh`. Options after `-c` are skipped as well:
   `bash -c -e 'cargo build'` is `cargo:build` and seen by the hook (was kind `-e`).
-### Fixed
-
 - The hook missed heavy commands behind a wrapper other than `sudo`, `env`, `time` and `nice`:
   `timeout 600 cargo build`, `ionice -c3 make`, `taskset -c 0-3 make`, `stdbuf -oL cargo test`,
   `caffeinate -i make` and `ls *.mp4 | xargs -P4 -I{} ffmpeg -i {} {}.webm` were not seen as heavy and their kind was the wrapper's name
@@ -171,16 +169,12 @@ may change between minor versions; every such change is listed here.
 - Wrapper options that take a value were read as the program: `sudo -u bob cargo build` gave
   kind `bob` and was not seen as heavy, `env -u VAR make` gave `var`, `time -o t.txt make` gave
   `t.txt`. The value is now skipped with its option.
-### Fixed
-
 - PowerShell assignments were taken as the program. `$env:RUST_LOG="debug"; python tools/gen.py`
   had kind `$env:rust_log=debug` and `$x = 5; ./tool.exe --n $x` had kind `$x`, so every such
   line shared one history. An assignment at the start of a command (`$x = 5`, `$env:X="1"`,
   `$env:PATH += ...`) is now passed over like `X=1` in POSIX shells; these give `python:gen.py`
   and `tool`. With a command on the right (`$out = cargo build 2>&1`, `$log = make`) the command
   counts, so the hook sees it as heavy; a quoted string, number or variable is a value.
-### Fixed
-
 - Here-document bodies were read as commands. An agent writing a file with
   `cat > NOTES.md <<'EOF'` whose text had a line `cargo build --release` got the heavy advice,
   and with `bypassPermissions` the file write ran through `rigsem run --kind cargo:build`, could
@@ -190,8 +184,6 @@ may change between minor versions; every such change is listed here.
   `cat <<EOF | sh`, `timeout 600 bash`, `ssh host sh -s`, `sudo -i`) the body is still read as
   commands, as before. A here-string `<<<` and a shift inside `((...))` (`$((1<<n))`) are not
   here-documents.
-### Fixed
-
 - Kinds of shell lines: a test or a loop header was taken as the job.
   `if [ -d out ]; then ./render.sh; fi` was learned as kind `[` and
   `for f in *.png; do magick "$f" "$f.webp"; done` as `for`, so unrelated scripts shared one
@@ -201,15 +193,11 @@ may change between minor versions; every such change is listed here.
   `break`, `sleep`, `wait`, `local`, ...) are now passed over like `cd` and `echo`; these give
   `render.sh` and `magick`, and `[ -f a ] || exit 1; ./gen.sh` gives `gen.sh`. Runs already learned under `[` or `for` stay there
   (`rigsem forget <kind>` removes them).
-### Fixed
-
 - The hook missed heavy commands run by `find -exec`:
   `find . -name '*.mp4' -exec ffmpeg -i {} {}.webm \;` was not seen as heavy and its kind was
   `find`. The command after `-exec`, `-execdir`, `-ok` or `-okdir` (up to `;` or `+`) now counts
   as a simple command of the line, so this gives kind `ffmpeg`, also for
   `rigsem run -- find ... -exec ffmpeg ... ;` without a shell.
-### Fixed
-
 - The hook missed heavy commands with options before the subcommand: `pnpm --filter web build`,
   `npm --prefix web run build`, `yarn workspace web build`, `cargo +nightly build`,
   `cargo --manifest-path a/Cargo.toml test`, `go -C svc build` and
@@ -228,14 +216,11 @@ may change between minor versions; every such change is listed here.
   wakes is recorded as `gpu_measured: false`. rigsem still never wakes a sleeping GPU itself.
 - Linux: a GPU that is `suspending`, `resuming` or in `error` (`power/runtime_status`) now counts
   as asleep like a `suspended` one, so NVML is not called on it mid-transition.
-### Fixed
 - Linux: `systemd_scope` works on a unified-cgroup host whose `/proc/1/cgroup` also lists a v1
   hierarchy with only network or perf controllers (for example `1:net_cls:/`, mounted by a VPN or
   container tool). Before, any extra line read as "PID 1 is not the host's systemd" and jobs got
   nice only. A real hybrid host (`name=systemd`, or cpu, memory, io, cpuset or pids on v1) still
   falls back to nice.
-### Fixed
-
 - Linux, Windows: `rigsem doctor` ignored `[vram] adapter` when marking the default GPU and
   describing how its load is measured; it now follows the config like a real run, and warns
   when the setting matches no GPU.
