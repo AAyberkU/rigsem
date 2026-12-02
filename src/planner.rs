@@ -155,13 +155,32 @@ pub fn matches_heavy(words: &[String], heavy: &[Regex]) -> bool {
 /// Global options of these tools that take the next word as their value; written before the
 /// subcommand they would hide it from a pattern such as `pnpm\s+build`.
 const LEADING_VALUE_OPTIONS: &[(&str, &[&str])] = &[
-    ("cargo", &["--manifest-path", "--config", "-Z", "--color", "-C", "--lockfile-path"]),
-    ("npm", &["--prefix", "-w", "--workspace", "--loglevel"]),
-    ("pnpm", &["-C", "--dir", "-F", "--filter", "--loglevel", "--reporter"]),
-    ("yarn", &["--cwd"]),
-    ("bun", &["--cwd", "-F", "--filter"]),
+    ("cargo", &["--manifest-path", "--config", "-Z", "--color", "-C", "--lockfile-path", "--target-dir"]),
+    (
+        "npm",
+        &["--prefix", "-C", "-w", "--workspace", "--loglevel", "--cache", "--registry", "--userconfig", "--globalconfig"],
+    ),
+    ("pnpm", &["-C", "--dir", "-F", "--filter", "--loglevel", "--reporter", "--store-dir", "--registry", "--config"]),
+    (
+        "yarn",
+        &[
+            "--cwd",
+            "--modules-folder",
+            "--cache-folder",
+            "--global-folder",
+            "--link-folder",
+            "--mutex",
+            "--network-timeout",
+            "--registry",
+            "--use-yarnrc",
+        ],
+    ),
+    ("bun", &["--cwd", "-F", "--filter", "--config", "-c"]),
     ("go", &["-C"]),
-    ("docker", &["--context", "-c", "-H", "--host", "--config", "-l", "--log-level"]),
+    (
+        "docker",
+        &["--context", "-c", "-H", "--host", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"],
+    ),
     ("podman", &["--connection", "-c", "--url", "--root", "--runroot", "--log-level"]),
     // Not `-j`/`-l`: their value is optional (`make -j all`), and a bare count is no target anyway.
     ("make", &["-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir", "-o", "--old-file", "-W"]),
@@ -268,7 +287,10 @@ fn raw_kind(words: &[String], depth: u8) -> String {
     }
     match prog.as_str() {
         p if is_interpreter(p) => interpreter_kind(p, args),
-        "deno" | "bun" => deno_bun_kind(&prog, args),
+        "deno" | "bun" => match without_leading_options(&prog, args) {
+            Some(bare) => deno_bun_kind(&prog, &bare.collect::<Vec<_>>()),
+            None => deno_bun_kind(&prog, args),
+        },
         "powershell" | "pwsh" => ps_file_kind(&prog, args),
         "cmake" => cmake_kind(args),
         "ollama" => ollama_kind(args),
@@ -752,6 +774,10 @@ mod tests {
             "docker --context build ps",
             "go -C test vet",
             "git -C build status",
+            "npm -C build install",
+            "npm --cache test ci",
+            "yarn --modules-folder build install",
+            "docker --tlscacert build ps",
         ] {
             assert!(!heavy(c), "{c}");
         }
@@ -767,6 +793,9 @@ mod tests {
         assert_eq!(derive_kind_from_shell("git -C repo status"), "git:status");
         assert_eq!(derive_kind_from_shell("./gradlew -p app assembleDebug"), "gradlew:assembledebug");
         assert_eq!(derive_kind_from_shell("podman --connection x build ."), "podman:build");
+        assert_eq!(derive_kind_from_shell("bun --cwd web run build"), "bun:run:build");
+        assert_eq!(derive_kind_from_shell("bun --filter web build"), "bun:build");
+        assert_eq!(derive_kind_from_shell("bun --cwd web scripts/gen.ts"), "bun:gen.ts");
         assert!(without_leading_options("cargo", &shell::words("build --release")).is_none());
         assert!(without_leading_options("ffmpeg", &shell::words("-i a b")).is_none());
     }
