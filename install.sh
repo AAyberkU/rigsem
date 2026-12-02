@@ -90,9 +90,20 @@ dest="$install_dir/rigsem"
 cp "$tmp/x/rigsem" "$dest.new"
 chmod 755 "$dest.new"
 if [ "$os" = "Darwin" ]; then xattr -d com.apple.quarantine "$dest.new" 2>/dev/null || true; fi
+# Run it before it replaces anything. A 32-bit userland on a 64-bit kernel (Raspberry Pi OS
+# 32-bit on a Pi 4 or 5) reports aarch64 but cannot run the aarch64 binary.
+if ! version=$("$dest.new" --version 2>/dev/null); then
+    rm -f "$dest.new"
+    why=''
+    if [ "$os" = "Linux" ] && [ "$(getconf LONG_BIT 2>/dev/null || echo 64)" = 32 ]; then
+        why=' (this system has a 32-bit userland)'
+    fi
+    echo "rigsem: the downloaded $target binary does not run on this machine$why; nothing was installed. Install with: cargo install rigsem" >&2
+    exit 1
+fi
 mv -f "$dest.new" "$dest"
 
-echo "rigsem: installed $("$dest" --version) at $dest"
+echo "rigsem: installed $version at $dest"
 
 case ":$PATH:" in
     *":$install_dir:"*) ;;

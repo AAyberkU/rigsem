@@ -275,7 +275,96 @@ pub fn is_assignment(w: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Drop leading assignments, shell keywords and `sudo`/`env`/`time`/`nice` prefixes.
+/// A command that runs the rest of its words as another command (`sudo make`, `timeout 600 make`).
+struct Wrapper {
+    name: &'static str,
+    /// Options whose value is the next word (`sudo -u bob`); joined forms (`-ubob`,
+    /// `--user=bob`) are one word and need no entry.
+    value_options: &'static [&'static str],
+    /// A positional argument before the command, as `timeout`'s duration. When the word after
+    /// the options does not look like one, the line is not using the wrapper form (Windows
+    /// `timeout /t 5`), and the word stays the program.
+    positional: Option<fn(&str) -> bool>,
+}
+
+const WRAPPERS: &[Wrapper] = &[
+    Wrapper {
+        name: "sudo",
+        value_options: &[
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "--host",
+            "-p",
+            "--prompt",
+            "-C",
+            "--close-from",
+            "-D",
+            "--chdir",
+            "-r",
+            "--role",
+            "-t",
+            "--type",
+            "-T",
+            "--command-timeout",
+            "-U",
+            "--other-user",
+            "-R",
+            "--chroot",
+        ],
+        positional: None,
+    },
+    Wrapper { name: "env", value_options: &["-u", "--unset", "-C", "--chdir"], positional: None },
+    Wrapper { name: "time", value_options: &["-o", "--output", "-f", "--format"], positional: None },
+    Wrapper { name: "nice", value_options: &["-n", "--adjustment"], positional: None },
+    Wrapper { name: "timeout", value_options: &["-s", "--signal", "-k", "--kill-after"], positional: Some(is_duration) },
+    Wrapper { name: "gtimeout", value_options: &["-s", "--signal", "-k", "--kill-after"], positional: Some(is_duration) },
+    Wrapper {
+        name: "ionice",
+        value_options: &["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"],
+        positional: None,
+    },
+    Wrapper { name: "taskset", value_options: &[], positional: Some(is_cpu_list) },
+    Wrapper { name: "stdbuf", value_options: &["-i", "--input", "-o", "--output", "-e", "--error"], positional: None },
+    Wrapper { name: "caffeinate", value_options: &["-t", "-w"], positional: None },
+    Wrapper {
+        name: "xargs",
+        value_options: &[
+            "-a",
+            "--arg-file",
+            "-d",
+            "--delimiter",
+            "-E",
+            "-I",
+            "-L",
+            "--max-lines",
+            "-n",
+            "--max-args",
+            "-P",
+            "--max-procs",
+            "-s",
+            "--max-chars",
+            "--process-slot-var",
+        ],
+        positional: None,
+    },
+];
+
+/// `600`, `1.5`, `10m`, `2h` (coreutils `timeout`).
+fn is_duration(w: &str) -> bool {
+    let n = w.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(w);
+    !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.') && n.parse::<f64>().is_ok()
+}
+
+/// A `taskset` mask or CPU list: `0x3`, `f`, `0-3,8`, `0-8:2`.
+fn is_cpu_list(w: &str) -> bool {
+    !w.is_empty() && w.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ',' | '-' | ':' | 'x' | 'X'))
+}
+
+/// Drop leading assignments, shell keywords and wrapper commands with their options
+/// (`sudo -u bob`, `env -i`, `time -p`, `nice -n 5`, `timeout -k 5 600`, `ionice -c3`,
+/// `taskset -c 0-3`, `stdbuf -oL`, `caffeinate -i`, `xargs -P4 -I{}`).
 pub fn strip_prefixes(w: &[String]) -> &[String] {
     let mut i = 0;
     while let Some(word) = w.get(i) {
@@ -284,23 +373,26 @@ pub fn strip_prefixes(w: &[String]) -> &[String] {
             i += 1;
             continue;
         }
-        match s {
-            "sudo" | "env" | "time" => {
-                i += 1;
-                while w.get(i).is_some_and(|a| a.starts_with('-')) {
-                    i += 1;
-                }
+        let Some(wrapper) = WRAPPERS.iter().find(|x| x.name == s) else { break };
+        let mut j = i + 1;
+        while let Some(a) = w.get(j) {
+            if a == "--" {
+                j += 1;
+                break;
             }
-            "nice" => {
-                i += 1;
-                match w.get(i).map(String::as_str) {
-                    Some("-n") => i += 2,
-                    Some(a) if a.starts_with('-') => i += 1,
-                    _ => {}
-                }
+            // A lone `-` is an option too (`env -` is `env -i`).
+            if !a.starts_with('-') {
+                break;
             }
-            _ => break,
+            j += if wrapper.value_options.contains(&a.as_str()) { 2 } else { 1 };
         }
+        if let Some(looks_right) = wrapper.positional {
+            match w.get(j) {
+                Some(a) if looks_right(a) => j += 1,
+                _ => break,
+            }
+        }
+        i = j;
     }
     &w[i.min(w.len())..]
 }
@@ -321,10 +413,7 @@ pub fn program_stem(p: &str) -> String {
 pub fn shell_script(words: &[String]) -> Option<String> {
     let (first, args) = words.split_first()?;
     match program_stem(first).as_str() {
-        "bash" | "sh" | "zsh" | "dash" | "ksh" => {
-            let pos = args.iter().position(|a| is_posix_c_flag(a))?;
-            args.get(pos + 1).cloned()
-        }
+        "bash" | "sh" | "zsh" | "dash" | "ksh" => posix_c_script(args),
         "cmd" => {
             let pos = args.iter().position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"))?;
             non_empty(args[pos + 1..].join(" "))
@@ -348,9 +437,31 @@ fn non_empty(s: String) -> Option<String> {
     (!s.trim().is_empty()).then_some(s)
 }
 
-/// `-c`, `-lc`, `-ec`, ... (a short-option cluster containing `c`).
-fn is_posix_c_flag(a: &str) -> bool {
-    a.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.contains('c') && f.chars().all(|c| c.is_ascii_alphabetic()))
+/// The script of `sh [options] -c <script>`. Options end at the first word that is not one
+/// (`bash build.sh -c release` runs `build.sh` with the arguments `-c release`), `-c` may come in
+/// a cluster (`-lc`, `-ec`), `-o`/`+o`/`-O`/`+O`, `--rcfile`/`--init-file` and zsh's
+/// `--emulate` take the next word, and the script is the first word after the options
+/// (`bash -c -e 'make'`).
+fn posix_c_script(args: &[String]) -> Option<String> {
+    let mut has_c = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" || a == "-" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            i += if matches!(long, "rcfile" | "init-file" | "emulate") { 2 } else { 1 };
+            continue;
+        }
+        let Some(cluster) = a.strip_prefix('-').or_else(|| a.strip_prefix('+')) else { break };
+        if cluster.is_empty() || !cluster.chars().all(|c| c.is_ascii_alphabetic()) {
+            break;
+        }
+        has_c |= a.starts_with('-') && cluster.contains('c');
+        i += if cluster.contains(['o', 'O']) { 2 } else { 1 };
+    }
+    if has_c { args.get(i).cloned() } else { None }
 }
 
 /// PowerShell accepts any unambiguous prefix of a parameter name, with `-` or `/`.
@@ -429,6 +540,39 @@ mod tests {
     }
 
     #[test]
+    fn strips_wrapper_options_that_take_a_value() {
+        let s = |line: &str| strip_prefixes(&w(line)).to_vec();
+        assert_eq!(s("sudo -u bob cargo build"), ["cargo", "build"]);
+        assert_eq!(s("sudo --user bob -E make -j8"), ["make", "-j8"]);
+        assert_eq!(s("sudo -ubob make"), ["make"]);
+        assert_eq!(s("sudo -- make"), ["make"]);
+        assert_eq!(s("env -u HOME -C /tmp X=1 cargo test"), ["cargo", "test"]);
+        assert_eq!(s("time -o t.txt -f %e make"), ["make"]);
+        assert_eq!(s("nice -5 make"), ["make"]);
+        assert_eq!(s("nice --adjustment 5 make"), ["make"]);
+        assert_eq!(s("timeout 600 cargo build"), ["cargo", "build"]);
+        assert_eq!(s("timeout -k 5 -s KILL 10m cargo test"), ["cargo", "test"]);
+        assert_eq!(s("timeout --signal=INT 1.5h ./train.sh"), ["./train.sh"]);
+        assert_eq!(s("gtimeout 300 make"), ["make"]);
+        assert_eq!(s("ionice -c3 make"), ["make"]);
+        assert_eq!(s("ionice -c 2 -n 7 make"), ["make"]);
+        assert_eq!(s("taskset -c 0-3,8 make"), ["make"]);
+        assert_eq!(s("taskset 0x3 make"), ["make"]);
+        assert_eq!(s("stdbuf -oL cargo test"), ["cargo", "test"]);
+        assert_eq!(s("stdbuf -o L -e 0 cargo test"), ["cargo", "test"]);
+        assert_eq!(s("caffeinate -i -t 3600 make"), ["make"]);
+        assert_eq!(s("sudo timeout 600 nice -n 5 make"), ["make"]);
+        assert_eq!(s("env - PATH=/usr/bin make -j8"), ["make", "-j8"]);
+        assert_eq!(s("xargs -P4 -I{} ffmpeg -i {} {}.webm"), ["ffmpeg", "-i", "{}", "{}.webm"]);
+        assert_eq!(s("xargs -0 -n 1 -P 8 cargo build -p"), ["cargo", "build", "-p"]);
+        // Not the wrapper form: the word stays the program.
+        assert_eq!(s("timeout /t 5 /nobreak"), ["timeout", "/t", "5", "/nobreak"]);
+        assert_eq!(s("timeout --help"), ["timeout", "--help"]);
+        // `taskset -p` changes another process and runs no command: nothing is left.
+        assert_eq!(s("taskset -p 1234"), Vec::<String>::new());
+    }
+
+    #[test]
     fn program_stems() {
         assert_eq!(program_stem(r"C:\Program Files\nodejs\npm.CMD"), "npm");
         assert_eq!(program_stem("/usr/bin/python3"), "python3");
@@ -443,6 +587,18 @@ mod tests {
         assert_eq!(s(&["bash", "-lc", "make all"]).as_deref(), Some("make all"));
         assert_eq!(s(&["/usr/bin/sh", "-o", "pipefail", "-c", "x"]).as_deref(), Some("x"));
         assert_eq!(s(&["bash", "build.sh"]), None);
+        // `-c` after the script file is the script's own argument.
+        assert_eq!(s(&["bash", "build.sh", "-c", "release"]), None);
+        assert_eq!(s(&["bash", "./train.sh", "-c", "cfg/big.yaml"]), None);
+        // Options after `-c` come before the script.
+        assert_eq!(s(&["bash", "-c", "-e", "cargo build"]).as_deref(), Some("cargo build"));
+        assert_eq!(s(&["bash", "-euo", "pipefail", "-c", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["bash", "+o", "histexpand", "-O", "extglob", "-c", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["bash", "--norc", "--rcfile", "x.rc", "-lc", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["sh", "-c", "--", "make"]).as_deref(), Some("make"));
+        assert_eq!(s(&["zsh", "--emulate", "sh", "-c", "cargo build"]).as_deref(), Some("cargo build"));
+        assert_eq!(s(&["sh", "-c"]), None);
+        assert_eq!(s(&["sh", "-e", "script.sh"]), None);
         assert_eq!(s(&["cmd.exe", "/d", "/C", "npm", "run", "build"]).as_deref(), Some("npm run build"));
         assert_eq!(s(&["pwsh", "-NoProfile", "-c", "cargo", "test"]).as_deref(), Some("cargo test"));
         let enc = encode_ps("dotnet build 'x y'");
