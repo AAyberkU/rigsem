@@ -73,6 +73,12 @@ impl Job {
         }
     }
 
+    /// Kill the child. Without a process-tree API here, only the root process is reached.
+    pub fn kill_tree(&mut self) -> Result<()> {
+        let _ = self.child.kill();
+        Ok(())
+    }
+
     /// Nothing is measured here; only the root process is reported.
     pub fn sample(&mut self, _with_gpu: bool) -> Result<JobSample> {
         Ok(JobSample { procs: vec![self.root], ..JobSample::default() })

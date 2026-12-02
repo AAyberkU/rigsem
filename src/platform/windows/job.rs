@@ -1,8 +1,18 @@
 //! A job: one child process tree inside a job object, with soft background priorities.
 //!
-//! The job object only carries a Below Normal priority-class limit and, optionally, an
-//! affinity limit. It never sets kill-on-close, silent breakaway, memory, CPU-rate or
-//! process-count limits: closing rigsem (or this handle) leaves the job running.
+//! The job object carries a Below Normal priority-class limit and, optionally, an affinity
+//! limit. It never sets kill-on-close, silent breakaway or a CPU-rate limit: closing rigsem (or
+//! this handle) leaves the job running. Two things can end a job, both off by default:
+//! - `kill_tree` (`TerminateJobObject`) at its maximum run time (`rigsem run --max-time`);
+//! - two runaway limits, a job-wide memory (commit) ceiling and an active process ceiling
+//!   (`LaunchOptions::memory_limit_mb`, `active_process_limit`). The system enforces them (a
+//!   commit past the ceiling fails, a process past the ceiling is not started). They also arrive
+//!   on a completion port that the job is associated with, and then `Job::limit_hit` reports
+//!   which one was hit and rigsem ends the job.
+//!
+//! Whichever fires first is the one reported: `kill_tree` reads the port before it ends the job
+//! and stops watching it afterwards, so a limit hit queued before the deadline wins and nothing
+//! the dying tree reports later is counted as a limit hit.
 //!
 //! Breakaway is not allowed by default, so every descendant stays in the job and job
 //! accounting covers the whole tree. When a job allows it, Git Bash (MSYS) starts every program
@@ -24,7 +34,7 @@ use super::process::{
     self, apply_background_priorities, cpu_time_ms, creation_time, is_running, memory_counters, open_process, own,
     process_entries, raw,
 };
-use crate::types::{JobSample, ProcId};
+use crate::types::{JobSample, LimitKind, ProcId};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -33,23 +43,33 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_AFFINITY,
-    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
+    JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, GetCurrentProcess, GetExitCodeProcess, GetProcessAffinityMask,
-    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
-    SetPriorityClass, TerminateProcess,
+    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_VM_READ, SetPriorityClass, TerminateProcess,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR};
 
 /// How often sampling looks for descendants that escaped the job object.
 const ESCAPE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// While runaway limits are on, `wait_timeout` looks at the completion port this often.
+const LIMIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` and `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT`: the windows crate
+/// does not export the message codes.
+const MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
+const MSG_JOB_MEMORY_LIMIT: u32 = 10;
 
 const MEMBER_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(
     PROCESS_QUERY_LIMITED_INFORMATION.0 | PROCESS_SYNCHRONIZE.0 | PROCESS_VM_READ.0 | PROCESS_SET_INFORMATION.0,
@@ -62,6 +82,10 @@ pub struct Job {
     root: ProcId,
     /// None when the job object could not be created or assigned; sampling then covers the root.
     job: Option<OwnedHandle>,
+    /// Completion port the job reports limit hits to; only when a runaway limit is on.
+    port: Option<OwnedHandle>,
+    /// The first runaway limit that was hit (the job is ended when it is set).
+    limit_hit: Option<LimitKind>,
     opts: LaunchOptions,
     /// Open handles of the job's members (or just the root without a job), by PID. Holding a
     /// handle keeps its PID from being reused, so a PID that stays listed is the same process.
@@ -139,11 +163,12 @@ impl Job {
         // leaves no half-started process behind.
         let started = creation_time(process).and_then(|start_time| {
             let job = create_job(opts).ok().filter(|job| assign(job, process).is_ok());
+            let port = job.as_ref().filter(|_| runaway_limits(opts)).and_then(|job| watch_limits(job).ok());
             apply_background_priorities(process, opts);
             process::resume(process)?;
-            Ok((start_time, job))
+            Ok((start_time, job, port))
         });
-        let (start_time, job) = match started {
+        let (start_time, job, port) = match started {
             Ok(v) => v,
             Err(e) => {
                 abandon_suspended(&mut child, process);
@@ -155,6 +180,8 @@ impl Job {
             child,
             root,
             job,
+            port,
+            limit_hit: None,
             opts: opts.clone(),
             members: HashMap::new(),
             adopted: HashMap::new(),
@@ -175,10 +202,22 @@ impl Job {
             return Ok(self.exit_code);
         }
         // u32::MAX would mean INFINITE; the longest finite wait is one less.
-        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).min(u32::MAX - 1);
         let process = self.root_handle();
-        if !process::wait(process, ms)? {
-            return Ok(None);
+        let deadline = Instant::now() + timeout;
+        loop {
+            // With a runaway limit on, wait in short slices to notice a limit hit promptly.
+            let mut slice = deadline.saturating_duration_since(Instant::now());
+            if self.port.is_some() {
+                slice = slice.min(LIMIT_POLL_INTERVAL);
+            }
+            let ms = u32::try_from(slice.as_millis()).unwrap_or(u32::MAX).min(u32::MAX - 1);
+            if process::wait(process, ms)? {
+                break;
+            }
+            self.poll_limits();
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
         let mut code = 0u32;
         // SAFETY: valid process handle and out pointer.
@@ -188,9 +227,50 @@ impl Job {
         Ok(self.exit_code)
     }
 
+    /// Kill the whole tree: `TerminateJobObject` ends every process in the job object, and the
+    /// descendants that left it (adopted ones, found by a fresh scan first) are terminated one
+    /// by one. Used only at a job's maximum run time; a runaway limit ends the job by itself
+    /// (`poll_limits`).
+    pub fn kill_tree(&mut self) -> Result<()> {
+        // A runaway limit that fired before the deadline is the reason the job ends (see the
+        // module docs); after this, nothing on the port is counted as a limit hit.
+        self.poll_limits();
+        self.port = None;
+        // Find descendants outside the job before the job dies and their parents vanish.
+        let pids = self.member_pids().unwrap_or_default();
+        self.sync_members(&pids);
+        self.last_escape_scan = None;
+        self.track_escaped();
+        let mut failed = None;
+        match &self.job {
+            Some(job) => {
+                // SAFETY: valid job handle owned by `self`.
+                if let Err(e) = unsafe { TerminateJobObject(raw(job), 1) } {
+                    failed = Some(anyhow::Error::new(e).context("TerminateJobObject"));
+                }
+            }
+            None => {
+                // SAFETY: valid process handle with PROCESS_TERMINATE access (std opens children with all access).
+                let _ = unsafe { TerminateProcess(self.root_handle(), 1) };
+            }
+        }
+        for m in self.adopted.values() {
+            // The tracked handle has no terminate right; open the same process again, and only
+            // when it is still the one we adopted (PIDs are reused).
+            if let Ok(h) = open_process(m.id.pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+                && creation_time(raw(&h)).is_ok_and(|t| t == m.id.start_time)
+            {
+                // SAFETY: valid handle with PROCESS_TERMINATE access.
+                let _ = unsafe { TerminateProcess(raw(&h), 1) };
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).
     /// Also applies memory/IO priority to members that joined since the last call.
     pub fn sample(&mut self, with_gpu: bool) -> Result<JobSample> {
+        self.poll_limits();
         let pids = self.member_pids()?;
         self.sync_members(&pids);
         self.track_escaped();
@@ -215,6 +295,37 @@ impl Job {
             sample.gpu_util_percent = usage.util_percent;
         }
         Ok(sample)
+    }
+
+    /// The runaway limit that stopped the job, if any. Reads the completion port once more, so
+    /// a hit queued just before the job ended is not missed.
+    pub fn limit_hit(&mut self) -> Option<LimitKind> {
+        self.poll_limits();
+        self.limit_hit
+    }
+
+    /// Read the completion port; on the first limit message end the job. The system already made
+    /// the allocation or the process start fail; ending the job stops a program that keeps going
+    /// or retries (a fork bomb, a leak that catches the failed allocation).
+    fn poll_limits(&mut self) {
+        let (Some(port), Some(job)) = (&self.port, &self.job) else { return };
+        if self.limit_hit.is_some() {
+            return;
+        }
+        while let Some(message) = next_message(raw(port)) {
+            let hit = if message == MSG_JOB_MEMORY_LIMIT {
+                LimitKind::Memory
+            } else if message == MSG_ACTIVE_PROCESS_LIMIT {
+                LimitKind::Processes
+            } else {
+                continue;
+            };
+            self.limit_hit = Some(hit);
+            // SAFETY: valid job handle. Ending the job is the point of the limit; if it fails the
+            // job runs on and the exit code still reports the hit.
+            let _ = unsafe { TerminateJobObject(raw(job), super::super::LIMIT_EXIT_CODE as u32) };
+            return;
+        }
     }
 
     fn root_handle(&self) -> HANDLE {
@@ -364,6 +475,15 @@ pub(super) fn create_job(opts: &LaunchOptions) -> Result<OwnedHandle> {
     // SAFETY: default security, no name; the returned handle is owned by `job`.
     let job = own(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.context("CreateJobObjectW")?);
     let mut limits = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    let mut memory_bytes = 0usize;
+    if let Some(mb) = opts.memory_limit_mb {
+        limits.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        memory_bytes = usize::try_from(mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = opts.active_process_limit {
+        limits.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.ActiveProcessLimit = n.max(1);
+    }
     if opts.allow_breakaway {
         limits.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     }
@@ -375,19 +495,52 @@ pub(super) fn create_job(opts: &LaunchOptions) -> Result<OwnedHandle> {
         limits.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
         limits.Affinity = mask;
     }
-    if set_basic_limits(&job, &limits).is_err() && limits.LimitFlags.0 & JOB_OBJECT_LIMIT_AFFINITY.0 != 0 {
+    if set_limits(&job, &limits, memory_bytes).is_err() && limits.LimitFlags.0 & JOB_OBJECT_LIMIT_AFFINITY.0 != 0 {
         // An enclosing job may forbid our affinity; the other limits are still worth having.
         limits.LimitFlags = JOB_OBJECT_LIMIT(limits.LimitFlags.0 & !JOB_OBJECT_LIMIT_AFFINITY.0);
         limits.Affinity = 0;
-        set_basic_limits(&job, &limits)?;
+        set_limits(&job, &limits, memory_bytes)?;
     }
     Ok(job)
 }
 
-/// Set the basic limits through the extended structure: the breakaway flag is accepted only
-/// there (the basic class rejects it with "invalid parameter").
-fn set_basic_limits(job: &OwnedHandle, limits: &JOBOBJECT_BASIC_LIMIT_INFORMATION) -> Result<()> {
-    let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { BasicLimitInformation: *limits, ..Default::default() };
+fn runaway_limits(opts: &LaunchOptions) -> bool {
+    opts.memory_limit_mb.is_some() || opts.active_process_limit.is_some()
+}
+
+/// Make the job report limit hits to a new completion port.
+fn watch_limits(job: &OwnedHandle) -> Result<OwnedHandle> {
+    // SAFETY: a port that is not bound to a file handle; the returned handle is owned by us.
+    let port = own(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }.context("CreateIoCompletionPort")?);
+    let info = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: std::ptr::null_mut(), CompletionPort: raw(&port) };
+    // SAFETY: `info` is a valid JOBOBJECT_ASSOCIATE_COMPLETION_PORT of the size passed.
+    unsafe {
+        SetInformationJobObject(
+            raw(job),
+            JobObjectAssociateCompletionPortInformation,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+        )
+    }
+    .context("SetInformationJobObject(completion port)")?;
+    Ok(port)
+}
+
+/// The next job message on the port (a `JOB_OBJECT_MSG_*` code), or None when it is empty.
+fn next_message(port: HANDLE) -> Option<u32> {
+    let (mut code, mut key, mut overlapped) = (0u32, 0usize, std::ptr::null_mut::<OVERLAPPED>());
+    // SAFETY: valid port handle and out pointers; a zero timeout never blocks.
+    unsafe { GetQueuedCompletionStatus(port, &mut code, &mut key, &mut overlapped, 0) }.ok().map(|()| code)
+}
+
+/// Set the limits through the extended structure: the breakaway flag is accepted only there
+/// (the basic class rejects it with "invalid parameter"), and so is the memory limit.
+fn set_limits(job: &OwnedHandle, limits: &JOBOBJECT_BASIC_LIMIT_INFORMATION, job_memory_bytes: usize) -> Result<()> {
+    let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: *limits,
+        JobMemoryLimit: job_memory_bytes,
+        ..Default::default()
+    };
     // SAFETY: `info` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
     unsafe {
         SetInformationJobObject(
@@ -748,5 +901,123 @@ mod tests {
         assert_eq!(job.wait_timeout(Duration::ZERO).unwrap(), Some(0));
         assert!(peak_vram >= 2048, "peak dedicated {peak_vram} MiB");
         assert!(peak_util >= 30.0, "peak util {peak_util}");
+    }
+
+    /// A program for the limit tests below: this test binary, run with the filter `hog_helper`
+    /// plus a `hog=<MiB>` word (libtest takes extra words as filters that match nothing). Run
+    /// as an ordinary test it does nothing. With the word it commits and touches that much
+    /// memory in 10 MiB steps, then idles, like a leak that never ends.
+    #[test]
+    fn hog_helper() {
+        let Some(mb) = std::env::args().find_map(|a| a.strip_prefix("hog=").and_then(|n| n.parse::<usize>().ok())) else {
+            return;
+        };
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..mb / 10 {
+            chunks.push(vec![1u8; 10 << 20]);
+        }
+        std::thread::sleep(Duration::from_secs(60));
+        drop(chunks);
+    }
+
+    fn helper(mb: usize) -> (std::path::PathBuf, Vec<OsString>) {
+        let args = ["--exact", "platform::windows::job::tests::hog_helper", &format!("hog={mb}")];
+        (std::env::current_exe().unwrap(), args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn memory_limit_stops_a_job_that_commits_too_much() {
+        let (program, args) = helper(600);
+        let opts = LaunchOptions { memory_limit_mb: Some(200), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        let started = Instant::now();
+        let code = wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), Some(LimitKind::Memory));
+        assert!(started.elapsed() < Duration::from_secs(25), "stopped by the limit, not by the 60 s idle");
+        let after = job.sample(false).unwrap();
+        assert!(after.procs.is_empty(), "{after:?}");
+        assert!(after.peak_commit_mb <= 201, "{after:?}");
+        eprintln!("memory limit: exit code {code}, peak commit {} MiB", after.peak_commit_mb);
+    }
+
+    #[test]
+    fn memory_below_the_limit_is_left_alone() {
+        let (program, args) = helper(40);
+        let opts = LaunchOptions { memory_limit_mb: Some(400), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        // Idle for 60 s once the 40 MiB are committed: it must not be stopped meanwhile.
+        assert_eq!(job.wait_timeout(Duration::from_secs(4)).unwrap(), None);
+        assert_eq!(job.limit_hit(), None);
+        // SAFETY: valid job handle; ends the idle helper (a test cleanup, not a limit).
+        unsafe { TerminateJobObject(raw(job.job.as_ref().unwrap()), 1) }.unwrap();
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), None);
+    }
+
+    #[test]
+    fn process_limit_stops_a_job_that_starts_too_many_processes() {
+        // cmd.exe plus five pings, each running 20 s: the limit of 3 is passed at the third ping.
+        let ping = "start /b ping -n 20 127.0.0.1 >nul";
+        let script = format!("{ping} & {ping} & {ping} & {ping} & ping -n 20 127.0.0.1 >nul");
+        let (program, args) = cmd(&["/c", &script]);
+        let opts = LaunchOptions { active_process_limit: Some(3), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        let started = Instant::now();
+        // cmd.exe may give up on its own ("start" fails, exit 1) before the job is ended.
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), Some(LimitKind::Processes));
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(job.sample(false).unwrap().procs.is_empty());
+    }
+
+    /// `kill_tree` (maximum run time) and a runaway limit: the one that fired first is reported.
+    #[test]
+    fn kill_tree_reports_a_limit_hit_that_came_first_and_ignores_later_ones() {
+        // The limit fires while nobody reads the port; the deadline comes after it.
+        let (program, args) = helper(600);
+        let opts = LaunchOptions { memory_limit_mb: Some(200), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        let queued = Instant::now();
+        while job.port.as_ref().is_some_and(|p| next_message_peek(raw(p)).is_none()) {
+            assert!(queued.elapsed() < Duration::from_secs(20), "no limit message");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        job.kill_tree().unwrap();
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), Some(LimitKind::Memory));
+
+        // The deadline comes first: nothing on the port afterwards counts as a limit hit.
+        let (program, args) = helper(40);
+        let opts = LaunchOptions { memory_limit_mb: Some(400), ..LaunchOptions::default() };
+        let mut job = Job::spawn(&program, &args, &opts).unwrap();
+        assert_eq!(job.wait_timeout(Duration::from_secs(2)).unwrap(), None);
+        job.kill_tree().unwrap();
+        assert!(job.port.is_none());
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), None);
+    }
+
+    /// Whether a limit message is waiting, without taking it off the port for good: a message
+    /// that is not a limit hit is dropped, one that is goes back for `poll_limits`.
+    fn next_message_peek(port: HANDLE) -> Option<u32> {
+        loop {
+            let code = next_message(port)?;
+            if code == MSG_JOB_MEMORY_LIMIT || code == MSG_ACTIVE_PROCESS_LIMIT {
+                // SAFETY: valid port handle; posts the same code back with no overlapped data.
+                unsafe {
+                    windows::Win32::System::IO::PostQueuedCompletionStatus(port, code, 0, None).unwrap();
+                }
+                return Some(code);
+            }
+        }
+    }
+
+    #[test]
+    fn no_limits_means_no_port_and_no_hit() {
+        let (program, args) = cmd(&["/c", "exit 0"]);
+        let mut job = Job::spawn(&program, &args, &LaunchOptions::default()).unwrap();
+        assert!(job.port.is_none());
+        wait_exit(&mut job);
+        assert_eq!(job.limit_hit(), None);
     }
 }

@@ -5,7 +5,10 @@
 Below Normal priority (nice +10 on macOS and Linux), and its real usage is measured and remembered for the next job of the same
 kind.
 
-rigsem is **soft**: it never kills, throttles or rejects a job. Overuse only produces a warning.
+rigsem is **soft**: it never kills a job unless you ask for a limit, and it never throttles or
+rejects one. Overuse only produces a warning. Limits are opt-in and off by default: a maximum run
+time (`--max-time`) on every platform, and on Windows runaway limits that stop a job which leaks
+memory or forks without end ([docs/CONFIG.md](docs/CONFIG.md#windows)).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml/badge.svg)](https://github.com/AAyberkU/rigsem/actions/workflows/ci.yml)
@@ -89,7 +92,10 @@ The test is `python3 docs/research/load_test.py` (see its header).
 
 ## Principles
 
-1. **Soft.** Never kill, suspend, cap or refuse a job. Waiting in the queue is the only lever.
+1. **Soft.** rigsem never kills a job unless you ask for a limit, and never suspends, caps or
+   refuses one on its own. Waiting in the queue is the only lever. Limits are opt-in and off by
+   default: a maximum run time (`--max-time`, `defaults.max_run_s`) and the Windows runaway limits
+   (`windows.memory_limit_*`, `windows.active_process_limit`).
 2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
 3. **Learn.** Plans come from measured history first, your estimate second, safe defaults last.
 4. **Cheap.** One static exe, no daemon, zero idle cost. A running job costs one wrapper process
@@ -175,7 +181,7 @@ waiting  #13 python:train.py   1m02s  VRAM: needs 8.0 GB, 5.1 GB free
 
 | Command | Purpose |
 | --- | --- |
-| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] [--allow-breakaway] [--dedupe] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. `--allow-breakaway` (Windows): only for a program that fails with "access denied" because it starts children outside the job; those children may go unmeasured. `--dedupe`: if the same command is already queued or running in the same directory on the same clean git commit, wait for that run and exit with its exit code instead of running it again. Only the exit code is shared, never the output: rerun without `--dedupe` when you need it. Uncommitted changes or untracked files turn it off, including a job's own outputs, so gitignore build and test artifacts. Environment variables, `--ram`, `--cpu` and `--session` are not compared. |
+| `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none\|light\|heavy] [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION] [--dedupe] -- <program> [args...]` | Reserve, wait if needed, run, measure. Exits with the job's exit code. `--max-time` (e.g. `30m`, `2h`, `1h30m`; `0` = none) stops a job that runs longer, counted from when it starts and not from the queue: the whole process tree is stopped (see the FAQ), rigsem prints `rigsem: <kind> hit the max run time 30m, stopped` and exits 124. `--allow-breakaway` (Windows): only for a program that fails with "access denied" because it starts children outside the job; those children may go unmeasured. `--dedupe`: if the same command is already queued or running in the same directory on the same clean git commit, wait for that run and exit with its exit code instead of running it again. Only the exit code is shared, never the output: rerun without `--dedupe` when you need it. Uncommitted changes or untracked files turn it off, including a job's own outputs, so gitignore build and test artifacts. Environment variables, `--ram`, `--cpu` and `--session` are not compared. |
 | `rigsem status [--json]` | Capacity, running jobs, waiting jobs, last 5 warnings. |
 | `rigsem plan [run flags] -- <program> [args...]` | Show the kind, the reservation, its source, and whether it would start now. Runs nothing. |
 | `rigsem history [KIND] [--json]` | Kinds with run counts; with `KIND`, its recent runs and current plan. |
@@ -192,7 +198,8 @@ times 1.2), then your `--ram` / `--vram` / `--cpu` / `--gpu` estimate, then the 
 defaults (1 GB RAM, 1 thread). `--override` uses your numbers even when history exists. A run of
 a minute or more that measured almost nothing (under 32 MB RAM, under 0.05 cores, no GPU use) is
 not learned: its work most likely ran outside the job. rigsem prints a warning, and `rigsem
-history` marks the run `unmeasured`.
+history` marks the run `unmeasured`. A run that rigsem stopped at its maximum run time is not
+learned either; `rigsem history` marks it `timed out`.
 
 How a job is admitted: it must fit both the ledger (the sum of reservations) and the real free
 memory, and a heavy GPU job needs a free heavy slot (default 1). The queue is FIFO with backfill:
@@ -227,7 +234,7 @@ rejected, so typos show up.
 
 | Platform | Status |
 | --- | --- |
-| Windows 10 / 11, x64 | Supported. Developed and tested on NVIDIA. |
+| Windows 10 / 11, x64 | Supported. Developed and tested on NVIDIA. Optional runaway limits (`[windows] memory_limit_factor`, `active_process_limit`, off by default) stop a job that fills the PC's memory or forks without end. |
 | Windows 11 ARM64 | Built in releases, untested. |
 | AMD and Intel GPUs | Supported through vendor-neutral Windows counters (DXGI and PDH). **Untested. Help wanted.** |
 | macOS, Apple Silicon | Supported (built and tested on an M-series Mac). RAM and CPU are measured, jobs run at nice +10 with the utility I/O policy, and the GPU counts as integrated unified memory: VRAM requests are charged to RAM. GPU memory comes from IOKit (no root) and a job's GPU % is its own: GPU time per process from the accelerator's user clients, so a video or game running next to a CPU-only job does not make the job look GPU heavy. The driver updates that time in chunks of a few seconds, so a very short job can end before any of its GPU time is counted: it is recorded as unmeasured, not as 0%. A run without a GPU measurement (very short, or a Mac without such clients) keeps the GPU class it was planned with instead of teaching a new one. Available RAM counts only memory macOS can free without compressing or swapping. `gpu.game_gpu_threshold_percent` uses the same per-process GPU time. |
@@ -241,8 +248,22 @@ If you have an AMD or Intel GPU, please run `rigsem doctor` and open a
 
 ## FAQ
 
-**Does it kill my jobs?** No. rigsem never kills, suspends, throttles or refuses a job. A job that
-uses more than it reserved only gets a warning, and the next run reserves the measured amount.
+**Does it kill my jobs?** Not unless you ask for a limit. rigsem never suspends, throttles or
+refuses a job, and a job that uses more than it reserved only gets a warning; the next run
+reserves the measured amount. A limit is opt-in, and there are two kinds:
+
+- A maximum run time: with `rigsem run --max-time 30m` (or `defaults.max_run_s`) a job that runs
+  longer, for example a test waiting on a dead server, is stopped with its whole process tree and
+  rigsem exits 124. The clock starts when the job is admitted, so time in the queue does not
+  count. On Linux and macOS the tree first gets SIGTERM and up to 5 seconds to exit, then SIGKILL;
+  on Windows it is terminated at once. Known gaps: on Linux and macOS a process that fully
+  detached from the job (double fork plus `setsid`) is not found and keeps running, and if rigsem
+  itself is killed the limit is gone.
+- Windows runaway limits (`memory_limit_factor`, `memory_limit_max_mb` or `active_process_limit`):
+  a job that passes one is ended with one line `rigsem: stopped ...` and exit code 125.
+
+If both are set, the one that fires first is reported. Either way the run is not learned. Without
+a limit, no job is ever stopped.
 
 **What does it cost?** No background service. While a job runs, one wrapper process polls once a
 second. Measured on a Ryzen 5 7500F with an RTX 5060 Ti (release build): the wrapper uses about

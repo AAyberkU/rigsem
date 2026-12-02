@@ -576,6 +576,27 @@ fn dedupe_runs_an_identical_job_once() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// A first run stopped by `--max-time` leaves 124 for its duplicates, written before its ticket
+/// goes, so they neither hang nor run the job again.
+#[test]
+fn dedupe_duplicate_gets_the_max_time_exit_code() {
+    let Some(repo) = clean_repo("dedupe-maxtime") else {
+        eprintln!("skipped: git is not available");
+        return;
+    };
+    let home = Home::new("dedupe-maxtime", "");
+    let flags = ["--dedupe", "--max-time", "2", "--kind", "e2e:ddmt"];
+    let a = spawn_counted(&home, &repo, &flags);
+    home.wait_status("e2e:ddmt running", |s| kinds_in(s, "running").contains(&"e2e:ddmt".to_string()));
+    let b = spawn_counted(&home, &repo, &flags);
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert_eq!(a.status.code(), Some(124), "{}", text(&a.stderr));
+    assert_eq!(b.status.code(), Some(124), "{}", text(&b.stderr));
+    assert!(text(&b.stderr).contains("rigsem: same job finished (exit 124)"), "{}", text(&b.stderr));
+    assert_eq!(runs_counted(&repo), 1, "the job must run once");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
 #[test]
 fn without_dedupe_both_jobs_run() {
     let Some(repo) = clean_repo("nodedupe") else {
@@ -632,4 +653,223 @@ fn dedupe_with_untracked_files_runs_normally() {
     );
     assert!(!err.contains("same job"), "{err}");
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// How many processes run `ping -n <marker> 127...` (the marker is unique to one test).
+fn count_pings(marker: &str) -> usize {
+    // `[x]` in the LIKE pattern keeps this query's own command line from matching itself.
+    let (head, last) = marker.split_at(marker.len() - 1);
+    let query = format!(
+        "(Get-CimInstance Win32_Process -Filter \"CommandLine like '%ping -n {head}[{last}] 127%'\" | Measure-Object).Count"
+    );
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &query]).output().unwrap();
+    text(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("count query failed: {}", text(&out.stderr)))
+}
+
+#[test]
+fn max_run_time_stops_the_whole_tree_with_exit_124() {
+    let home = Home::new("maxtime", "");
+    let started = Instant::now();
+    // cmd starts ping as a child: stopping the job must end both.
+    let out = home.output(&[
+        "run",
+        "--kind",
+        "e2e:hang",
+        "--max-time",
+        "2s",
+        "--",
+        "cmd",
+        "/c",
+        "ping",
+        "-n",
+        "4321",
+        "127.0.0.1",
+    ]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "took {:?}", started.elapsed());
+    assert!(err.contains("rigsem: e2e:hang hit the max run time 2s, stopped"), "{err}");
+    assert!(err.contains("rigsem: stopped e2e:hang in "), "{err}");
+    assert_eq!(count_pings("4321"), 0, "a ping outlived the stop");
+
+    let one = home.json(&["history", "e2e:hang", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert_eq!(one["runs"][0]["exit_code"], 124, "{one}");
+    // The planner did not learn from the stopped run.
+    assert_ne!(one["plan"]["source"], "history", "{one}");
+    let line = text(&home.output(&["history", "e2e:hang"]).stdout);
+    assert!(line.contains("exit 124") && line.contains("timed out"), "{line}");
+}
+
+#[test]
+fn a_job_under_the_max_run_time_is_unaffected() {
+    let home = Home::new("maxtime-ok", "");
+    let out = home.output(&["run", "--kind", "e2e:quick", "--max-time", "30s", "--", "cmd", "/c", "echo fine& exit 3"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(text(&out.stdout).trim(), "fine");
+    assert!(!err.contains("max run time") && err.contains("rigsem: done e2e:quick"), "{err}");
+    let one = home.json(&["history", "e2e:quick", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], false, "{one}");
+}
+
+#[test]
+fn config_default_max_run_time_and_the_flag_override() {
+    let home = Home::new("maxtime-cfg", "[defaults]\nmax_run_s = 1\n");
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--", "ping", "-n", "31", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("hit the max run time 1s, stopped"), "{}", text(&out.stderr));
+    // `--max-time 0` lifts the configured limit for one job.
+    let out = home.output(&["run", "--kind", "e2e:cfg", "--max-time", "0", "--", "ping", "-n", "3", "127.0.0.1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_max_run_time_starts_when_the_job_is_admitted() {
+    // 2 GiB usable RAM: one 1.5 GiB job fits, two do not.
+    let home = Home::new("maxtime-queue", "[ram]\nmargin_percent = 0.0\ntotal_override_mb = 2048\n");
+    let mut a = home.spawn_sleep(&["--kind", "e2e:a", "--ram", "1536M"], 4);
+    home.wait_status("e2e:a running", |s| kinds_in(s, "running").contains(&"e2e:a".to_string()));
+    // B waits about 4 s in the queue, longer than its 2 s limit, then runs for 1 s.
+    let b = home.spawn_sleep(&["--kind", "e2e:b", "--ram", "1536M", "--max-time", "2s"], 1);
+    let b = b.wait_with_output().unwrap();
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b.stderr));
+    assert!(!text(&b.stderr).contains("max run time"), "{}", text(&b.stderr));
+    assert!(a.wait().unwrap().success());
+}
+
+/// A program for the runaway-limit tests: this test binary run with the filter `hog_helper`
+/// plus `hog=<MiB>` and `secs=<n>` words (libtest takes the extra words as filters that match
+/// nothing). Run as an ordinary test it does nothing. With `hog` it commits and touches that much
+/// memory in 10 MiB steps, then idles for `secs` seconds (60 by default).
+#[test]
+fn hog_helper() {
+    let arg = |key: &str| std::env::args().find_map(|a| a.strip_prefix(key).and_then(|n| n.parse::<u64>().ok()));
+    let Some(mb) = arg("hog=") else { return };
+    let chunks: Vec<Vec<u8>> = (0..mb / 10).map(|_| vec![1u8; 10 << 20]).collect();
+    std::thread::sleep(Duration::from_secs(arg("secs=").unwrap_or(60)));
+    drop(chunks);
+}
+
+fn hog_args(extra: &[&str], mb: u64, secs: u64) -> Vec<String> {
+    let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    let mut args: Vec<String> = ["run"].into_iter().chain(extra.iter().copied()).map(String::from).collect();
+    args.extend([
+        "--".to_string(),
+        exe,
+        "--exact".to_string(),
+        "hog_helper".to_string(),
+        format!("hog={mb}"),
+        format!("secs={secs}"),
+    ]);
+    args
+}
+
+#[test]
+fn memory_limit_stops_a_runaway_job() {
+    // Reserve 50 MiB, factor 1, floor 100 MiB: the ceiling is 100 MiB and the job wants 500.
+    let home = Home::new("memlimit", "[windows]\nmemory_limit_factor = 1.0\nmemory_limit_min_mb = 100\n");
+    let args = hog_args(&["--kind", "e2e:hog", "--ram", "50M"], 500, 60);
+    let started = Instant::now();
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert!(started.elapsed() < Duration::from_secs(25), "stopped by the limit, not by the idle time: {err}");
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(
+        err.contains(
+            "rigsem: stopped e2e:hog: its processes reached the job memory limit of 0.1 GB \
+             (windows.memory_limit_min_mb); raise windows.memory_limit_min_mb (0 turns it off)"
+        ),
+        "{err}"
+    );
+    eprintln!("{err}");
+
+    // History marks the run, and the next plan does not learn from it.
+    let one = home.json(&["history", "e2e:hog", "--json"]);
+    assert_eq!(one["runs"][0]["limit_hit"], "memory", "{one}");
+    assert_eq!(one["runs"][0]["exit_code"], 125, "{one}");
+    assert_ne!(one["plan"]["source"], "history", "{one}");
+    let text_history = text(&home.output(&["history", "e2e:hog"]).stdout);
+    assert!(text_history.contains("exit 125") && text_history.contains("stopped (memory limit)"), "{text_history}");
+}
+
+#[test]
+fn memory_limit_is_quiet_for_jobs_under_it_and_off_by_default() {
+    // A job under its ceiling is left alone (200 MiB of 1000).
+    let home = Home::new("memunder", "[windows]\nmemory_limit_factor = 1.0\nmemory_limit_min_mb = 1000\n");
+    let args = hog_args(&["--kind", "e2e:under", "--ram", "50M"], 200, 1);
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
+    assert!(home.json(&["history", "e2e:under", "--json"])["runs"][0].get("limit_hit").is_none());
+
+    // No limit configured: the same hog that the first test stops runs to its end.
+    let home = Home::new("memoff", "");
+    let args = hog_args(&["--kind", "e2e:off", "--ram", "50M"], 500, 1);
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn max_run_time_and_memory_limit_report_whichever_fired_first() {
+    let cfg = "[windows]
+memory_limit_factor = 1.0
+memory_limit_min_mb = 100
+";
+    // The memory limit fires long before the 20 s maximum run time: exit 125, not timed out.
+    let home = Home::new("both-mem", cfg);
+    let args = hog_args(&["--kind", "e2e:hog", "--ram", "50M", "--max-time", "20s"], 500, 60);
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.contains("reached the job memory limit") && !err.contains("max run time"), "{err}");
+    let one = home.json(&["history", "e2e:hog", "--json"]);
+    assert_eq!((&one["runs"][0]["limit_hit"], &one["runs"][0]["timed_out"]), (&"memory".into(), &false.into()), "{one}");
+
+    // A job under its memory ceiling that hangs: the maximum run time fires, exit 124.
+    let home = Home::new("both-time", cfg);
+    let args = hog_args(&["--kind", "e2e:idle", "--ram", "50M", "--max-time", "2s"], 20, 60);
+    let started = Instant::now();
+    let out = home.output(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let err = text(&out.stderr);
+    assert!(started.elapsed() < Duration::from_secs(25), "{err}");
+    assert_eq!(out.status.code(), Some(124), "{err}");
+    assert!(err.contains("hit the max run time 2s, stopped") && !err.contains("memory limit"), "{err}");
+    let one = home.json(&["history", "e2e:idle", "--json"]);
+    assert_eq!(one["runs"][0]["timed_out"], true, "{one}");
+    assert!(one["runs"][0].get("limit_hit").is_none(), "{one}");
+    let line = text(&home.output(&["history", "e2e:idle"]).stdout);
+    assert!(line.contains("exit 124") && line.contains("timed out") && !line.contains("limit"), "{line}");
+}
+
+#[test]
+fn process_limit_stops_a_job_that_starts_too_many_processes() {
+    let home = Home::new("proclimit", "[windows]\nactive_process_limit = 4\n");
+    // cmd.exe plus five pings of 20 s: the fifth process is one too many.
+    let ping = "start /b ping -n 20 127.0.0.1 >nul";
+    let script = format!("{ping} & {ping} & {ping} & {ping} & {ping}");
+    let started = Instant::now();
+    let out = home.output(&["run", "--quiet", "--kind", "e2e:bomb", "--", "cmd", "/c", &script]);
+    let err = text(&out.stderr);
+    assert!(started.elapsed() < Duration::from_secs(15), "{err}");
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    // Also shown with --quiet.
+    assert!(
+        err.contains(
+            "rigsem: stopped e2e:bomb: more than 4 processes were active in the job; \
+             raise windows.active_process_limit (0 turns it off)"
+        ),
+        "{err}"
+    );
+    eprintln!("{err}");
+    let one = home.json(&["history", "e2e:bomb", "--json"]);
+    assert_eq!(one["runs"][0]["limit_hit"], "processes", "{one}");
+
+    // The same job without the limit is untouched.
+    let home = Home::new("procoff", "");
+    let out =
+        home.output(&["run", "--quiet", "--", "cmd", "/c", "start /b ping -n 2 127.0.0.1 >nul & ping -n 2 127.0.0.1 >nul"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("stopped"), "{}", text(&out.stderr));
 }

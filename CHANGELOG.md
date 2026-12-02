@@ -9,6 +9,23 @@ may change between minor versions; every such change is listed here.
 
 ### Added
 
+- Optional maximum run time, by @Bilaxten in #15: `rigsem run --max-time <duration>` (for
+  example `30m`, `2h`, `1h30m`; a bare number means seconds) and `[defaults] max_run_s`
+  (seconds, `0` = no limit, the default) stop a job that runs too long, so a hung job (a test
+  waiting on a dead server, a browser that never exits) no longer holds its reservation and
+  blocks the queue. It is opt-in: rigsem never kills a job unless you ask for a limit, and
+  without either setting no job is ever stopped. The clock starts when the job is admitted, not
+  when it was queued. At the limit the whole process tree is stopped: on Linux and macOS it gets
+  SIGTERM and up to 5 seconds to exit, then SIGKILL for whatever is left; on Windows
+  `TerminateJobObject` ends it at once. rigsem prints `rigsem: <kind> hit the max run time 30m,
+  stopped` and exits 124 like coreutils `timeout`. `--max-time 0` lifts a configured limit for
+  one job.
+- The ledger marks such a run `timed_out` and the planner does not learn from it (as for an
+  unmeasured run); `rigsem history` shows `timed out` (`"timed_out": true` in JSON).
+- Linux testing by @KkelebekK found that a fully detached daemon (double fork plus `setsid`)
+  survives the stop, also inside a systemd scope, that the limit is gone when rigsem itself is
+  killed, and that the job got no chance to clean up. The SIGTERM grace period addresses the
+  last; the first two are documented as known limits (DESIGN.md, "Maximum run time").
 - Nested `rigsem run` by @Bilaxten in #11: a run inside a running job (a test script or build
   script that calls `rigsem run`, or a hook-wrapped command that wraps its own heavy steps) now
   runs inline under the parent's reservation instead of asking for a second one. On a full machine
@@ -21,6 +38,20 @@ may change between minor versions; every such change is listed here.
   inline under its reservation`, passes the exit code through, lets Ctrl+C reach the program as a
   normal run does, and records no history row. The PreToolUse hook no longer wraps a command when
   it already runs inside a rigsem job.
+- Windows: opt-in runaway limits by @Bilaxten in #12, off by default, for a job that leaks memory
+  or forks without end (a package manager that commits tens of GB and freezes the PC, a fork
+  bomb). `[windows]` `memory_limit_factor` (the job may commit this many times its RAM reservation, `0` = off),
+  `memory_limit_min_mb` (floor, default 2048), `memory_limit_max_mb` (absolute ceiling, also on its
+  own) and `active_process_limit` (`0` = off) set job-object limits on the whole tree. When one is
+  hit rigsem ends the job, prints one line (`rigsem: stopped <kind>: its processes reached the job
+  memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
+  off)`, also with `--quiet`) and exits with code 125. `rigsem history` marks the run `stopped
+  (memory limit)` or `stopped (processes limit)` (`"limit_hit"` in JSON) and the planner does not
+  learn from it. Like the maximum run time they are opt-in: these config keys (no command-line
+  flag) are the request. The limits cover the job object only: processes that left it are not
+  limited. Linux and macOS have no such limits yet. With both a maximum run time and a runaway
+  limit set, the one that fires first is reported: exit 124 and `timed_out`, or exit 125 and
+  `limit_hit`, never both.
 - Opt-in dedupe of identical concurrent runs, by @Bilaxten in #13: `rigsem run --dedupe` (and
   `[queue] dedupe = true` for every run), off by default. When an identical job is already queued
   or running, rigsem does not start it again: it prints `rigsem: same job already running (pid N,

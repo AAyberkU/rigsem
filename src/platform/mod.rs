@@ -5,7 +5,7 @@
 //! measuring the machine and still runs jobs as plain child processes (fail open), so a new port
 //! only has to add one sibling module with the same public items.
 
-use crate::types::{GpuInfo, JobSample, ProcId, SystemSnapshot};
+use crate::types::{GpuInfo, JobSample, LimitKind, ProcId, SystemSnapshot};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -24,12 +24,22 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+// SIGTERM, grace period, SIGKILL at a job's maximum run time (Linux and macOS; tested everywhere).
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod stop;
+
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod unsupported;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub use self::unsupported::*;
 
-/// How a job is started. Every field is soft: nothing here can kill or stop a job.
+/// The exit code of `rigsem run` (and of the job's processes) when rigsem ended the job at an
+/// opt-in runaway limit (`windows.memory_limit_*`, `windows.active_process_limit`).
+pub const LIMIT_EXIT_CODE: i32 = 125;
+
+/// How a job is started. Every field is soft except the opt-in Windows runaway limits
+/// (`memory_limit_mb`, `active_process_limit`); the maximum run time is enforced by the runner
+/// through `Job::kill_tree`, not here.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchOptions {
     /// Below Normal CPU priority for the whole process tree (job-object priority limit; nice +10 on macOS and Linux).
@@ -51,6 +61,13 @@ pub struct LaunchOptions {
     /// (`windows.allow_breakaway`, `rigsem run --allow-breakaway`). Off by default: Git Bash then
     /// starts every program outside the job and the job measures almost nothing. Ignored elsewhere.
     pub allow_breakaway: bool,
+    /// Windows only, opt-in (`windows.memory_limit_*`): the most memory, in MiB, that all processes of
+    /// the job may commit together. Past it, allocations fail and rigsem stops the job
+    /// (`Job::limit_hit`). None = no limit. Ignored elsewhere.
+    pub memory_limit_mb: Option<u64>,
+    /// Windows only, opt-in (`windows.active_process_limit`): the most processes that may be alive in the
+    /// job at once. None = no limit. Ignored elsewhere.
+    pub active_process_limit: Option<u32>,
     /// Variables set in the job's environment on top of the inherited one (`RIGSEM_JOB`).
     /// Passed to the child instead of changing rigsem's own environment.
     pub env: Vec<(OsString, OsString)>,
@@ -65,8 +82,19 @@ impl Default for LaunchOptions {
             reserve_threads: 0,
             systemd_scope: None,
             allow_breakaway: false,
+            memory_limit_mb: None,
+            active_process_limit: None,
             env: Vec::new(),
         }
+    }
+}
+
+/// Only Windows has runaway limits (see `LaunchOptions`), so no other job ever hits one.
+#[cfg(not(windows))]
+impl Job {
+    /// Which opt-in runaway limit stopped the job, if any.
+    pub fn limit_hit(&mut self) -> Option<LimitKind> {
+        None
     }
 }
 
@@ -126,9 +154,17 @@ pub(crate) fn parent_chain(start: ProcId, parent_of: impl Fn(&ProcId) -> Option<
 //     pub fn root(&self) -> ProcId;
 //     /// Wait up to `timeout` for the root process to exit; Some(exit code) when it has.
 //     pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> anyhow::Result<Option<i32>>;
+//     /// Stop the whole tree: the root and every descendant, however deep. Used only when a job
+//     /// reaches its maximum run time (`--max-time`). Linux and macOS: SIGTERM, up to 5 s for the
+//     /// tree to exit, then SIGKILL (see `stop`); Windows: `TerminateJobObject` at once. Returns
+//     /// once nothing is left; the root is reaped by a later `wait_timeout`.
+//     pub fn kill_tree(&mut self) -> anyhow::Result<()>;
 //     /// Measure the tree. `with_gpu` = also read GPU counters (more expensive).
 //     /// Also applies memory/IO priority to members that joined since the last call.
 //     pub fn sample(&mut self, with_gpu: bool) -> anyhow::Result<JobSample>;
+//     /// Which opt-in runaway limit stopped the job, if any (Windows only; the others use the
+//     /// `impl Job` above that always answers None).
+//     pub fn limit_hit(&mut self) -> Option<LimitKind>;
 // }
 // pub fn current_process() -> ProcId;
 // pub fn is_alive(p: &ProcId) -> bool;
@@ -157,7 +193,9 @@ fn _signature_check() {
         let mut job = Job::spawn(std::path::Path::new("x"), &args, &LaunchOptions::default())?;
         let _: ProcId = job.root();
         let _: Option<i32> = job.wait_timeout(std::time::Duration::from_millis(1))?;
+        job.kill_tree()?;
         let _: JobSample = job.sample(true)?;
+        let _: Option<LimitKind> = job.limit_hit();
         let _: ProcId = current_process();
         let _: bool = is_alive(&current_process());
         let _: Vec<ProcId> = ancestors();
