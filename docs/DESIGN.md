@@ -469,7 +469,9 @@ A kind names "the same job" across runs. `--kind` wins; otherwise `derive_kind`:
 - Program = file stem of argv[0], lower-cased, without `.exe`/`.cmd`/`.bat`.
 - Shell wrappers are unwrapped: `bash|sh -c <script>`, `cmd /c <script>`,
   `powershell|pwsh [-NoProfile] -Command <script>` → derive from the first heavy-looking simple
-  command of the script (or its first simple command).
+  command of the script, else its first command that does the work (not `cd`, `echo`, `export`
+  and the like, not a test such as `[ -f x ]` or `while read`, not the `for f in ...` or
+  `case x in` part of a loop), else its first simple command.
 - Interpreters take the script file name: `python|python3|py|node|deno|bun|ruby|perl [flags]
   <file>` → `python:gen_level.py`; `python -m module` → `python:-m:module`; `uv run <x>`,
   `npx <x>`, `pnpm exec <x>` → `npx:<x>`.

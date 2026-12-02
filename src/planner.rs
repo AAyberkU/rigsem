@@ -70,6 +70,11 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
 const TRIVIAL: &[&str] =
     &["cd", "pushd", "popd", "export", "set", "source", ".", "echo", "true", "false", ":", "set-location", "sl"];
 
+/// Not the work either, when written bare (`./test` is a program): tests (`[ -f x ]`, `[[ ]]`,
+/// `test`, `read` in `while read`) and the shell words that open a simple command once the line
+/// is split (`for f in ...`, `case x in`, `done`, `fi`, `esac`).
+const SHELL_WORDS: &[&str] = &["[", "[[", "test", "read", "for", "select", "case", "done", "fi", "esac"];
+
 /// Derive a stable kind from a command line, e.g.
 /// `cargo build --release` -> "cargo:build", `python tools/gen_level.py --n 3` -> "python:gen_level.py",
 /// `C:\x\ffmpeg.exe -i a.mp4 b.webm` -> "ffmpeg", `bash -c "npm run build && x"` -> "npm:run:build".
@@ -148,7 +153,9 @@ fn kind_from_shell_at(command: &str, heavy: &[Regex], depth: u8) -> String {
     let chosen = cmds
         .iter()
         .find(|w| matches_heavy(w, heavy))
-        .or_else(|| cmds.iter().find(|w| !TRIVIAL.contains(&program_stem(&w[0]).as_str())))
+        .or_else(|| {
+            cmds.iter().find(|w| !TRIVIAL.contains(&program_stem(&w[0]).as_str()) && !SHELL_WORDS.contains(&w[0].as_str()))
+        })
         .or_else(|| cmds.first());
     match chosen {
         Some(words) => kind_of(words, MAX_DEPTH),
@@ -618,6 +625,24 @@ mod tests {
         assert_eq!(s("& 'C:\\Program Files\\dotnet\\dotnet.exe' build x.sln"), "dotnet:build");
         assert_eq!(s("if cargo test; then echo ok; fi"), "cargo:test");
         assert_eq!(s("bash -c \"cd x && make -j8\""), "make");
+    }
+
+    #[test]
+    fn kinds_skip_tests_and_shell_control_words() {
+        let s = derive_kind_from_shell;
+        assert_eq!(s("if [ -d out ]; then ./render.sh; fi"), "render.sh");
+        assert_eq!(s("[ -f scene.blend ] && ./bake.sh"), "bake.sh");
+        assert_eq!(s("[[ -n $X ]] && ./gen.sh"), "gen.sh");
+        assert_eq!(s("test -d out && ./gen.sh"), "gen.sh");
+        assert_eq!(s("for f in *.png; do magick \"$f\" \"$f.webp\"; done"), "magick");
+        assert_eq!(s("while read -r f; do magick \"$f\" x.webp; done < list.txt"), "magick");
+        assert_eq!(s("case $1 in build) ./b.sh;; esac"), "b.sh");
+        assert_eq!(k(&["sh", "-c", "if [ -d out ]; then ./render.sh; fi"]), "render.sh");
+        // With nothing else on the line the first command still names it.
+        assert_eq!(s("[ -f x ]"), "[");
+        assert_eq!(s("for i in 1 2; do echo $i; done"), "for");
+        // A program that is only named like one still counts.
+        assert_eq!(s("cd build && ./test --all"), "test");
     }
 
     #[test]
