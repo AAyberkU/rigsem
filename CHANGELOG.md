@@ -83,6 +83,18 @@ may change between minor versions; every such change is listed here.
   starts, and programs that ignore the hint or activate themselves can still come to the front.
   Minimised windows may not render (browsers throttle hidden windows). No effect on macOS and
   Linux.
+- macOS: keep the Mac awake while a job runs, by @Bilaxten in #20: rigsem holds a
+  `PreventUserIdleSystemSleep` power assertion while a job runs, so the Mac does not idle-sleep in
+  the middle of it. It is on by default (`[macos] keep_awake = true`; the PR proposed it opt-in,
+  the maintainer changed the default to on, since a user who leaves a long job running wants it
+  finished). `keep_awake = false` turns it off for every job, `rigsem run --no-keep-awake` for one
+  job, and `--keep-awake` forces it on (the last of the two flags wins). Only idle system sleep is
+  prevented: the display may still sleep, and closing the lid still sleeps. A job that hangs keeps
+  an open Mac awake, also on battery, until it ends; `--max-time` or `keep_awake = false` are the
+  remedies. The assertion is listed by `pmset -g assertions` as `rigsem: <kind>`, released when
+  the job ends (also after a `--max-time` stop or a failed start) and dropped by the kernel if
+  rigsem dies. A nested run that runs inline and a `--dedupe` duplicate that only waits hold no
+  assertion of their own. `rigsem doctor` reports whether power assertions can be created.
 
 ## [0.3.1] - 2026-11-30
 

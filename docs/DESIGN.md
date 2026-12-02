@@ -280,10 +280,27 @@ untested.
   between `fork` and `exec` (unless rigsem itself was started with
   SIGINT ignored, for example as a background job of a non-interactive shell; the child then
   inherits that). The child is in the terminal's foreground group and gets Ctrl+C itself.
+- **Keep awake (on by default).** `macos.keep_awake` (default `true`), per job `rigsem run
+  --keep-awake` / `--no-keep-awake` (the last one given wins, and the flag wins over the key;
+  `src/platform/macos/awake.rs`). After admission and before the spawn, the wrapper creates one IOKit power assertion of type
+  `PreventUserIdleSystemSleep` (`IOPMAssertionCreateWithName`, level on, name `rigsem: <kind>`),
+  linked directly against IOKit and CoreFoundation like the GPU reader. It is a guard value:
+  dropped when the job ends and on every early return, which calls `IOPMAssertionRelease`. A
+  rigsem that is killed cannot leak it, because the kernel drops the assertions of a dead process.
+  Only system idle sleep is prevented: the display may sleep, and sleep the user asks for (lid,
+  Apple menu, power button) still happens. A job that hangs keeps an open Mac awake, also on
+  battery, until it ends; the remedies are a maximum run time (`--max-time`,
+  `defaults.max_run_s`) or `keep_awake = false`. It is on by default because a user who leaves a
+  long job running wants it finished, and the guard ends with the job. Failure to create it prints one warning line and the job runs anyway
+  (fail open). A nested run that runs inline and a `--dedupe` duplicate that only waits hold no
+  assertion of their own (they return before it is taken; the parent's or the original's covers
+  the work when that one holds one). A job stopped at its maximum run time releases it once the
+  tree is stopped. Ignored on Windows and Linux (macOS only).
 - **doctor.** Checks: macOS version and chip, logical CPUs, RAM, the GPU entry, process
   measurement (`proc_pid_rusage` on rigsem itself), the priority settings, and whether the IOKit
   GPU counters and the per-process GPU time are readable (informational: unavailable only means a
-  job's GPU load is unmeasured).
+  job's GPU load is unmeasured), and whether a power assertion can be created (informational,
+  `keep-awake`).
 
 ## Platform layer (Linux)
 
@@ -810,13 +827,15 @@ All read commands accept `--json`. Text output is compact (agents read it).
 
 - `rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|heavy]
   [--override] [--session S] [--quiet] [--allow-breakaway] [--max-time DURATION] [--dedupe]
-  [--focus | --no-focus] -- <program> [args...]`.
+  [--focus|--no-focus] [--keep-awake|--no-keep-awake] -- <program> [args...]`.
   `--allow-breakaway` (Windows, ignored elsewhere) allows breakaway for this job only (see
   Job::spawn). `--max-time` bounds the run time (see "Maximum run time"). `--dedupe` shares
   one run between identical concurrent jobs (see Dedupe).
   `--focus` (Windows, ignored elsewhere) turns `windows.background_windows` (on by default) off
   for this job: its `STARTUPINFO` carries no show-window hint. `--no-focus` forces it on; the
   last of the two wins (see Job::spawn).
+  `--keep-awake` / `--no-keep-awake` (macOS, ignored elsewhere) force the power assertion on or
+  off for this job (see Keep awake).
 - `rigsem status [--json]`: capacity line, running jobs (id, kind, age, reserved vs used, pid),
   waiting jobs (id, kind, waited, reasons), last 5 warnings. Example:
   ```

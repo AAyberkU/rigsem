@@ -199,6 +199,92 @@ fn hook_wraps_heavy_commands_with_a_posix_shell_command() {
     assert!(home.hook("pretooluse", &light).is_empty());
 }
 
+/// The `pmset -g assertions` line of a rigsem power assertion for `kind`, if one is held.
+fn awake_assertion(kind: &str) -> Option<String> {
+    let out = Command::new("pmset").args(["-g", "assertions"]).output().ok()?;
+    let name = format!("named: \"rigsem: {kind}\"");
+    String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains(&name)).map(|l| l.trim().to_string())
+}
+
+/// Poll until `awake_assertion` equals `want` (present or not) or `WAIT_LIMIT` passes.
+fn wait_assertion(kind: &str, want: bool) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        let found = awake_assertion(kind);
+        if found.is_some() == want || start.elapsed() > WAIT_LIMIT {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_power_assertion_is_held_by_default_only_while_the_job_runs() {
+    let home = Home::new("awake-default", "");
+    let kind = format!("e2e-awake-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--", "sleep", "4"]);
+    let line = wait_assertion(&kind, true).expect("assertion not held while the job runs");
+    assert!(line.contains("PreventUserIdleSystemSleep"), "{line}");
+    assert!(!line.contains("PreventUserIdleDisplaySleep"), "{line}");
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert_eq!(awake_assertion(&kind), None, "assertion still held after the job ended");
+}
+
+#[test]
+fn keep_awake_flag_wins_over_the_config_key_off() {
+    let home = Home::new("awake-flag", "[macos]\nkeep_awake = false\n");
+    let kind = format!("e2e-awake-flag-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--keep-awake", "--", "sleep", "4"]);
+    assert!(wait_assertion(&kind, true).is_some(), "assertion not held with --keep-awake");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(awake_assertion(&kind), None);
+}
+
+#[test]
+fn no_power_assertion_with_the_config_key_off() {
+    let home = Home::new("awake-off", "[macos]\nkeep_awake = false\n");
+    let kind = format!("e2e-awake-off-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--", "sleep", "2"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(awake_assertion(&kind), None, "an assertion is held with macos.keep_awake = false");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn no_keep_awake_flag_opts_one_job_out() {
+    let home = Home::new("awake-no-flag", "");
+    let kind = format!("e2e-awake-no-{}", std::process::id());
+    let mut child = home.spawn_in_group(&["run", "--kind", &kind, "--no-keep-awake", "--", "sleep", "2"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(awake_assertion(&kind), None, "an assertion is held with --no-keep-awake");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn an_inline_nested_run_takes_no_assertion_of_its_own() {
+    let home = Home::new("awake-nested", "");
+    let outer = format!("e2e-awake-outer-{}", std::process::id());
+    let inner = format!("e2e-awake-inner-{}", std::process::id());
+    let rigsem = env!("CARGO_BIN_EXE_rigsem");
+    let mut child =
+        home.spawn_in_group(&["run", "--kind", &outer, "--", rigsem, "run", "--kind", &inner, "--", "sleep", "3"]);
+    assert!(wait_assertion(&outer, true).is_some(), "the outer job holds no assertion");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(awake_assertion(&inner), None, "the inline nested run took its own assertion");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(awake_assertion(&outer), None);
+}
+
+#[test]
+fn doctor_reports_whether_power_assertions_can_be_created() {
+    let home = Home::new("awake-doctor", "");
+    let out = home.output(&["doctor", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = v.to_string();
+    assert!(text.contains("keep-awake"), "{text}");
+}
+
 #[test]
 fn max_run_time_stops_the_whole_tree_with_exit_124() {
     let home = Home::new("maxtime", "");

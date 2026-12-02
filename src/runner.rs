@@ -39,6 +39,9 @@ pub struct RunArgs {
     /// Windows: let the job's programs start children outside its job object (also on with
     /// `windows.allow_breakaway`).
     pub allow_breakaway: bool,
+    /// macOS: hold a power assertion while the job runs. `None` = `macos.keep_awake` (on by
+    /// default); `Some(_)` = `--keep-awake` / `--no-keep-awake`, which wins over the config.
+    pub keep_awake: Option<bool>,
     /// Windows: start the job's windows minimised without taking focus. `None` = use
     /// `windows.background_windows` (on by default), `Some(true)` = `--no-focus`,
     /// `Some(false)` = `--focus`.
@@ -133,6 +136,10 @@ pub fn run(a: RunArgs) -> Result<i32> {
         .ticket
         .map(|id| nested::ParentJob { owner: platform::current_process(), ticket: id, kind: kind.clone() }.env());
     platform::ignore_ctrl_c();
+    // Held until the job ends; every return below drops it, and the kernel drops it if we die.
+    // Not for an inline nested run (the parent's assertion covers it) or a dedupe duplicate that
+    // only waits: both returned above.
+    let awake = hold_awake(&a, &cfg, &kind);
     let opts = LaunchOptions {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
@@ -165,6 +172,10 @@ pub fn run(a: RunArgs) -> Result<i32> {
             return Ok(1);
         }
     };
+    // The job is over (also after a max-run-time stop): let the Mac sleep again.
+    if let Some(awake) = awake {
+        awake.release();
+    }
     let wall_ms = millis(started.elapsed()).max(1);
     let managed = lease.ticket.is_some();
 
@@ -208,6 +219,16 @@ pub fn run(a: RunArgs) -> Result<i32> {
         lease.event(&kind, &message);
     }
     Ok(code)
+}
+
+/// The power assertion for this job, when asked for. Fail open: one warning, the job runs anyway.
+fn hold_awake(a: &RunArgs, cfg: &Config, kind: &str) -> Option<platform::KeepAwake> {
+    if !cfg.macos.wants_keep_awake(a.keep_awake) {
+        return None;
+    }
+    platform::KeepAwake::acquire(kind)
+        .map_err(|e| eprintln!("rigsem: warning: cannot keep the Mac awake: {e:#}; running {kind} anyway"))
+        .ok()
 }
 
 /// The line printed when rigsem stopped a job at an opt-in runaway limit (`windows.*`).

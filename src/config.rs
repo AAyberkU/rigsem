@@ -27,6 +27,7 @@ pub struct Config {
     pub output: OutputConfig,
     pub linux: LinuxConfig,
     pub windows: WindowsConfig,
+    pub macos: MacosConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -341,6 +342,29 @@ impl WindowsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MacosConfig {
+    /// Hold a power assertion (`PreventUserIdleSystemSleep`) while a job runs, so the Mac does not
+    /// idle-sleep in the middle of it. On by default. The display may still sleep. `rigsem run
+    /// --no-keep-awake` turns it off for one job, `--keep-awake` on. Ignored on Windows and Linux.
+    pub keep_awake: bool,
+}
+
+impl Default for MacosConfig {
+    fn default() -> Self {
+        Self { keep_awake: true }
+    }
+}
+
+impl MacosConfig {
+    /// Whether a job keeps the machine awake: the per-run flag (`--keep-awake` /
+    /// `--no-keep-awake`) when given, else the config key. Always false off macOS.
+    pub fn wants_keep_awake(&self, flag: Option<bool>) -> bool {
+        cfg!(target_os = "macos") && flag.unwrap_or(self.keep_awake)
+    }
+}
+
 /// Resolved file locations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paths {
@@ -477,6 +501,26 @@ max_run_s = 1800
         assert!(text.contains("[windows]\nallow_breakaway = false\n"), "{text}");
         assert!(Config::parse("[windows]\nallow_breakaway = true\n").unwrap().windows.allow_breakaway);
         assert!(Config::parse("[windows]\nbreakaway = true\n").is_err());
+    }
+
+    #[test]
+    fn keep_awake_is_on_by_default() {
+        let c = Config::default();
+        assert!(c.macos.keep_awake);
+        let text = Config::default_toml();
+        assert!(text.contains("[macos]\nkeep_awake = true\n"), "{text}");
+        assert!(!Config::parse("[macos]\nkeep_awake = false\n").unwrap().macos.keep_awake);
+        assert!(Config::parse("[queue]\n").unwrap().macos.keep_awake);
+        assert!(Config::parse("[macos]\nawake = true\n").is_err());
+        // The decision: the flag wins over the config, and only on macOS.
+        let on = cfg!(target_os = "macos");
+        assert_eq!(c.macos.wants_keep_awake(None), on);
+        assert_eq!(c.macos.wants_keep_awake(Some(true)), on);
+        assert!(!c.macos.wants_keep_awake(Some(false)));
+        let cfg_off = MacosConfig { keep_awake: false };
+        assert!(!cfg_off.wants_keep_awake(None));
+        assert_eq!(cfg_off.wants_keep_awake(Some(true)), on);
+        assert!(!cfg_off.wants_keep_awake(Some(false)));
     }
 
     #[test]

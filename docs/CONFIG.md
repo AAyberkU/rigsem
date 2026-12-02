@@ -176,6 +176,14 @@ stopped, although rigsem still measures them. A process that outlives the job's 
 build server or daemon) stays in the job object and keeps its limits after rigsem exits; rigsem
 no longer watches it, so a hit then only makes that allocation or process start fail.
 
+## `[macos]`
+
+Ignored on Windows and Linux.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_awake` | `true` | Hold an IOKit power assertion (`PreventUserIdleSystemSleep`) while a job runs, so macOS does not idle-sleep the system in the middle of a build or encode. It only prevents idle system sleep: the display may still sleep, and closing the lid, the Apple menu or the power button still put the Mac to sleep. The assertion exists only between the job's start and its end and is listed by `pmset -g assertions` as `rigsem: <kind>`. A job that hangs therefore keeps an open Mac awake, also on battery, until it ends: set a maximum run time (`defaults.max_run_s`, `--max-time`) or turn this off. `false` turns it off for every job; `rigsem run --no-keep-awake` turns it off for one job and `--keep-awake` on (the flag wins over this key). If the assertion cannot be created, rigsem prints one warning and runs the job anyway. A nested run that runs inline and a `--dedupe` duplicate that only waits take none of their own. |
+
 ## Example
 
 A gaming PC that shares its GPU with games, where agents may use more threads than cores
