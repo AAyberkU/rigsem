@@ -16,12 +16,27 @@ const KEYWORDS: &[&str] =
 
 /// Split a command line into simple commands on `&&`, `||`, `;`, `|`, `&`, parentheses and
 /// newlines, outside quotes. Redirections such as `2>&1` and `&>` are not separators.
-/// Comments (`#` at the start of a word) are dropped.
+/// Comments (`#` at the start of a word) are dropped. The body of a here-document (`<<EOF`,
+/// `<<'EOF'`, `<<-EOF`: the lines after the operator's line, up to the delimiter) is input, not
+/// commands, and is left out, unless a shell on that line reads it (`bash <<EOF`,
+/// `cat <<EOF | sh`): then its lines are commands. `<<` inside `((...))` is a shift.
 pub fn split_commands(cmd: &str) -> Vec<String> {
+    split_commands_at(cmd, 0)
+}
+
+/// How deep here-documents read by a shell are split again (`bash <<A` holding `bash <<B` ...);
+/// deeper bodies are skipped, so absurd nesting cannot overflow the stack.
+const MAX_HEREDOC_DEPTH: u8 = 8;
+
+fn split_commands_at(cmd: &str, depth: u8) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
     let (mut single, mut double) = (false, false);
+    // Here-documents opened on the current line: (delimiter, strip leading tabs).
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    // Open `((` of arithmetic, and where the current line starts.
+    let (mut arith, mut line_start) = (0u32, 0usize);
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -61,7 +76,39 @@ pub fn split_commands(cmd: &str) -> Vec<String> {
                         i += 1;
                     }
                 }
-                '\n' | '\r' | ';' | '(' | ')' => flush(&mut cur, &mut out),
+                '<' if arith == 0 && next == Some('<') && chars.get(i + 2) != Some(&'<') && !cur.ends_with('<') => {
+                    let (heredoc, end) = heredoc_operator(&chars, i);
+                    cur.extend(&chars[i..end]);
+                    heredocs.extend(heredoc);
+                    i = end - 1;
+                }
+                '\n' if !heredocs.is_empty() => {
+                    flush(&mut cur, &mut out);
+                    let line: String = chars[line_start..i].iter().collect();
+                    let (end, bodies) = skip_heredoc_bodies(&chars, i + 1, &mut heredocs);
+                    if depth < MAX_HEREDOC_DEPTH && line_may_feed_a_shell(&line) {
+                        for (a, b) in bodies {
+                            out.extend(split_commands_at(&chars[a..b].iter().collect::<String>(), depth + 1));
+                        }
+                    }
+                    i = end - 1;
+                    line_start = end;
+                }
+                '(' if next == Some('(') => {
+                    flush(&mut cur, &mut out);
+                    arith += 1;
+                    i += 1;
+                }
+                ')' if next == Some(')') && arith > 0 => {
+                    flush(&mut cur, &mut out);
+                    arith -= 1;
+                    i += 1;
+                }
+                '\n' => {
+                    flush(&mut cur, &mut out);
+                    line_start = i + 1;
+                }
+                '\r' | ';' | '(' | ')' => flush(&mut cur, &mut out),
                 '&' if next == Some('&') => {
                     flush(&mut cur, &mut out);
                     i += 1;
@@ -81,6 +128,97 @@ pub fn split_commands(cmd: &str) -> Vec<String> {
     }
     flush(&mut cur, &mut out);
     out
+}
+
+/// The `<<` operator at `chars[at]`: its delimiter (quotes removed) with whether `<<-` strips
+/// leading tabs, and the index after the delimiter word. A delimiter must start with a letter,
+/// `_` or a quote, so the shift in `$((1<<4))` is not taken for one.
+fn heredoc_operator(chars: &[char], at: usize) -> (Option<(String, bool)>, usize) {
+    let mut j = at + 2;
+    let strip_tabs = chars.get(j) == Some(&'-');
+    if strip_tabs {
+        j += 1;
+    }
+    while chars.get(j).is_some_and(|c| *c == ' ' || *c == '\t') {
+        j += 1;
+    }
+    let starts_word = chars.get(j).is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '\'' | '"' | '\\'));
+    if !starts_word {
+        return (None, at + 2);
+    }
+    let mut delim = String::new();
+    while let Some(&c) = chars.get(j) {
+        match c {
+            '\'' | '"' => {
+                j += 1;
+                while let Some(&q) = chars.get(j) {
+                    j += 1;
+                    if q == c {
+                        break;
+                    }
+                    delim.push(q);
+                }
+                continue;
+            }
+            '\\' => {
+                if let Some(&n) = chars.get(j + 1) {
+                    delim.push(n);
+                }
+                j += 2;
+                continue;
+            }
+            c if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')') => break,
+            c => delim.push(c),
+        }
+        j += 1;
+    }
+    let end = j.min(chars.len());
+    ((!delim.is_empty()).then_some((delim, strip_tabs)), end)
+}
+
+/// Skip the bodies of `heredocs` (in order) starting at `start`, the first line after the
+/// operators' line. Returns the index of the first line after the last delimiter line, and the
+/// range of each body (without its delimiter line).
+fn skip_heredoc_bodies(chars: &[char], start: usize, heredocs: &mut Vec<(String, bool)>) -> (usize, Vec<(usize, usize)>) {
+    let mut pos = start.min(chars.len());
+    let mut bodies = Vec::new();
+    for (delim, strip_tabs) in heredocs.drain(..) {
+        let body_start = pos;
+        let mut body_end = chars.len();
+        while pos < chars.len() {
+            let end = chars[pos..].iter().position(|&c| c == '\n').map_or(chars.len(), |p| pos + p);
+            let line: String = chars[pos..end].iter().collect();
+            let line = line.trim_end_matches('\r');
+            let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
+            let line_start = pos;
+            pos = (end + 1).min(chars.len());
+            if line == delim {
+                body_end = line_start;
+                break;
+            }
+        }
+        bodies.push((body_start, body_end.max(body_start)));
+    }
+    (pos, bodies)
+}
+
+/// Could a shell on this line read a here-document of the line as its script? Any shell word
+/// on the line counts (`bash <<EOF`, `cat <<EOF | sh`, `timeout 600 bash`, `/usr/bin/env bash`,
+/// `docker exec -i c bash`, `ssh host sh -s`, `su user`, `sudo -i`, `"$SHELL"`), so the body is
+/// skipped only when the line clearly feeds it to something else (`cat > file`, `tee`,
+/// `python3 -`): for anything else rigsem keeps reading the body as commands, as it always did.
+fn line_may_feed_a_shell(line: &str) -> bool {
+    split_commands(line).iter().any(|seg| {
+        let ws = words(seg);
+        let sudo_shell = ws.first().is_some_and(|w| program_stem(w) == "sudo")
+            && ws.iter().any(|w| matches!(w.as_str(), "-i" | "-s" | "--login" | "--shell"));
+        sudo_shell
+            || ws.iter().any(|w| {
+                matches!(program_stem(w).as_str(), "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" | "su")
+                    || w.contains("$SHELL")
+                    || w.contains("${SHELL}")
+            })
+    })
 }
 
 fn flush(cur: &mut String, out: &mut Vec<String>) {
@@ -502,6 +640,62 @@ mod tests {
         );
         assert_eq!(split_commands("a\nb\r\nc"), ["a", "b", "c"]);
         assert_eq!(split_commands(r#"echo "x;y" ; z"#), [r#"echo "x;y""#, "z"]);
+    }
+
+    #[test]
+    fn here_document_bodies_are_not_commands() {
+        let sp = split_commands;
+        assert_eq!(sp("cat > NOTES.md <<'EOF'\n## Build\ncargo build --release\nEOF\nls"), ["cat > NOTES.md <<'EOF'", "ls"]);
+        assert_eq!(sp("cat <<EOF > a.txt && make\nmake -j8\nEOF"), ["cat <<EOF > a.txt", "make"]);
+        assert_eq!(
+            sp("python3 - <<\"PY\"\nimport os; os.system('make')\nPY\ncargo test"),
+            ["python3 - <<\"PY\"", "cargo test"]
+        );
+        // <<- strips leading tabs from the delimiter line; an unquoted body may hold a lone quote.
+        assert_eq!(
+            sp("if true; then\n\tcat <<-END\n\tdon't run make\n\tEND\nfi; go build"),
+            ["if true", "then", "cat <<-END", "fi", "go build"]
+        );
+        // Two on one line, read in order; CRLF line ends.
+        assert_eq!(sp("paste <<A <<B\r\n1\r\nA\r\n2\r\nB\r\nnpm test"), ["paste <<A <<B", "npm test"]);
+        // An unterminated body runs to the end.
+        assert_eq!(sp("cat <<EOF\ncargo build"), ["cat <<EOF"]);
+        // Not here-documents: a here-string, an arithmetic shift, `<<` inside quotes.
+        assert_eq!(sp("grep x <<< \"$v\"\nmake"), ["grep x <<< \"$v\"", "make"]);
+        assert_eq!(sp("echo $((1<<4))\nmake"), ["echo $", "1<<4", "make"]);
+        assert_eq!(sp("echo '<<EOF'\nmake"), ["echo '<<EOF'", "make"]);
+        // A shift by a variable inside arithmetic, also with spaces and in a C-style for.
+        assert_eq!(sp("n=$((1<<shift))\ncargo build"), ["n=$", "1<<shift", "cargo build"]);
+        assert_eq!(sp("echo $(( 1 << bits ))\nmake"), ["echo $", "1 << bits", "make"]);
+        // A body that a shell on the operator's line reads is commands; the delimiter is not.
+        assert_eq!(sp("bash <<'EOF'\nset -e\ncargo build\nEOF\nls"), ["bash <<'EOF'", "set -e", "cargo build", "ls"]);
+        assert_eq!(sp("cat <<EOF | sh\ncargo test\nEOF"), ["cat <<EOF", "sh", "cargo test"]);
+        assert_eq!(sp("sh -s -- x <<EOF\nmake\nEOF"), ["sh -s -- x <<EOF", "make"]);
+        // Any shell on the line may read it: kept as commands (as before this change).
+        assert_eq!(sp("timeout 600 bash <<'EOF'\ncargo build\nEOF"), ["timeout 600 bash <<'EOF'", "cargo build"]);
+        assert_eq!(sp("sudo -u bob bash <<EOF\nmake -j8\nEOF"), ["sudo -u bob bash <<EOF", "make -j8"]);
+        assert_eq!(sp("/usr/bin/env bash <<EOF\nmake\nEOF"), ["/usr/bin/env bash <<EOF", "make"]);
+        assert_eq!(sp("zsh --emulate sh <<EOF\nmake\nEOF"), ["zsh --emulate sh <<EOF", "make"]);
+        assert_eq!(sp("docker exec -i c bash <<EOF\nmake\nEOF"), ["docker exec -i c bash <<EOF", "make"]);
+        assert_eq!(sp("ssh pi sh -s <<EOF\nmake\nEOF"), ["ssh pi sh -s <<EOF", "make"]);
+        assert_eq!(sp("sudo -i <<EOF\nmake\nEOF"), ["sudo -i <<EOF", "make"]);
+        assert_eq!(sp("\"$SHELL\" <<EOF\nmake\nEOF"), ["\"$SHELL\" <<EOF", "make"]);
+        // No shell on the line: input to a file or another program, skipped.
+        assert_eq!(sp("cat > build.sh <<EOF\nmake\nEOF"), ["cat > build.sh <<EOF"]);
+        assert_eq!(sp("tee run.sh <<EOF\nmake\nEOF"), ["tee run.sh <<EOF"]);
+        assert_eq!(sp("python3 - <<EOF\nmake = 1\nEOF"), ["python3 - <<EOF"]);
+    }
+
+    #[test]
+    fn deeply_nested_here_documents_do_not_overflow() {
+        let nested = |n: usize| {
+            let open: String = (0..n).map(|i| format!("bash <<D{i}\n")).collect();
+            let close: String = (0..n).rev().map(|i| format!("D{i}\n")).collect();
+            format!("{open}cargo build\n{close}")
+        };
+        assert!(split_commands(&nested(3)).contains(&"cargo build".to_string()));
+        // Far deeper than any real line: the innermost bodies are skipped, nothing overflows.
+        assert!(!split_commands(&nested(5000)).contains(&"cargo build".to_string()));
     }
 
     #[test]
