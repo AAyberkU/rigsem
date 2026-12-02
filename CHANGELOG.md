@@ -38,6 +38,20 @@ may change between minor versions; every such change is listed here.
   inline under its reservation`, passes the exit code through, lets Ctrl+C reach the program as a
   normal run does, and records no history row. The PreToolUse hook no longer wraps a command when
   it already runs inside a rigsem job.
+- Windows: opt-in runaway limits by @Bilaxten in #12, off by default, for a job that leaks memory
+  or forks without end (a package manager that commits tens of GB and freezes the PC, a fork
+  bomb). `[windows]` `memory_limit_factor` (the job may commit this many times its RAM reservation, `0` = off),
+  `memory_limit_min_mb` (floor, default 2048), `memory_limit_max_mb` (absolute ceiling, also on its
+  own) and `active_process_limit` (`0` = off) set job-object limits on the whole tree. When one is
+  hit rigsem ends the job, prints one line (`rigsem: stopped <kind>: its processes reached the job
+  memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
+  off)`, also with `--quiet`) and exits with code 125. `rigsem history` marks the run `stopped
+  (memory limit)` or `stopped (processes limit)` (`"limit_hit"` in JSON) and the planner does not
+  learn from it. Like the maximum run time they are opt-in: these config keys (no command-line
+  flag) are the request. The limits cover the job object only: processes that left it are not
+  limited. Linux and macOS have no such limits yet. With both a maximum run time and a runaway
+  limit set, the one that fires first is reported: exit 124 and `timed_out`, or exit 125 and
+  `limit_hit`, never both.
 
 ## [0.3.1] - 2026-11-30
 

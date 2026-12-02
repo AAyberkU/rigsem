@@ -3,10 +3,12 @@
 rigsem is a local resource semaphore for AI coding agents. Heavy jobs (builds, level generation,
 local AI models, video encodes) run through `rigsem run`. Each job reserves CPU threads, RAM and
 VRAM; when the machine is full the job waits in a queue until enough is free. rigsem never rejects,
-kills, suspends or throttles a job on its own: overuse only produces a warning, and the measured
-peak is remembered so the next job of the same kind reserves the real number. rigsem never kills a
-job unless you ask for a limit; limits are opt-in and off by default. Today the only one is a
-maximum run time (`--max-time`, `defaults.max_run_s`; see "Maximum run time").
+suspends or throttles a job: overuse only produces a warning, and the measured peak is remembered
+so the next job of the same kind reserves the real number. rigsem never kills a job unless you ask
+for a limit; limits are opt-in and off by default. Today there are two: a
+maximum run time on every platform (`--max-time`, `defaults.max_run_s`; see "Maximum run time")
+and the Windows runaway limits, which end a job that leaks memory or forks without end (see
+"Runaway limits").
 
 The primary users are AI agents (Claude Code, Codex, Cursor, ...). Humans install it and can look
 at `rigsem status`. Output is short and factual so it costs agents few tokens; every command also
@@ -16,7 +18,8 @@ has `--json`.
 
 1. **Soft.** rigsem never kills a job unless you ask for a limit, and never suspends, caps or
    refuses one on its own. Waiting in the queue is the only lever. A limit is always opt-in and
-   off by default (today: the maximum run time); without one, nothing is ever stopped.
+   off by default (today: the maximum run time and the Windows runaway limits); without one,
+   nothing is ever stopped.
 2. **Never reject.** A request larger than the machine runs alone instead of waiting forever.
 3. **No stale locks.** A lease belongs to a live process; dead owners are cleaned up by whoever
    looks next.
@@ -107,7 +110,8 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   `JOB_OBJECT_LIMIT_BREAKAWAY_OK`; such children are then followed by the descendant tracking
   below, and Git Bash runs everything outside the job again. These limits are set through
   `JobObjectExtendedLimitInformation` (the basic class rejects the breakaway flag). Never set
-  kill-on-close, silent breakaway, memory, process-count or CPU-rate limits. Start the
+  kill-on-close, silent breakaway or CPU-rate limits, and memory or process-count limits only
+  when the runaway limits below are configured. Start the
   child with `std::process::Command` (inherited stdio, cwd, env) and creation flags
   `CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS`, assign it to the job
   (`AssignProcessToJobObject`; nested jobs are fine on Windows 8+), apply memory priority
@@ -116,6 +120,29 @@ Contract: the commented list in `src/platform/mod.rs`; the compiler checks it.
   then resume the main thread (`NtResumeProcess`). If assigning fails, resume anyway and keep
   running without the job (log nothing; sampling then covers only the root via a fallback).
   `.cmd`/`.bat` programs: Rust's `Command` runs them through cmd.exe with safe quoting.
+- **Runaway limits (opt-in).** `LaunchOptions { memory_limit_mb, active_process_limit }` come
+  from `windows.memory_limit_mb(plan.ram_mb)` and `windows.process_limit()`; both default to
+  None and then nothing below happens. Set `JOB_OBJECT_LIMIT_JOB_MEMORY` (`JobMemoryLimit`, in
+  bytes: the private memory all processes of the job have committed together, whether it sits in
+  RAM or in the page file; not the working set the reservation is learned from) and
+  `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (`ActiveProcessLimit`) through
+  `JobObjectExtendedLimitInformation`, together with the other limits. The system makes
+  the commit or the process creation fail by itself. To report it, associate the job with an I/O
+  completion port (`JobObjectAssociateCompletionPortInformation`; created only when a limit is
+  set; if that fails the limits still hold, only the message is lost). `wait_timeout` then waits
+  in slices of 100 ms and, with `sample` and `limit_hit`, reads the port with a zero timeout:
+  `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` (10) gives `LimitKind::Memory`,
+  `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` (3) gives `LimitKind::Processes`. On the first message
+  the job calls `TerminateJobObject(job, 125)`, because a program that catches a failed
+  allocation or a failed spawn would otherwise go on or retry forever. Besides `kill_tree` at a
+  maximum run time, this is the only place rigsem kills a job, and only because the user asked
+  for the limit; when both are configured, the one that fired first is reported (see "Maximum
+  run time"). The limits cover only the
+  job object: processes outside it (breakaway with `allow_breakaway`, packaged apps, the adopted
+  descendants) are neither limited nor ended. Processes that outlive the root stay in the
+  job and keep its limits after rigsem exits, but nobody reads the port any more, so a hit then
+  only fails the allocation or the process start. On macOS, Linux and the stub `limit_hit` always
+  returns None.
 - **Job::sample.** `QueryInformationJobObject`:
   `JobObjectBasicAccountingInformation` (total user + kernel time → `cpu_time_ms`),
   `JobObjectExtendedLimitInformation.PeakJobMemoryUsed` (→ `peak_commit_mb`),
@@ -498,7 +525,9 @@ the job: a program that left the job object, or a client whose server does the w
 or cmd.exe root alone is about 5-12 MiB. The rule reads only stored fields, so runs recorded
 before it existed are covered without a migration. A job that really is that small for that
 long loses only its learned plan: it keeps the declared values or the defaults, never a plan of
-almost zero. The rest of this section talks about the remaining runs.
+almost zero. Runs rigsem stopped are left out as well: at their maximum run time (`timed_out`) or
+at a runaway limit (`limit_hit`); together these are `ignored_by_planner`. The rest of this
+section talks about the remaining runs.
 
 - `--override`: use declared values; missing ones fall back to history, then defaults.
   Source `override`.
@@ -520,7 +549,7 @@ almost zero. The rest of this section talks about the remaining runs.
 1. Load config and paths; open the ledger; resolve the program (exit 127 with a clear message if
    not found); derive kind; plan.
    Before planning, check for a parent job (see "Nested runs"); inside one, run the program
-   inline and skip steps 2 to 7.
+   inline and skip steps 2 to 8.
 2. Enqueue the ticket (owner = this process). Loop: `Probe::snapshot`, game detection if enabled
    and the request is heavy GPU (exclude PIDs of running tickets), `try_admit`. On Waiting print
    once to stderr: `rigsem: queued <kind> (position 2 of 3): VRAM: needs 6.0 GB, 2.9 GB free`;
@@ -530,18 +559,27 @@ almost zero. The rest of this section talks about the remaining runs.
 3. Admitted: if it waited, print `rigsem: started <kind> after 2m10s` (with the idle rule:
    `... although only 3.1 GB RAM is free (memory held by programs outside rigsem)`). `ignore_ctrl_c`;
    `Job::spawn` with `LaunchOptions { reserve_threads: cfg.cpu.reserve_threads, allow_breakaway:
-   --allow-breakaway || cfg.windows.allow_breakaway, env: [RIGSEM_JOB], .. }` (see "Nested runs").
+   --allow-breakaway || cfg.windows.allow_breakaway, memory_limit_mb, active_process_limit, env:
+   [RIGSEM_JOB], .. }` (see "Nested runs" and "Runaway limits").
 4. Sampling loop: `wait_timeout(sampling.interval_ms)`; on timeout `sample(with_gpu)` where
    with_gpu is true every `gpu_interval_ms` (and only when a GPU exists). Track peaks: working
    set, commit, VRAM dedicated and shared, peak cores = Δcpu_time / Δwall per window, GPU
    utilisation time-weighted mean. Every ~2 s `update_running(procs, usage)`.
-5. Overuse: the first time a measured value exceeds its reservation by more than
+5. Runaway limit (Windows, only when configured): after the job ended, `Job::limit_hit` says
+   whether a limit stopped it. If so, print `rigsem: stopped <kind>: its processes reached the job
+   memory limit of 8.0 GB (reservation 2.0 GB x 4); raise windows.memory_limit_factor (0 turns it
+   off)` or `rigsem: stopped <kind>: more than 50 processes were active in the job; raise
+   windows.active_process_limit (0 turns it off)` (also with `--quiet`), add an event, record the
+   run with `limit_hit` set and exit code 125 (`LIMIT_EXIT_CODE`), also when the job's own exit code
+   was different. The record's peaks end where the limit cut the job off, so the planner leaves it
+   out like an unmeasured run. Older records have no `limit_hit` and read as None.
+6. Overuse: the first time a measured value exceeds its reservation by more than
    `warn_tolerance_percent` (RAM: working set vs ram_mb; VRAM: dedicated vs vram_mb; CPU: window
    cores vs cpu_threads * 1.5 to absorb bursts), print once per resource:
    `rigsem: warning: <kind> uses 6.1 GB RAM, reserved 4.0 GB (no action taken; recorded for next
    time)` and add an event. Spill: shared GPU memory above `spill_warn_mb` → one warning
    `... spilled 0.9 GB of VRAM into system RAM (runs slower)`.
-6. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
+7. Exit: final sample if possible, `release`, `record_run` (avg_cores = cpu_time / wall,
    gpu_heavy = avg_gpu_util >= heavy_threshold_percent, gpu_measured = at least one finite GPU
    sample, overuse flag), and unless `--quiet` or
    `output.summary = false` print one line:
@@ -550,9 +588,9 @@ almost zero. The rest of this section talks about the remaining runs.
    planner will not learn from the run (see Planning), print one more line, also with `--quiet`,
    and add it as an event: `rigsem: warning: <kind> measured almost nothing in 7m53s; not learned
    (its work may run outside the job)`.
-7. Exit with the child's exit code. Errors before the child starts: exit 1 with
-   `rigsem: error: ...` (except program not found: 127). A job stopped at its maximum run time
-   exits 124 (see below).
+8. Exit with the child's exit code. Errors before the child starts: exit 1 with
+   `rigsem: error: ...` (except program not found: 127). A job rigsem stopped exits 124 at its
+   maximum run time (see below) or 125 at a runaway limit (step 5).
 
 ### Maximum run time
 
@@ -599,6 +637,11 @@ switches a configured limit off for one job) bounds the run:
 - The run is stored with `timed_out: true` and exit code 124. The planner leaves it out like an
   unmeasured run: what a stuck job used says nothing about what the work needs.
   `rigsem history` marks it `timed out` (JSON: `"timed_out": true`).
+- With a Windows runaway limit also configured, at most one stop reason is reported: the one
+  that fired first. `kill_tree` reads the job's completion port before it ends the job and stops
+  reading it afterwards, so a limit hit already queued wins (exit 125, `limit_hit` set,
+  `timed_out` false), and nothing the dying tree reports later counts as a limit hit (exit 124,
+  `timed_out` true, no `limit_hit`).
 
 The ledger is opened per operation or kept open; either is fine, but never hold a write
 transaction while sleeping.
@@ -672,8 +715,10 @@ All read commands accept `--json`. Text output is compact (agents read it).
 - `rigsem plan [run flags] -- <program> [args]`: kind, plan, source, and whether it would start
   now (with reasons), without running anything.
 - `rigsem history [KIND] [--json]`: kinds with run counts; with KIND, its recent runs and the
-  current plan. Runs the planner leaves out are marked `unmeasured` (JSON: `"unmeasured": true`) or, when rigsem
-  stopped them at their maximum run time, `timed out` (JSON: `"timed_out": true`).
+  current plan. Runs the planner leaves out are marked `unmeasured` (JSON: `"unmeasured": true`);
+  when rigsem stopped them at their maximum run time, `timed out` (JSON: `"timed_out": true`); when
+  a runaway limit stopped them, `stopped (memory limit)` or `stopped (processes limit)` (JSON:
+  `"limit_hit": "memory"` or `"processes"`). A run carries at most one of these marks.
 - `rigsem forget KIND`: delete a kind's history.
 - `rigsem doctor [--json]`: platform checks plus config path, db path writable, config valid,
   `rigsem` on PATH.
@@ -751,4 +796,5 @@ call. Target run time under 30 ms.
 
 Other operating systems (the stub fails open: `rigsem run` runs the job as a plain child process
 without a reservation, prints one warning line and exits with the child's code), an MCP server, killing or throttling beyond the limits the user asks for, GPU clock
-or power control, multi-GPU reservations (one adapter is managed), a GUI.
+or power control, multi-GPU reservations (one adapter is managed), a GUI. Runaway limits exist for Windows only; Linux
+(cgroup `memory.max`, `pids.max`) and macOS are follow-ups.

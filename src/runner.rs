@@ -4,8 +4,8 @@
 use crate::config::{Config, Paths, SamplingConfig};
 use crate::format::{dur, gb, now_ms, truncate};
 use crate::ledger::{AdmitOutcome, Event, Ledger, NewTicket, TicketId, TicketState};
-use crate::platform::{self, Job, LaunchOptions, Probe};
-use crate::types::{Declared, GpuClass, JobSample, LiveUsage, Plan, ProcId, Resources, RunRecord};
+use crate::platform::{self, Job, LIMIT_EXIT_CODE, LaunchOptions, Probe};
+use crate::types::{Declared, GpuClass, JobSample, LimitKind, LiveUsage, Plan, ProcId, Resources, RunRecord};
 use crate::{format, nested, planner, shell};
 use anyhow::Result;
 use std::ffi::OsString;
@@ -116,6 +116,8 @@ pub fn run(a: RunArgs) -> Result<i32> {
         reserve_threads: cfg.cpu.reserve_threads,
         systemd_scope: cfg.linux.scope_weights(),
         allow_breakaway: a.allow_breakaway || cfg.windows.allow_breakaway,
+        memory_limit_mb: cfg.windows.memory_limit_mb(plan.resources.ram_mb),
+        active_process_limit: cfg.windows.process_limit(),
         env: env.into_iter().collect(),
         ..LaunchOptions::default()
     };
@@ -145,25 +147,67 @@ pub fn run(a: RunArgs) -> Result<i32> {
     let managed = lease.ticket.is_some();
     lease.release();
 
-    // The message is a fact the caller needs, so `--quiet` does not hide it.
-    if timed_out {
-        let message = format!("{kind} hit the max run time {}, stopped", format::limit(limit_s.unwrap_or_default()));
+    // At most one stop reason: the one that fired first. A runaway limit that fired before the
+    // deadline is still read by `kill_tree`, which stops watching for limits once it ends the job,
+    // so a limit hit reported here always came first (see platform/windows/job.rs).
+    let limit_hit = job.limit_hit();
+    let timed_out = timed_out && limit_hit.is_none();
+    // The messages are facts the caller needs, so `--quiet` does not hide them.
+    let stop_message = match limit_hit {
+        Some(hit) => Some(limit_message(hit, &kind, &cfg, plan.resources.ram_mb)),
+        None if timed_out => {
+            Some(format!("{kind} hit the max run time {}, stopped", format::limit(limit_s.unwrap_or_default())))
+        }
+        None => None,
+    };
+    if let Some(message) = &stop_message {
         eprintln!("rigsem: {message}");
-        lease.event(&kind, &message);
+        lease.event(&kind, message);
     }
-    let code = if timed_out { EXIT_TIMED_OUT } else { code };
-    let mut record = run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code);
-    record.timed_out = timed_out;
+    let code = if limit_hit.is_some() {
+        LIMIT_EXIT_CODE
+    } else if timed_out {
+        EXIT_TIMED_OUT
+    } else {
+        code
+    };
+    let record = RunRecord { limit_hit, timed_out, ..run_record(&plan, &meter, &warner, &cfg, wall_ms, waited_ms, code) };
     lease.record(&record);
     if !a.quiet && cfg.output.summary {
         eprintln!("{}", summary(&record, &plan, managed));
     }
-    // A warning, so `--quiet` does not hide it.
-    if let Some(message) = unmeasured_warning(&record).filter(|_| !timed_out) {
+    // A warning, so `--quiet` does not hide it. Not for a run rigsem stopped: the stop message
+    // already says why it is not learned from.
+    if let Some(message) = unmeasured_warning(&record).filter(|_| stop_message.is_none()) {
         eprintln!("rigsem: warning: {message}");
         lease.event(&kind, &message);
     }
     Ok(code)
+}
+
+/// The line printed when rigsem stopped a job at an opt-in runaway limit (`windows.*`).
+fn limit_message(hit: LimitKind, kind: &str, cfg: &Config, reserved_mb: u64) -> String {
+    let w = &cfg.windows;
+    match hit {
+        LimitKind::Memory => {
+            let limit = w.memory_limit_mb(reserved_mb).unwrap_or(0);
+            let (basis, knob) = if w.memory_limit_max_mb > 0 && limit == w.memory_limit_max_mb {
+                ("windows.memory_limit_max_mb".to_string(), "windows.memory_limit_max_mb")
+            } else if limit == w.memory_limit_min_mb && (reserved_mb as f64 * w.memory_limit_factor) < limit as f64 {
+                ("windows.memory_limit_min_mb".to_string(), "windows.memory_limit_min_mb")
+            } else {
+                (format!("reservation {} GB x {}", gb(reserved_mb), w.memory_limit_factor), "windows.memory_limit_factor")
+            };
+            format!(
+                "stopped {kind}: its processes reached the job memory limit of {} GB ({basis}); raise {knob} (0 turns it off)",
+                gb(limit)
+            )
+        }
+        LimitKind::Processes => format!(
+            "stopped {kind}: more than {} processes were active in the job; raise windows.active_process_limit (0 turns it off)",
+            w.active_process_limit
+        ),
+    }
 }
 
 /// A run inside a running job: start the program as a plain child of this process, under the
@@ -567,6 +611,7 @@ fn run_record(plan: &Plan, m: &Meter, w: &Warner, cfg: &Config, wall_ms: u64, wa
         // Only finite GPU samples add to gpu_ms (see Meter::add).
         gpu_measured: m.gpu_ms > 0,
         overuse: w.overuse(),
+        limit_hit: None,
         timed_out: false,
     }
 }
@@ -577,7 +622,7 @@ fn summary(r: &RunRecord, plan: &Plan, managed: bool) -> String {
     let code = r.exit_code.map_or_else(|| "?".to_string(), |c| c.to_string());
     let mut s = format!(
         "rigsem: {} {} in {} (exit {code}): RAM {} GB, CPU {:.1} cores",
-        if r.timed_out { "stopped" } else { "done" },
+        if r.timed_out || r.limit_hit.is_some() { "stopped" } else { "done" },
         r.kind,
         dur(r.wall_ms),
         gb(r.peak_ram_mb),
@@ -637,6 +682,9 @@ mod tests {
         let mut rec = run_record(&p, &Meter::default(), &Warner::default(), &Config::default(), 2_000, 0, EXIT_TIMED_OUT);
         rec.timed_out = true;
         assert!(summary(&rec, &p, true).starts_with("rigsem: stopped k in 2.0s (exit 124)"), "{}", summary(&rec, &p, true));
+        let mut rec = run_record(&p, &Meter::default(), &Warner::default(), &Config::default(), 2_000, 0, LIMIT_EXIT_CODE);
+        rec.limit_hit = Some(LimitKind::Memory);
+        assert!(summary(&rec, &p, true).starts_with("rigsem: stopped k in 2.0s (exit 125)"), "{}", summary(&rec, &p, true));
     }
 
     #[test]
@@ -766,6 +814,35 @@ mod tests {
         let busy = Meter { cpu_time_ms: 400_000, ..idle };
         let rec = run_record(&p, &busy, &Warner::default(), &Config::default(), 473_000, 0, 0);
         assert_eq!(unmeasured_warning(&rec), None);
+    }
+
+    #[test]
+    fn limit_hits_are_explained() {
+        let mut cfg = Config::default();
+        cfg.windows.memory_limit_factor = 4.0;
+        cfg.windows.active_process_limit = 50;
+        assert_eq!(
+            limit_message(LimitKind::Memory, "npm:install", &cfg, 2048),
+            "stopped npm:install: its processes reached the job memory limit of 8.0 GB (reservation 2.0 GB x 4); \
+             raise windows.memory_limit_factor (0 turns it off)"
+        );
+        // The floor decides for a small reservation.
+        assert_eq!(
+            limit_message(LimitKind::Memory, "k", &cfg, 100),
+            "stopped k: its processes reached the job memory limit of 2.0 GB (windows.memory_limit_min_mb); \
+             raise windows.memory_limit_min_mb (0 turns it off)"
+        );
+        // The absolute cap decides when it is the lower one.
+        cfg.windows.memory_limit_max_mb = 4096;
+        assert_eq!(
+            limit_message(LimitKind::Memory, "k", &cfg, 2048),
+            "stopped k: its processes reached the job memory limit of 4.0 GB (windows.memory_limit_max_mb); \
+             raise windows.memory_limit_max_mb (0 turns it off)"
+        );
+        assert_eq!(
+            limit_message(LimitKind::Processes, "k", &cfg, 2048),
+            "stopped k: more than 50 processes were active in the job; raise windows.active_process_limit (0 turns it off)"
+        );
     }
 
     #[test]

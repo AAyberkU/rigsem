@@ -53,13 +53,16 @@ The rest of rigsem talks to the machine only through `src/platform/`. Windows, m
 exist. To add another system (for example FreeBSD):
 
 1. Create a sibling module, for example `src/platform/freebsd/`.
-2. Implement every item in the commented list in `src/platform/mod.rs`: `Probe`
+2. Implement every item in the commented list in `src/platform/mod.rs` (`Job::limit_hit` comes
+   with a default for non-Windows platforms): `Probe`
    (`new`, `snapshot`, `detect_game`), `Job` (`spawn`, `root`, `wait_timeout`, `kill_tree`, `sample`),
-   `current_process`, `is_alive`, `resolve_program`, `ignore_ctrl_c`, `list_gpus` and `doctor`.
+   `current_process`, `is_alive`, `ancestors`, `plain_command`, `resolve_program`, `ignore_ctrl_c`,
+   `list_gpus` and `doctor`.
 3. Switch the `cfg` lines in `src/platform/mod.rs` so your module is used on your OS and
    `unsupported.rs` stays the fallback for the rest.
-4. Keep it soft: lower priority only. Never kill, freeze or cap a job, except `Job::kill_tree`
-   for a maximum run time the user asked for.
+4. Keep it soft: lower priority only. Never freeze a job, and never kill or cap one unless the
+   user asks for a limit: `Job::kill_tree` for a maximum run time, and the opt-in Windows runaway
+   limits (`Job::limit_hit` answers `None` on platforms without them).
 
 Linux is done in `src/platform/linux/`: `/proc` for memory, CPU time and the process tree,
 `setpriority`, `ioprio_set` and `sched_setaffinity` for priority, NVML (via `dlopen`) and DRM fdinfo for

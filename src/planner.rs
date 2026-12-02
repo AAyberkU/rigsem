@@ -383,14 +383,17 @@ pub fn measured_almost_nothing(r: &RunRecord) -> bool {
 }
 
 /// A run the planner does not learn from: one rigsem stopped at its maximum run time (it
-/// shows how far a hung job got, not what the work needs) or one that measured almost nothing.
+/// shows how far a hung job got, not what the work needs), one rigsem stopped at a runaway
+/// limit (`limit_hit`: its peaks end where the limit cut it off) or one that measured almost
+/// nothing.
 pub fn ignored_by_planner(r: &RunRecord) -> bool {
-    r.timed_out || measured_almost_nothing(r)
+    r.timed_out || r.limit_hit.is_some() || measured_almost_nothing(r)
 }
 
 /// Build the plan from the declaration, the kind's recent runs (newest first) and the config.
-/// Runs the planner ignores (`ignored_by_planner`: timed out, or measured almost nothing) are left out; when no other run
-/// is in the window, the plan comes from the declaration or the defaults.
+/// Runs the planner ignores (`ignored_by_planner`: timed out, stopped at a runaway limit, or
+/// measured almost nothing) are left out; when no other run is in the window, the plan comes
+/// from the declaration or the defaults.
 pub fn plan(kind: &str, declared: &Declared, history: &[RunRecord], cfg: &Config) -> Plan {
     let window = (cfg.history.window.max(1) as usize).min(history.len());
     let history: Vec<&RunRecord> = history[..window].iter().filter(|r| !ignored_by_planner(r)).collect();
@@ -737,6 +740,7 @@ mod tests {
             gpu_heavy: heavy,
             gpu_measured: true,
             overuse: false,
+            limit_hit: None,
             timed_out: false,
         }
     }
@@ -832,6 +836,20 @@ mod tests {
         // The same numbers measured as 0 % teach None, as before.
         let measured_zero = RunRecord { gpu_measured: true, ..unmeasured(GpuClass::Heavy) };
         assert_eq!(class(&[measured_zero]), GpuClass::None);
+    }
+
+    /// A run rigsem stopped at a runaway limit ends where the limit cut it off; its peak is no plan.
+    #[test]
+    fn runs_stopped_at_a_limit_are_not_learned() {
+        let stopped = RunRecord { limit_hit: Some(crate::types::LimitKind::Memory), ..run(500, 0, 2.0, 0.0, false) };
+        let fine = run(3000, 0, 2.0, 0.0, false);
+        let c = Config { history: crate::config::HistoryConfig { headroom: 1.0, ..cfg().history }, ..cfg() };
+        let ram = |h: &[RunRecord]| plan("k", &Declared::default(), h, &c).resources.ram_mb;
+        assert!((3000..3100).contains(&ram(&[stopped.clone(), fine.clone()])));
+        // Only stopped runs: the plan falls back to the defaults.
+        let p = plan("k", &Declared::default(), &[stopped], &c);
+        assert_eq!(p.source, PlanSource::Default);
+        assert_eq!(p.resources.ram_mb, c.defaults.ram_mb);
     }
 
     /// What rigsem 0.3.0 recorded for `"$BASH" -c "pnpm exec ... > log 2>&1"` on Windows: only the

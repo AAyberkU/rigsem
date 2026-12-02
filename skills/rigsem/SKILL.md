@@ -52,7 +52,8 @@ rigsem run [--kind K] [--ram SIZE] [--vram SIZE] [--cpu N] [--gpu none|light|hea
   (a test that waits on a server, a headless browser, a tool that may prompt for input), not on
   every command, and give it generous headroom over the normal run time. At the limit the whole
   process tree is stopped (Linux and macOS: SIGTERM, up to 5 s to clean up, then SIGKILL;
-  Windows: at once) and rigsem exits 124. Without it rigsem never stops a job. The user may also
+  Windows: at once) and rigsem exits 124. Without it rigsem stops no job for time (only the
+  user's opt-in Windows runaway limits, exit 125, can stop one otherwise). The user may also
   have set `defaults.max_run_s` in the config; `--max-time 0` lifts it for one job.
 - `--allow-breakaway` (Windows): only when a program fails with "access denied" while starting
   a child under rigsem. Its children may then go unmeasured, and a `"$BASH" -c` script measures
@@ -113,6 +114,10 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
   it hung or was too slow for the limit. Do not re-run it unchanged: find why it hangs, or raise
   the limit if the work is simply long. Its run is not learned. A `cannot stop ... completely`
   warning means parts of it may still run; check before you start it again.
+- Exit code 125 with `rigsem: stopped ...` (Windows, only when the user turned on a runaway limit in
+  `[windows]`): the job passed its memory or process limit and was ended. Do not re-run it unchanged;
+  tell the user, who can raise or remove the limit. These keys are the user's machine-wide choice:
+  never change `memory_limit_*` or `active_process_limit` in the config yourself.
 - Exit code 127: program not found. Exit 1 with `rigsem: error:`: rigsem could not start the job.
 
 ## Waiting jobs

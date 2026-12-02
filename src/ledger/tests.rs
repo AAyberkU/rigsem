@@ -101,6 +101,7 @@ fn record(kind: &str, finished_at_ms: i64) -> RunRecord {
         gpu_heavy: true,
         gpu_measured: true,
         overuse: false,
+        limit_hit: None,
         timed_out: false,
     }
 }
@@ -450,6 +451,18 @@ fn runs_recorded_before_gpu_measured_read_as_measured() {
     let mut ledger = db.open();
     ledger.record_run(&RunRecord { gpu_measured: false, ..record("a", NOW) }).unwrap();
     assert!(!ledger.runs_for_kind("a", 1).unwrap()[0].gpu_measured);
+}
+
+#[test]
+fn limit_hit_is_stored_and_old_records_read_as_none() {
+    let mut old = serde_json::to_value(record("a", NOW)).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("limit_hit").is_none(), "None is not written");
+    let old: RunRecord = serde_json::from_value(old).unwrap();
+    assert_eq!(old.limit_hit, None);
+    let db = TempDb::new();
+    let mut ledger = db.open();
+    ledger.record_run(&RunRecord { limit_hit: Some(crate::types::LimitKind::Processes), ..record("a", NOW) }).unwrap();
+    assert_eq!(ledger.runs_for_kind("a", 1).unwrap()[0].limit_hit, Some(crate::types::LimitKind::Processes));
 }
 
 #[test]
