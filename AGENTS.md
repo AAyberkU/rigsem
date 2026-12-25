@@ -63,7 +63,7 @@ packaged copy of the published source instead of `src` and silently run a stale 
 
 - Keep `docs/DESIGN.md`, `docs/CONFIG.md`, `README.md`, `skills/rigsem/SKILL.md` and the hook
   behavior in agreement. Add a `CHANGELOG.md` line for user-visible changes.
-- Do not commit, tag or publish unless the maintainer asks. Do not push to the remote.
+- Commit, push, tag or publish only when the maintainer asks or has given standing permission.
 - In shell commands delete only literal paths, never a bare variable expansion.
 - Write documentation in English, in short concrete sentences, with consistent terms: job, kind,
   reservation, queue, lease.

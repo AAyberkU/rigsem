@@ -7,6 +7,11 @@ may change between minor versions; every such change is listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- The skill now gives the right limit for a foreground Bash call in Claude Code: 2 minutes by default,
+  10 at most.
+
 ## [0.4.0] - 2026-12-02
 
 Opt-in limits and nested runs by @Bilaxten (#11-#15, #20-#23), Linux GPU measurement, hook and

@@ -157,8 +157,8 @@ rigsem: done cargo:build in 42s (exit 0): RAM 2.3 GB, CPU 5.1 cores, VRAM 1.2 GB
 
 - Never kill, retry or re-submit a queued job because it waits. A duplicate only lengthens the
   queue. A job that waits for minutes is working as designed.
-- A foreground Bash call times out after 10 minutes. Start jobs that may wait or run long with
-  `run_in_background`, and check on them later.
+- A foreground Bash call in Claude Code times out after 2 minutes by default and 10 at most. Start
+  jobs that may wait or run long with `run_in_background`, and check on them later.
 - While a job waits, do other work that does not need its result.
 
 ## Inspect
