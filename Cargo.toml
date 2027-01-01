@@ -23,7 +23,7 @@ toml = "1.2.3"
 
 # Owned by the platform layer (src/platform/windows/). Add only the features it needs.
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",
